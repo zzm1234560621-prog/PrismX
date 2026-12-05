@@ -1,17 +1,26 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 
-import { groupNodesByCountry, makeCountryTargetId } from '../../shared/countryGroups';
+import {
+  detectNodeCountry,
+  extractCountryCode,
+  groupNodesByCountry,
+  makeCountryTargetId,
+  resolveTargetNode,
+} from '../../shared/countryGroups';
+import type { CountryGroup } from '../../shared/countryGroups';
 import type {
   AppRouteRule,
   AppStateSnapshot,
+  BatchTestProgress,
   InstalledAppInfo,
+  ProxyNode,
   SystemProxyStatus,
   TunStack,
 } from '../../shared/types';
 import { api, BLOCK_NODE_ID, DIRECT_NODE_ID, MATCH_TYPE_LABELS } from '../lib/api';
 import { copyText } from '../lib/clipboard';
-import { errorMessage, outboundLabel } from '../lib/format';
+import { errorMessage, formatLatency, latencyTone, outboundLabel } from '../lib/format';
 import {
   AlertIcon,
   CodeIcon,
@@ -22,7 +31,9 @@ import {
   ReloadIcon,
   SearchIcon,
   ShieldIcon,
+  StopIcon,
   TrashIcon,
+  ZapIcon,
 } from '../lib/Icons';
 import { useUi } from '../lib/ui';
 import { Modal } from './Modal';
@@ -66,6 +77,11 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
   const [sysProxy, setSysProxy] = useState<SystemProxyStatus | null>(null);
   const [proxyBusy, setProxyBusy] = useState(false);
 
+  // In-page node & rule speed testing
+  const [testingAll, setTestingAll] = useState(false);
+  const [testProgress, setTestProgress] = useState<BatchTestProgress | null>(null);
+  const [testingRuleId, setTestingRuleId] = useState<string | null>(null);
+
   const refreshSystemProxy = useCallback(async () => {
     try {
       const next = await api.getSystemProxyStatus();
@@ -91,6 +107,10 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
   useEffect(() => {
     void loadScannedApps(false);
     void refreshSystemProxy();
+    return api.onTestProgress((progress) => {
+      setTestProgress(progress);
+      setTestingAll(progress.running);
+    });
   }, [loadScannedApps, refreshSystemProxy]);
 
   const findRuleForApp = useCallback(
@@ -148,6 +168,149 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     } finally {
       setTunBusy(false);
     }
+  };
+
+  const handleTestAllNodes = async () => {
+    if (testingAll) {
+      await api.cancelTestAll();
+      setTestingAll(false);
+      return;
+    }
+    if (nodes.length === 0) return;
+    setTestingAll(true);
+    try {
+      const updated = await api.testAllNodes();
+      await onRefresh();
+      if (coreStatus.tunRunning) {
+        await api.reloadTun().catch(() => {});
+      }
+      const okCount = updated.filter((n) => !n.testError && typeof n.latencyMs === 'number').length;
+      ui.notify(`节点测速完成：${okCount}/${updated.length} 个可用`, okCount > 0 ? 'success' : 'error');
+    } catch (err) {
+      ui.notify(`测速失败：${errorMessage(err)}`, 'error');
+    } finally {
+      setTestingAll(false);
+    }
+  };
+
+  const testTargetOnce = async (targetNodeId: string): Promise<string> => {
+    if (targetNodeId === DIRECT_NODE_ID || targetNodeId === BLOCK_NODE_ID) {
+      return '';
+    }
+    const countryCode = extractCountryCode(targetNodeId);
+    if (countryCode) {
+      const matching = nodes.filter((n) => detectNodeCountry(n).code === countryCode);
+      if (matching.length === 0) {
+        return '该国家暂无可用节点';
+      }
+      // Prioritize untested and healthy nodes first, up to 8 candidates
+      const prioritized = [...matching]
+        .sort((a, b) => {
+          const rank = (n: ProxyNode) =>
+            n.testError ? 2 : typeof n.latencyMs === 'number' && n.latencyMs > 0 ? 1 : 0;
+          const diff = rank(a) - rank(b);
+          if (diff !== 0) return diff;
+          return (a.latencyMs ?? Number.MAX_SAFE_INTEGER) - (b.latencyMs ?? Number.MAX_SAFE_INTEGER);
+        })
+        .slice(0, 8);
+
+      const testedList: ProxyNode[] = [];
+      for (let i = 0; i < prioritized.length; i += 4) {
+        const batch = prioritized.slice(i, i + 4);
+        const batchResults = await Promise.all(
+          batch.map((n) => api.testNode(n.id).catch(() => null)),
+        );
+        for (const item of batchResults) {
+          if (item) testedList.push(item);
+        }
+      }
+
+      const testedIds = new Set(testedList.map((n) => n.id));
+      const merged = [
+        ...testedList,
+        ...matching.filter((n) => !testedIds.has(n.id)),
+      ];
+      const working = merged
+        .filter((n) => !n.testError && typeof n.latencyMs === 'number' && n.latencyMs > 0)
+        .sort((a, b) => (a.latencyMs as number) - (b.latencyMs as number));
+
+      let best = working[0];
+      if (best && !best.exitIp) {
+        best = (await api.lookupNodeExitIp(best.id).catch(() => best)) ?? best;
+      }
+      await onRefresh();
+      if (coreStatus.tunRunning) {
+        await api.reloadTun().catch(() => {});
+      }
+      if (!best) {
+        return `${countryCode} 测试了 ${testedList.length} 个节点，全部超时/不可用`;
+      }
+      const ipPart = best.exitIp ? ` · 出口 ${best.exitIp}` : '';
+      return `${best.name} (${formatLatency(best.latencyMs)}${ipPart})`;
+    }
+
+    let updated = await api.testNode(targetNodeId);
+    if (updated && !updated.testError && !updated.exitIp) {
+      updated = (await api.lookupNodeExitIp(updated.id).catch(() => updated)) ?? updated;
+    }
+    await onRefresh();
+    if (!updated) return '未找到目标节点';
+    if (updated.testError) return `${updated.name} 不可用：${updated.testError}`;
+    const ipPart = updated.exitIp ? ` · 出口 ${updated.exitIp}` : '';
+    return `${updated.name} (${formatLatency(updated.latencyMs)}${ipPart})`;
+  };
+
+  const handleTestRule = async (rule: AppRouteRule) => {
+    if (testingRuleId || testingAll) return;
+    if (rule.targetNodeId === DIRECT_NODE_ID || rule.targetNodeId === BLOCK_NODE_ID) return;
+    setTestingRuleId(rule.id);
+    try {
+      const summary = await testTargetOnce(rule.targetNodeId);
+      const isBad = summary.includes('不可用') || summary.includes('超时') || summary.includes('暂无') || summary.includes('未找到');
+      ui.notify(`「${rule.label}」${summary}`, isBad ? 'error' : 'success');
+    } catch (err) {
+      ui.notify(`「${rule.label}」测速失败：${errorMessage(err)}`, 'error');
+    } finally {
+      setTestingRuleId(null);
+    }
+  };
+
+  const handleTestConfiguredRules = async () => {
+    if (testingRuleId || testingAll) return;
+    const testable = appRules.filter(
+      (r) => r.enabled && r.targetNodeId !== DIRECT_NODE_ID && r.targetNodeId !== BLOCK_NODE_ID,
+    );
+    if (testable.length === 0) {
+      ui.notify('没有需要测速的代理分流规则', 'info');
+      return;
+    }
+    const seenTargets = new Set<string>();
+    const summaries: string[] = [];
+    for (const rule of testable) {
+      if (seenTargets.has(rule.targetNodeId)) continue;
+      seenTargets.add(rule.targetNodeId);
+      setTestingRuleId(rule.id);
+      try {
+        const res = await testTargetOnce(rule.targetNodeId);
+        summaries.push(`${rule.label}: ${res}`);
+      } catch (err) {
+        summaries.push(`${rule.label}: 失败 (${errorMessage(err)})`);
+      }
+    }
+    setTestingRuleId(null);
+    ui.notify(summaries.join('；'), 'info');
+  };
+
+  const formatCountryOption = (g: CountryGroup) =>
+    `${g.flag} ${g.name} (${g.bestLatencyMs ? formatLatency(g.bestLatencyMs) : `${g.nodes.length}节点`})`;
+
+  const formatNodeOption = (n: ProxyNode, withServer = false) => {
+    const suffix = n.testError
+      ? ' [不可用]'
+      : n.latencyMs
+        ? ` (${formatLatency(n.latencyMs)})`
+        : '';
+    return `${n.name}${withServer ? ` (${n.server})` : ''}${suffix}`;
   };
 
   const handleDisableSystemProxy = async () => {
@@ -279,6 +442,17 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
           <p>自动扫描本机已安装与运行中的软件，直接为每个软件选择不同出口 IP。</p>
         </div>
         <div className="header-actions">
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={!testingAll && nodes.length === 0}
+            onClick={() => void handleTestAllNodes()}
+          >
+            {testingAll ? <StopIcon size={13} /> : <ZapIcon size={13} />}
+            {testingAll
+              ? `停止测速 (${testProgress?.completed ?? 0}/${testProgress?.total ?? nodes.length})`
+              : '全部测速'}
+          </button>
           <button type="button" className="btn btn-sm" onClick={() => void toggleConfigPreview()}>
             <CodeIcon size={14} /> {previewOpen ? '收起配置' : '查看 TUN 配置'}
           </button>
@@ -350,7 +524,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   <optgroup label="按国家自动最快">
                     {countryGroups.map((g) => (
                       <option key={g.code} value={makeCountryTargetId(g.code)}>
-                        {g.flag} {g.name} (自动最快 · {g.nodes.length}节点)
+                        {formatCountryOption(g)}
                       </option>
                     ))}
                   </optgroup>
@@ -359,7 +533,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   <optgroup label="指定单个节点">
                     {nodes.map((n) => (
                       <option key={n.id} value={n.id}>
-                        {n.name} ({n.server})
+                        {formatNodeOption(n, true)}
                       </option>
                     ))}
                   </optgroup>
@@ -553,7 +727,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                           <optgroup label="按国家自动最快">
                             {countryGroups.map((g) => (
                               <option key={g.code} value={makeCountryTargetId(g.code)}>
-                                {g.flag} {g.name} (最快 · {g.nodes.length}节点)
+                                {formatCountryOption(g)}
                               </option>
                             ))}
                           </optgroup>
@@ -562,7 +736,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                           <optgroup label="指定单个节点">
                             {nodes.map((n) => (
                               <option key={n.id} value={n.id}>
-                                走节点：{n.name}
+                                走节点：{formatNodeOption(n)}
                               </option>
                             ))}
                           </optgroup>
@@ -590,8 +764,17 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
             <div className="card-head">
               <div>
                 <h2>已配置的分流规则（{appRules.length}）</h2>
-                <p className="card-sub">可在此开关规则、切换按进程名或完整路径匹配，或删除规则。</p>
+                <p className="card-sub">可在此开关规则、直接测速对应出口延迟与真实 IP，或删除规则。</p>
               </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={Boolean(testingRuleId) || testingAll || nodes.length === 0}
+                onClick={() => void handleTestConfiguredRules()}
+              >
+                {testingRuleId ? <span className="spinner spinner-xs" /> : <ZapIcon size={13} />}
+                测速已配置规则
+              </button>
             </div>
             <table className="data-table">
               <thead>
@@ -601,11 +784,23 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   <th>匹配方式</th>
                   <th>匹配值</th>
                   <th>目标出口</th>
+                  <th>延迟 / 出口状态</th>
                   <th style={{ textAlign: 'right' }}>操作</th>
                 </tr>
               </thead>
               <tbody>
-                {appRules.map((rule) => (
+                {appRules.map((rule) => {
+                  const isDirectOrBlock =
+                    rule.targetNodeId === DIRECT_NODE_ID || rule.targetNodeId === BLOCK_NODE_ID;
+                  const resolved = isDirectOrBlock ? undefined : resolveTargetNode(nodes, rule.targetNodeId);
+                  const tone = latencyTone(resolved?.latencyMs);
+                  const toneClass =
+                    tone === 'fast' || tone === 'ok'
+                      ? 'chip-ok'
+                      : tone === 'slow'
+                        ? 'chip-warn'
+                        : '';
+                  return (
                   <tr key={rule.id}>
                     <td>
                       <input
@@ -638,7 +833,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                           <optgroup label="按国家自动最快">
                             {countryGroups.map((g) => (
                               <option key={g.code} value={makeCountryTargetId(g.code)}>
-                                {g.flag} {g.name} (最快)
+                                {formatCountryOption(g)}
                               </option>
                             ))}
                           </optgroup>
@@ -647,7 +842,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                           <optgroup label="指定单个节点">
                             {nodes.map((n) => (
                               <option key={n.id} value={n.id}>
-                                {n.name}
+                                {formatNodeOption(n)}
                               </option>
                             ))}
                           </optgroup>
@@ -661,7 +856,59 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                         ) : null}
                       </select>
                     </td>
-                    <td style={{ textAlign: 'right' }}>
+                    <td>
+                      {rule.targetNodeId === DIRECT_NODE_ID ? (
+                        <span className="chip chip-tiny">直连 · 本机 IP</span>
+                      ) : rule.targetNodeId === BLOCK_NODE_ID ? (
+                        <span className="chip chip-tiny chip-bad">已拦截</span>
+                      ) : !resolved ? (
+                        <span className="chip chip-tiny chip-bad">节点不存在</span>
+                      ) : (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            {resolved.testError ? (
+                              <span className="chip chip-tiny chip-bad" title={resolved.testError}>
+                                不可用 / 超时
+                              </span>
+                            ) : resolved.latencyMs ? (
+                              <span className={`chip chip-tiny ${toneClass}`}>
+                                {formatLatency(resolved.latencyMs)}
+                              </span>
+                            ) : (
+                              <span className="chip chip-tiny">未测速</span>
+                            )}
+                            {resolved.exitIp ? (
+                              <span className="mono" style={{ fontSize: 11, color: 'var(--text-soft)' }}>
+                                {resolved.exitIp}
+                              </span>
+                            ) : null}
+                          </div>
+                          {extractCountryCode(rule.targetNodeId) ? (
+                            <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>
+                              当前选用：{resolved.name}
+                            </span>
+                          ) : null}
+                        </div>
+                      )}
+                    </td>
+                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      {!isDirectOrBlock ? (
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          style={{ marginRight: 6 }}
+                          disabled={Boolean(testingRuleId) || testingAll}
+                          title="测试当前规则目标节点的延迟与出口 IP"
+                          onClick={() => void handleTestRule(rule)}
+                        >
+                          {testingRuleId === rule.id ? (
+                            <span className="spinner spinner-xs" />
+                          ) : (
+                            <ZapIcon size={12} />
+                          )}
+                          测速
+                        </button>
+                      ) : null}
                       <button
                         type="button"
                         className="btn btn-xs btn-danger-ghost"
@@ -671,7 +918,8 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                       </button>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </section>
