@@ -798,9 +798,19 @@ describe(
       assert.ok(config.dns.rules);
       assert.deepEqual(
         config.dns.rules.map((rule) => rule.server),
-        [`dns-${vmess.id}`, `dns-${vless.id}`, `dns-${unused.id}`]
+        [`dns-${vmess.id}`, `dns-${vless.id}`, 'local-dns', `dns-${unused.id}`]
       );
       assert.equal(config.dns.final, `dns-${vmess.id}`);
+
+      // Loop prevention: browser-core sing-box.exe must stay direct
+      assert.ok(
+        config.route.rules.some(
+          (rule) =>
+            Array.isArray(rule.process_name) &&
+            (rule.process_name as string[]).includes('sing-box.exe') &&
+            rule.outbound === 'direct'
+        )
+      );
 
       // Route rules: direct rule, reject rule, and per-app proxy rules.
       assert.ok(
@@ -1023,6 +1033,17 @@ function killChild(child: ChildProcess | undefined): void {
   }
 }
 
+async function findFreeEphemeralPort(): Promise<number> {
+  return await new Promise<number>((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address() as net.AddressInfo;
+      srv.close(() => resolve(addr.port));
+    });
+  });
+}
+
 describe(
   'End-to-end multi-IP routing (real sing-box run)',
   { skip: SINGBOX_AVAILABLE ? false : `sing-box binary not found at ${SINGBOX_BIN}` },
@@ -1049,6 +1070,9 @@ describe(
           assert.deepEqual(imported.errors, []);
           assert.equal(imported.nodes.length, 2);
           const [nodeA, nodeB] = imported.nodes;
+          // Avoid colliding with a live MultiRoute Browser instance listening on 21001+
+          nodeA.localPort = await findFreeEphemeralPort();
+          nodeB.localPort = await findFreeEphemeralPort();
           assert.equal(nodeA.name, 'Node-A');
           assert.equal(nodeB.name, 'Node-B');
           assert.equal(nodeA.protocol, 'http');
@@ -1176,6 +1200,541 @@ describe('Country auto-fastest grouping', () => {
       assert.equal(tunCfg.route.final, `out-${parsed[3].id}`);
       const check = runSingboxCheck(tunCfg, 'tun-country');
       assertCheckOk(check, 'tun country config');
+    }
+  });
+});
+
+describe('ExtensionManager (.zip extension import & cleanup)', () => {
+  test('installs an extension from a nested-folder .zip, resolves i18n/metadata, and cleans up', async () => {
+    const { ExtensionManager } = await import('../src/main/browser/extensionManager');
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-ext-test-'));
+    try {
+      const srcDir = path.join(root, 'src-pkg', 'nested-ext');
+      const localesDir = path.join(srcDir, '_locales', 'zh_CN');
+      fs.mkdirSync(localesDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(localesDir, 'messages.json'),
+        JSON.stringify({
+          extName: { message: '测试中文扩展' },
+          extDesc: { message: '来自 ZIP 压缩包测试描述' },
+        }),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(srcDir, 'manifest.json'),
+        JSON.stringify({
+          manifest_version: 3,
+          name: '__MSG_extName__',
+          version: '2.3.4',
+          description: '__MSG_extDesc__',
+          action: { default_popup: '/popup.html' },
+          options_ui: { page: 'options.html' },
+        }),
+        'utf8'
+      );
+      fs.writeFileSync(path.join(srcDir, 'popup.html'), '<html>popup</html>', 'utf8');
+      fs.writeFileSync(path.join(srcDir, 'options.html'), '<html>options</html>', 'utf8');
+
+      const zipPath = path.join(root, 'demo-ext.zip');
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Compress-Archive -Path $env:MR_TEST_SRC -DestinationPath $env:MR_TEST_ZIP -Force',
+        ],
+        {
+          env: {
+            ...process.env,
+            MR_TEST_SRC: path.join(root, 'src-pkg'),
+            MR_TEST_ZIP: zipPath,
+          },
+          windowsHide: true,
+        }
+      );
+
+      const userData = path.join(root, 'userData');
+      const manager = new ExtensionManager(userData);
+      const installed = await manager.installFromZip(zipPath);
+
+      assert.equal(installed.name, '测试中文扩展');
+      assert.equal(installed.version, '2.3.4');
+      assert.equal(installed.description, '来自 ZIP 压缩包测试描述');
+      assert.equal(installed.popupPath, 'popup.html');
+      assert.equal(installed.optionsPath, 'options.html');
+      assert.equal(installed.enabled, true);
+      assert.equal(fs.existsSync(path.join(installed.dirPath, 'manifest.json')), true);
+
+      manager.deleteExtensionFiles(installed);
+      assert.equal(fs.existsSync(installed.dirPath), false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('supports CRX3 extraction, rejects zip-slip, and syncs Electron 35 direct session API while skipping incognito', async () => {
+    const { ExtensionManager, extractCrxToZip, extractZipToDir } = await import(
+      '../src/main/browser/extensionManager'
+    );
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-ext-adv-'));
+    try {
+      // 1. Build a valid minimal zip and wrap it in a CRX3 header
+      const srcDir = path.join(root, 'crx-src');
+      fs.mkdirSync(srcDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(srcDir, 'manifest.json'),
+        JSON.stringify({
+          manifest_version: 3,
+          name: 'CRX3 Demo Extension',
+          version: '1.4.2',
+          permissions: ['storage', 'tabs'],
+          action: { default_popup: 'popup.html' },
+        }),
+        'utf8'
+      );
+      fs.writeFileSync(path.join(srcDir, 'popup.html'), '<html>crx3</html>', 'utf8');
+
+      const innerZip = path.join(root, 'inner.zip');
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Compress-Archive -Path $env:MR_CRX_SRC -DestinationPath $env:MR_CRX_ZIP -Force',
+        ],
+        {
+          env: { ...process.env, MR_CRX_SRC: path.join(srcDir, '*'), MR_CRX_ZIP: innerZip },
+          windowsHide: true,
+        }
+      );
+
+      const zipBytes = fs.readFileSync(innerZip);
+      const headerPlaceholder = Buffer.from('mock-crx3-protobuf-header');
+      const crxHeader = Buffer.alloc(12 + headerPlaceholder.length);
+      crxHeader.write('Cr24', 0, 'ascii');
+      crxHeader.writeUInt32LE(3, 4);
+      crxHeader.writeUInt32LE(headerPlaceholder.length, 8);
+      headerPlaceholder.copy(crxHeader, 12);
+
+      const crxPath = path.join(root, 'demo.crx');
+      fs.writeFileSync(crxPath, Buffer.concat([crxHeader, zipBytes]));
+
+      const extractedZip = path.join(root, 'extracted.zip');
+      extractCrxToZip(crxPath, extractedZip);
+      assert.deepEqual(fs.readFileSync(extractedZip), zipBytes);
+
+      const manager = new ExtensionManager(path.join(root, 'userData'));
+      const installed = await manager.installFromZip(crxPath);
+      assert.equal(installed.name, 'CRX3 Demo Extension');
+      assert.equal(installed.manifestVersion, 3);
+      assert.deepEqual(installed.permissions, ['storage', 'tabs']);
+
+      // 2. Verify Zip Slip protection
+      const evilZip = path.join(root, 'evil.zip');
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z = [System.IO.Compression.ZipFile]::Open($env:MR_EVIL_ZIP, "Create"); $e = $z.CreateEntry("../../outside.txt"); $w = New-Object System.IO.StreamWriter($e.Open()); $w.Write("pwn"); $w.Dispose(); $z.Dispose()',
+        ],
+        {
+          env: { ...process.env, MR_EVIL_ZIP: evilZip },
+          windowsHide: true,
+        }
+      );
+      await assert.rejects(
+        () => extractZipToDir(evilZip, path.join(root, 'safe-dest')),
+        /Unsafe zip entry/i
+      );
+
+      // 3. Verify syncSessionExtensions with Electron 35 direct session API & incognito skip
+      const loadedDirect: Array<{ id: string; path: string }> = [];
+      const mockElectron35Session = {
+        isPersistent: () => true,
+        getAllExtensions: () => loadedDirect,
+        loadExtension: async (dirPath: string) => {
+          const item = { id: 'chrome-id-direct', path: dirPath };
+          loadedDirect.push(item);
+          return item;
+        },
+        removeExtension: (id: string) => {
+          const idx = loadedDirect.findIndex((x) => x.id === id);
+          if (idx >= 0) loadedDirect.splice(idx, 1);
+        },
+      };
+      const changed = await manager.syncSessionExtensions(
+        mockElectron35Session as never,
+        [installed]
+      );
+      assert.equal(changed, true);
+      assert.equal(installed.chromeId, 'chrome-id-direct');
+      assert.equal(installed.lastError, undefined);
+
+      // Non-persistent incognito session must be skipped without mutating lastError
+      const mockIncognitoSession = {
+        isPersistent: () => false,
+        loadExtension: async () => {
+          throw new Error('Incognito cannot load extensions');
+        },
+      };
+      const incognitoChanged = await manager.syncSessionExtensions(
+        mockIncognitoSession as never,
+        [installed]
+      );
+      assert.equal(incognitoChanged, false);
+      assert.equal(installed.lastError, undefined);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('AI Agent HTTP Server & MCP Server', () => {
+  test('serves tab/snapshot/route/actions/pause/auth/CSRF security and connects via MCP handler', async () => {
+    const { AgentControlServer } = await import('../src/main/agent/agentServer');
+    const { formatSnapshotAsMarkdown } = await import('../src/main/agent/pageBridge');
+    const { createMcpHandler } = await import('../src/mcp/server');
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-agent-test-'));
+    const tabMap = new Map<
+      string,
+      {
+        id: string;
+        title: string;
+        url: string;
+        isLoading: boolean;
+        canGoBack: boolean;
+        canGoForward: boolean;
+        nodeId: string;
+        partition: string;
+        createdAt: number;
+      }
+    >();
+    const seedTab = {
+      id: 'tab_1',
+      title: 'Example Domain',
+      url: 'https://example.com/',
+      isLoading: false,
+      canGoBack: false,
+      canGoForward: false,
+      nodeId: 'direct',
+      partition: 'persist:tab-tab_1',
+      createdAt: Date.now(),
+    };
+    tabMap.set(seedTab.id, seedTab);
+    let activeId: string | null = seedTab.id;
+    const executedActions: string[] = [];
+
+    const makeSnapshot = (tabId: string) => {
+      const t = tabMap.get(tabId) ?? seedTab;
+      const snap = {
+        tabId: t.id,
+        url: t.url,
+        title: t.title,
+        viewport: { width: 1280, height: 800, scrollX: 0, scrollY: 0, scrollHeight: 1600 },
+        headings: [{ level: 1, text: 'Example Domain' }],
+        elements: [
+          {
+            ref: 'e1',
+            tag: 'a',
+            role: 'link',
+            text: 'More information...',
+            href: 'https://www.iana.org/domains/example',
+            inViewport: true,
+            rect: { x: 20, y: 120, width: 140, height: 24 },
+          },
+        ],
+        readableText: 'This domain is for use in illustrative examples.',
+        markdown: '',
+        capturedAt: Date.now(),
+      };
+      snap.markdown = formatSnapshotAsMarkdown(snap);
+      return snap;
+    };
+
+    const server = new AgentControlServer({
+      userDataDir: root,
+      settings: {
+        apiEnabled: true,
+        apiPort: 0,
+        requireAuth: false,
+        authToken: 'secret-token-123',
+        cdpEnabled: true,
+        cdpPort: 9222,
+        highlightActions: true,
+      },
+      adapter: {
+        getWindows: () => [{ windowId: 1, focused: true, tabCount: tabMap.size, activeTabId: activeId }],
+        listTabs: () =>
+          [...tabMap.values()].map((t) => ({ ...t, windowId: 1, active: t.id === activeId })),
+        getTab: (tabId) => {
+          const found = tabMap.get(tabId);
+          return found ? { ...found, windowId: 1, active: found.id === activeId } : undefined;
+        },
+        getActiveTabId: () => activeId,
+        createTab: async (opts) => {
+          const id = `tab_${tabMap.size + 1}`;
+          const created = {
+            id,
+            title: opts?.url || '新标签页',
+            url: opts?.url || 'about:home',
+            isLoading: false,
+            canGoBack: false,
+            canGoForward: false,
+            nodeId: opts?.nodeId || 'direct',
+            partition: `persist:tab-${id}`,
+            createdAt: Date.now(),
+          };
+          tabMap.set(id, created);
+          activeId = id;
+          return created;
+        },
+        closeTab: async (tabId) => {
+          const ok = tabMap.delete(tabId);
+          if (activeId === tabId) activeId = [...tabMap.keys()][0] ?? null;
+          return ok;
+        },
+        activateTab: async (tabId) => {
+          if (!tabMap.has(tabId)) return false;
+          activeId = tabId;
+          return true;
+        },
+        detachTab: async (tabId) => {
+          const found = tabMap.get(tabId);
+          return found ? { windowId: 2, tab: found } : null;
+        },
+        setTabNode: async (tabId, nodeId) => {
+          const found = tabMap.get(tabId);
+          if (!found) return null;
+          found.nodeId = nodeId;
+          return found;
+        },
+        clearTabData: async () => true,
+        navigateTab: async (tabId, url) => {
+          const found = tabMap.get(tabId);
+          if (!found) return null;
+          found.url = url;
+          return found;
+        },
+        goBack: async () => true,
+        goForward: async () => true,
+        reloadTab: async () => true,
+        stopTab: async () => true,
+        getSnapshot: async (tabId) => makeSnapshot(tabId),
+        getText: async () => 'This domain is for use in illustrative examples.',
+        getScreenshot: async () => ({
+          format: 'png',
+          mimeType: 'image/png',
+          base64: Buffer.from('pngbytes').toString('base64'),
+          width: 100,
+          height: 80,
+        }),
+        getConsoleLogs: () => [],
+        click: async (_tabId, p) => {
+          executedActions.push(`click:${p.ref ?? p.selector ?? ''}`);
+          return { ok: true };
+        },
+        type: async (_tabId, p) => {
+          executedActions.push(`type:${p.text}`);
+          return { ok: true };
+        },
+        press: async (_tabId, p) => {
+          executedActions.push(`press:${p.key}`);
+          return { ok: true };
+        },
+        select: async () => ({ ok: true }),
+        scroll: async () => ({ ok: true, scrollX: 0, scrollY: 300 }),
+        wait: async () => ({ ok: true, matched: true }),
+        eval: async () => 42,
+        listNodes: () => [],
+        testNode: async () => null,
+        listExtensions: () => [],
+        installExtensionZip: async () => {
+          throw new Error('not needed');
+        },
+        listSkills: () => [
+          {
+            id: 'skill_multi_ip_check',
+            name: '多地区出口 IP 巡检',
+            description: 'demo',
+            steps: [{ type: 'navigate', url: 'https://api.ip.sb/geoip' }, { type: 'snapshot' }],
+            createdAt: Date.now(),
+            runCount: 0,
+          },
+        ],
+        runSkill: async (skillId, targets) => ({
+          skillId,
+          skillName: '多地区出口 IP 巡检',
+          startedAt: Date.now(),
+          durationMs: 12,
+          results: targets.map((t, idx) => ({
+            targetNodeId: t,
+            resolvedNodeName: t,
+            exitIp: `198.51.100.${idx + 1}`,
+            tabId: `tab_${idx + 1}`,
+            url: 'https://api.ip.sb/geoip',
+            ok: true,
+            summary: 'ok',
+            tokensSaved: 400,
+            tokensUsed: 80,
+          })),
+          taskRecord: {
+            id: 'task_demo',
+            title: '多地区出口 IP 巡检',
+            clientName: 'Antigravity Test',
+            status: 'done',
+            startedAt: Date.now(),
+            durationMs: 12,
+            tokensSaved: 800,
+            tokensUsed: 160,
+            steps: [{ type: 'snapshot' }],
+          },
+        }),
+        listTasks: () => [],
+        getStats: () => ({
+          totalTasks: 1,
+          totalActions: 2,
+          tokensSaved: 800,
+          tokensUsed: 160,
+          secondsSaved: 20,
+        }),
+      },
+    });
+
+    try {
+      const status = await server.start();
+      assert.equal(status.running, true);
+      assert.ok(status.port > 0);
+      assert.equal(fs.existsSync(path.join(root, 'agent-endpoint.json')), true);
+
+      // 1. Cross-origin CSRF protection
+      const csrfRes = await fetch(`${status.url}/api/v1/tabs`, {
+        headers: { Origin: 'https://evil.example' },
+      });
+      assert.equal(csrfRes.status, 403);
+
+      // 2. Health & Capabilities
+      const health = (await (await fetch(`${status.url}/api/v1/health`)).json()) as {
+        ok: boolean;
+        tabCount: number;
+      };
+      assert.equal(health.ok, true);
+      assert.equal(health.tabCount, 1);
+
+      // 3. Batch actions & route
+      const routeRes = await fetch(`${status.url}/api/v1/tabs/active/route`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ nodeId: 'country:JP' }),
+      });
+      assert.equal(routeRes.status, 200);
+      assert.equal(tabMap.get('tab_1')?.nodeId, 'country:JP');
+
+      const actRes = await fetch(`${status.url}/api/v1/tabs/active/actions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          actions: [
+            { type: 'click', ref: 'e1' },
+            { type: 'type', ref: 'e2', text: 'hello' },
+            { type: 'press', key: 'Enter' },
+          ],
+          snapshotAfter: true,
+        }),
+      });
+      assert.equal(actRes.status, 200);
+      assert.deepEqual(executedActions, ['click:e1', 'type:hello', 'press:Enter']);
+
+      // 4. Pause / Resume kill-switch
+      await fetch(`${status.url}/api/v1/pause`, { method: 'POST' });
+      const pausedClick = await fetch(`${status.url}/api/v1/tabs/active/click`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ref: 'e1' }),
+      });
+      assert.equal(pausedClick.status, 423);
+      await fetch(`${status.url}/api/v1/resume`, { method: 'POST' });
+
+      // 5. MCP handler over live AgentControlServer (including client tracking + multi-IP skills)
+      const mcp = createMcpHandler(status.url);
+      const initResp = (await mcp({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { clientInfo: { name: 'Antigravity Test' } },
+      })) as {
+        result: { protocolVersion: string };
+      };
+      assert.equal(initResp.result.protocolVersion, '2024-11-05');
+
+      const toolsResp = (await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })) as {
+        result: { tools: Array<{ name: string }> };
+      };
+      assert.ok(toolsResp.result.tools.some((t) => t.name === 'browser_snapshot'));
+      assert.ok(toolsResp.result.tools.some((t) => t.name === 'browser_set_tab_proxy'));
+      assert.ok(toolsResp.result.tools.some((t) => t.name === 'browser_run_skill'));
+
+      const snapResp = (await mcp({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'browser_snapshot', arguments: {} },
+      })) as { result: { content: Array<{ type: string; text?: string }> } };
+      assert.ok(snapResp.result.content[0].text?.includes('[e1]'));
+
+      const skillRunResp = (await mcp({
+        jsonrpc: '2.0',
+        id: 31,
+        method: 'tools/call',
+        params: {
+          name: 'browser_run_skill',
+          arguments: { skillId: 'skill_multi_ip_check', targets: ['country:JP', 'country:US'] },
+        },
+      })) as { result: { content: Array<{ type: string; text?: string }> } };
+      assert.ok(skillRunResp.result.content[0].text?.includes('198.51.100.2'));
+
+      const agentsRes = (await (await fetch(`${status.url}/api/v1/agents`)).json()) as {
+        agents: Array<{ name: string; protocol: string }>;
+      };
+      assert.ok(
+        agentsRes.agents.some((a) => a.name === 'Antigravity Test' && a.protocol === 'mcp')
+      );
+
+      const shotResp = (await mcp({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'browser_screenshot', arguments: {} },
+      })) as { result: { content: Array<{ type: string; data?: string; mimeType?: string }> } };
+      assert.equal(shotResp.result.content[0].type, 'image');
+      assert.equal(shotResp.result.content[0].mimeType, 'image/png');
+
+      // 6. Bearer Token auth enforcement
+      await server.reconfigure({
+        apiEnabled: true,
+        apiPort: status.port,
+        requireAuth: true,
+        authToken: 'secret-token-123',
+        cdpEnabled: true,
+        cdpPort: 9222,
+        highlightActions: true,
+      });
+      const unauth = await fetch(`${status.url}/api/v1/tabs`);
+      assert.equal(unauth.status, 401);
+      const authed = await fetch(`${status.url}/api/v1/tabs`, {
+        headers: { Authorization: 'Bearer secret-token-123' },
+      });
+      assert.equal(authed.status, 200);
+    } finally {
+      await server.stop();
+      assert.equal(fs.existsSync(path.join(root, 'agent-endpoint.json')), false);
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

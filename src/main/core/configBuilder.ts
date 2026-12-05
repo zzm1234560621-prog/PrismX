@@ -15,7 +15,7 @@ import { resolveTargetNode } from '../../shared/countryGroups';
 export const LOCAL_DNS_TAG = 'local-dns';
 export const DIRECT_OUTBOUND_TAG = 'direct';
 export const TUN_INBOUND_TAG = 'tun-in';
-export const TUN_INTERFACE_NAME = 'MultiRouteTUN';
+export const TUN_INTERFACE_NAME = 'PrismXTUN';
 export const TUN_GATEWAY_ADDRESS = '172.19.0.1/30';
 export const TUN_MTU = 9000;
 
@@ -130,7 +130,13 @@ function targetNodeIdOf(rule: AppRouteRule): string {
 }
 
 function ruleMatch(rule: AppRouteRule): RouteRuleConfig {
-  return { [rule.matchType]: [rule.matchValue] };
+  const raw = (rule.matchValue ?? '').trim();
+  if (rule.matchType === 'process_name') {
+    const lower = raw.toLowerCase();
+    const values = lower && lower !== raw ? [raw, lower] : [raw];
+    return { process_name: values };
+  }
+  return { [rule.matchType]: [raw] };
 }
 
 /**
@@ -248,7 +254,12 @@ export function buildTunConfig(
 
   const dnsRules: DnsRuleConfig[] = [];
   for (const rule of enabledRules) {
-    const resolvedId = resolvedTargetIdMap.get(targetNodeIdOf(rule));
+    const targetId = targetNodeIdOf(rule);
+    if (targetId === DIRECT_OUTBOUND_TAG) {
+      dnsRules.push({ ...ruleMatch(rule), server: LOCAL_DNS_TAG });
+      continue;
+    }
+    const resolvedId = resolvedTargetIdMap.get(targetId);
     if (!resolvedId) continue;
     dnsRules.push({ ...ruleMatch(rule), server: `dns-${resolvedId}` });
   }
@@ -264,6 +275,8 @@ export function buildTunConfig(
     { action: 'sniff' },
     { protocol: 'dns', action: 'hijack-dns' },
     { ip_is_private: true, outbound: DIRECT_OUTBOUND_TAG },
+    // Prevent TUN from capturing the separate browser-core sing-box.exe process
+    { process_name: ['sing-box.exe'], outbound: DIRECT_OUTBOUND_TAG },
   ];
 
   for (const rule of enabledRules) {

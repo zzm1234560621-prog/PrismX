@@ -1,9 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  AiAgentSettings,
+  AiSkill,
+  AiTaskRecord,
+  AiUsageStats,
   AppRouteRule,
   BookmarkItem,
   HistoryItem,
+  InstalledExtension,
   ProxyNode,
   Subscription,
   TunSettings,
@@ -15,7 +20,12 @@ export interface PersistedState {
   appRules: AppRouteRule[];
   bookmarks: BookmarkItem[];
   history: HistoryItem[];
+  extensions: InstalledExtension[];
   tunSettings: TunSettings;
+  aiSettings: AiAgentSettings;
+  aiSkills: AiSkill[];
+  aiTasks: AiTaskRecord[];
+  aiStats: AiUsageStats;
 }
 
 export interface StateStoreOptions {
@@ -36,6 +46,76 @@ export function createDefaultTunSettings(): TunSettings {
   };
 }
 
+/** Fresh default AI Agent control & CDP settings. */
+export function createDefaultAiSettings(): AiAgentSettings {
+  return {
+    apiEnabled: true,
+    apiPort: 19222,
+    requireAuth: false,
+    authToken: '',
+    cdpEnabled: true,
+    cdpPort: 9222,
+    highlightActions: true,
+  };
+}
+
+export function createDefaultAiSkills(): AiSkill[] {
+  const now = Date.now();
+  return [
+    {
+      id: 'skill_multi_ip_check',
+      name: '多地区出口 IP 巡检',
+      description: '在多个国家/节点同时打开 IP 检测接口并抓取各出口真实地理位置与 ASN 信息。',
+      builtIn: true,
+      defaultTargets: ['direct'],
+      steps: [
+        { type: 'navigate', url: 'https://api.ip.sb/geoip' },
+        { type: 'snapshot' },
+      ],
+      createdAt: now,
+      runCount: 0,
+    },
+    {
+      id: 'skill_multi_region_search',
+      name: '多地区搜索结果对比',
+      description: '使用不同国家节点并发访问搜索引擎并提取结构化 Markdown 快照，对比地区差异。',
+      builtIn: true,
+      defaultTargets: ['direct'],
+      variables: [{ key: 'query', label: '搜索关键词', defaultValue: 'AI browser' }],
+      steps: [
+        { type: 'navigate', url: 'https://www.bing.com/search?q={{query}}' },
+        { type: 'snapshot' },
+      ],
+      createdAt: now,
+      runCount: 0,
+    },
+    {
+      id: 'skill_clean_page_audit',
+      name: '独立身份网页 AI 体检',
+      description: '以指定 IP 身份打开任意网页，提取交互元素引用 (@e1..@eN) 与正文摘要。',
+      builtIn: true,
+      defaultTargets: ['direct'],
+      variables: [{ key: 'url', label: '目标网址', defaultValue: 'https://httpbin.org/ip' }],
+      steps: [
+        { type: 'navigate', url: '{{url}}' },
+        { type: 'snapshot' },
+      ],
+      createdAt: now,
+      runCount: 0,
+    },
+  ];
+}
+
+export function createDefaultAiStats(): AiUsageStats {
+  return {
+    totalTasks: 0,
+    totalActions: 0,
+    tokensSaved: 0,
+    tokensUsed: 0,
+    secondsSaved: 0,
+  };
+}
+
 /** Fresh default persisted state. */
 export function createDefaultState(): PersistedState {
   return {
@@ -44,7 +124,12 @@ export function createDefaultState(): PersistedState {
     appRules: [],
     bookmarks: [],
     history: [],
+    extensions: [],
     tunSettings: createDefaultTunSettings(),
+    aiSettings: createDefaultAiSettings(),
+    aiSkills: createDefaultAiSkills(),
+    aiTasks: [],
+    aiStats: createDefaultAiStats(),
   };
 }
 
@@ -98,6 +183,45 @@ function sanitizeTunSettings(value: unknown): TunSettings {
     defaultOutbound,
     strictRoute:
       typeof value['strictRoute'] === 'boolean' ? value['strictRoute'] : defaults.strictRoute,
+  };
+}
+
+function sanitizePort(value: unknown, fallback: number): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isInteger(n) || n < 1024 || n > 65535) return fallback;
+  return n;
+}
+
+function sanitizeAiSettings(value: unknown): AiAgentSettings {
+  const defaults = createDefaultAiSettings();
+  if (!isRecord(value)) return defaults;
+
+  return {
+    apiEnabled: typeof value['apiEnabled'] === 'boolean' ? value['apiEnabled'] : defaults.apiEnabled,
+    apiPort: sanitizePort(value['apiPort'], defaults.apiPort),
+    requireAuth:
+      typeof value['requireAuth'] === 'boolean' ? value['requireAuth'] : defaults.requireAuth,
+    authToken: typeof value['authToken'] === 'string' ? value['authToken'].trim() : defaults.authToken,
+    cdpEnabled: typeof value['cdpEnabled'] === 'boolean' ? value['cdpEnabled'] : defaults.cdpEnabled,
+    cdpPort: sanitizePort(value['cdpPort'], defaults.cdpPort),
+    highlightActions:
+      typeof value['highlightActions'] === 'boolean'
+        ? value['highlightActions']
+        : defaults.highlightActions,
+  };
+}
+
+function sanitizeAiStats(value: unknown): AiUsageStats {
+  const defaults = createDefaultAiStats();
+  if (!isRecord(value)) return defaults;
+  const nonNeg = (v: unknown) =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0;
+  return {
+    totalTasks: nonNeg(value['totalTasks']),
+    totalActions: nonNeg(value['totalActions']),
+    tokensSaved: nonNeg(value['tokensSaved']),
+    tokensUsed: nonNeg(value['tokensUsed']),
+    secondsSaved: nonNeg(value['secondsSaved']),
   };
 }
 
@@ -200,6 +324,15 @@ export class StateStore {
       return this.getSnapshot();
     }
 
+    const loadedSkills = sanitizeArray<AiSkill>(parsed['aiSkills'], 'aiSkills', this.warn);
+    const defaultSkills = createDefaultAiSkills();
+    const existingIds = new Set(loadedSkills.map((s) => s.id));
+    for (const def of defaultSkills) {
+      if (!existingIds.has(def.id)) {
+        loadedSkills.push(def);
+      }
+    }
+
     this.state = {
       nodes: sanitizeArray<ProxyNode>(parsed['nodes'], 'nodes', this.warn),
       subscriptions: sanitizeArray<Subscription>(
@@ -210,7 +343,12 @@ export class StateStore {
       appRules: sanitizeArray<AppRouteRule>(parsed['appRules'], 'appRules', this.warn),
       bookmarks: sanitizeArray<BookmarkItem>(parsed['bookmarks'], 'bookmarks', this.warn),
       history: sanitizeArray<HistoryItem>(parsed['history'], 'history', this.warn),
+      extensions: sanitizeArray<InstalledExtension>(parsed['extensions'], 'extensions', this.warn),
       tunSettings: sanitizeTunSettings(parsed['tunSettings']),
+      aiSettings: sanitizeAiSettings(parsed['aiSettings']),
+      aiSkills: loadedSkills,
+      aiTasks: sanitizeArray<AiTaskRecord>(parsed['aiTasks'], 'aiTasks', this.warn).slice(0, 100),
+      aiStats: sanitizeAiStats(parsed['aiStats']),
     };
 
     return this.getSnapshot();
@@ -228,12 +366,22 @@ export class StateStore {
       if (partial.appRules !== undefined) this.state.appRules = partial.appRules;
       if (partial.bookmarks !== undefined) this.state.bookmarks = partial.bookmarks;
       if (partial.history !== undefined) this.state.history = partial.history;
+      if (partial.extensions !== undefined) this.state.extensions = partial.extensions;
       if (partial.tunSettings !== undefined) {
         this.state.tunSettings = sanitizeTunSettings({
           ...this.state.tunSettings,
           ...partial.tunSettings,
         });
       }
+      if (partial.aiSettings !== undefined) {
+        this.state.aiSettings = sanitizeAiSettings({
+          ...this.state.aiSettings,
+          ...partial.aiSettings,
+        });
+      }
+      if (partial.aiSkills !== undefined) this.state.aiSkills = partial.aiSkills;
+      if (partial.aiTasks !== undefined) this.state.aiTasks = partial.aiTasks;
+      if (partial.aiStats !== undefined) this.state.aiStats = sanitizeAiStats(partial.aiStats);
     }
 
     this.persist();
@@ -313,6 +461,70 @@ export class StateStore {
   clearHistory(persist = true): void {
     this.state.history = [];
     if (persist) this.persist();
+  }
+
+  getExtensions(): InstalledExtension[] {
+    return this.state.extensions;
+  }
+
+  setExtensions(extensions: InstalledExtension[], persist = true): InstalledExtension[] {
+    this.state.extensions = extensions;
+    if (persist) this.persist();
+    return this.state.extensions;
+  }
+
+  getAiSettings(): AiAgentSettings {
+    return this.state.aiSettings;
+  }
+
+  setAiSettings(patch: Partial<AiAgentSettings>, persist = true): AiAgentSettings {
+    this.state.aiSettings = sanitizeAiSettings({ ...this.state.aiSettings, ...patch });
+    if (persist) this.persist();
+    return this.state.aiSettings;
+  }
+
+  getAiSkills(): AiSkill[] {
+    return this.state.aiSkills;
+  }
+
+  setAiSkills(skills: AiSkill[], persist = true): AiSkill[] {
+    this.state.aiSkills = skills;
+    if (persist) this.persist();
+    return this.state.aiSkills;
+  }
+
+  getAiTasks(): AiTaskRecord[] {
+    return this.state.aiTasks;
+  }
+
+  addAiTask(task: AiTaskRecord, persist = true): AiTaskRecord[] {
+    this.state.aiTasks = [task, ...this.state.aiTasks].slice(0, 100);
+    if (persist) this.persist();
+    return this.state.aiTasks;
+  }
+
+  clearAiTasks(persist = true): void {
+    this.state.aiTasks = [];
+    if (persist) this.persist();
+  }
+
+  getAiStats(): AiUsageStats {
+    return this.state.aiStats;
+  }
+
+  addAiUsage(
+    delta: Partial<AiUsageStats>,
+    persist = true
+  ): AiUsageStats {
+    this.state.aiStats = {
+      totalTasks: this.state.aiStats.totalTasks + Math.max(0, Math.round(delta.totalTasks ?? 0)),
+      totalActions: this.state.aiStats.totalActions + Math.max(0, Math.round(delta.totalActions ?? 0)),
+      tokensSaved: this.state.aiStats.tokensSaved + Math.max(0, Math.round(delta.tokensSaved ?? 0)),
+      tokensUsed: this.state.aiStats.tokensUsed + Math.max(0, Math.round(delta.tokensUsed ?? 0)),
+      secondsSaved: this.state.aiStats.secondsSaved + Math.max(0, Math.round(delta.secondsSaved ?? 0)),
+    };
+    if (persist) this.persist();
+    return this.state.aiStats;
   }
 
   /** Atomically write the current in-memory state to `state.json`. */

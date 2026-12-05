@@ -39,10 +39,10 @@ export default function HomeHub({
           {/* Top Software Banner */}
           <header className="hub-header">
             <div className="hub-title-row">
-              <span className="brand-mark brand-mark-lg" aria-hidden="true">MR</span>
+              <span className="brand-mark brand-mark-lg" aria-hidden="true">PX</span>
               <div>
-                <h1>MultiRoute 控制中心</h1>
-                <p>多 IP 隔离浏览器与 Windows 本机应用分流套件</p>
+                <h1>PrismX 棱镜工作台</h1>
+                <p>多 IP 隔离网页、本机软件 TUN 分流与 AI 多 IP 自动化中枢</p>
               </div>
             </div>
             <div className="hub-status-strip">

@@ -273,7 +273,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
             <div>
               <h2>虚拟网卡状态与默认出口</h2>
               <p className="card-sub">
-                首次开启会请求一次 Windows 管理员权限创建虚拟网卡 MultiRouteTUN，之后修改规则可免弹窗热重载，关闭应用自动清理。
+                首次开启会请求一次 Windows 管理员权限创建虚拟网卡 PrismXTUN，之后修改规则可免弹窗热重载，关闭应用自动清理。
               </p>
             </div>
             <span className={`chip ${coreStatus.tunRunning ? 'chip-ok' : ''}`}>

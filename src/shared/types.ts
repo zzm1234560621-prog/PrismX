@@ -93,6 +93,216 @@ export interface DownloadItem {
   startedAt: number;
 }
 
+export interface InstalledExtension {
+  id: string;
+  chromeId?: string;
+  name: string;
+  version: string;
+  description?: string;
+  manifestVersion?: number;
+  permissions?: string[];
+  dirPath: string;
+  enabled: boolean;
+  popupPath?: string;
+  optionsPath?: string;
+  iconDataUrl?: string;
+  installedAt: number;
+  lastError?: string;
+}
+
+export interface AiAgentSettings {
+  apiEnabled: boolean;
+  apiPort: number;
+  requireAuth: boolean;
+  authToken: string;
+  cdpEnabled: boolean;
+  cdpPort: number;
+  highlightActions: boolean;
+}
+
+export interface AgentServerStatus {
+  running: boolean;
+  url: string;
+  port: number;
+  requireAuth: boolean;
+  paused: boolean;
+  cdpEnabled: boolean;
+  cdpPort: number;
+  cdpUrl: string;
+  cdpActive: boolean;
+  lastError?: string;
+  activeAgentTabId?: string | null;
+  activeAgentAt?: number;
+}
+
+export interface AgentActionLogEntry {
+  id: number;
+  timestamp: string;
+  method: string;
+  path: string;
+  action: string;
+  tabId?: string;
+  summary: string;
+  ok: boolean;
+  durationMs: number;
+  error?: string;
+}
+
+export interface AgentElementInfo {
+  ref: string;
+  tag: string;
+  role: string;
+  text: string;
+  ariaLabel?: string;
+  name?: string;
+  type?: string;
+  placeholder?: string;
+  value?: string;
+  href?: string;
+  checked?: boolean;
+  disabled?: boolean;
+  inViewport: boolean;
+  rect: { x: number; y: number; width: number; height: number };
+}
+
+export interface AgentPageSnapshot {
+  tabId: string;
+  url: string;
+  title: string;
+  lang?: string;
+  viewport: {
+    width: number;
+    height: number;
+    scrollX: number;
+    scrollY: number;
+    scrollHeight: number;
+  };
+  headings: Array<{ level: number; text: string }>;
+  elements: AgentElementInfo[];
+  readableText: string;
+  markdown: string;
+  rawHtmlChars?: number;
+  capturedAt: number;
+}
+
+export interface AiSkillVariable {
+  key: string;
+  label: string;
+  defaultValue: string;
+}
+
+export interface AiSkillStep {
+  type:
+    | 'route'
+    | 'navigate'
+    | 'click'
+    | 'type'
+    | 'press'
+    | 'select'
+    | 'scroll'
+    | 'wait'
+    | 'snapshot'
+    | 'sleep';
+  nodeId?: string;
+  url?: string;
+  ref?: string;
+  selector?: string;
+  text?: string;
+  key?: string;
+  direction?: 'up' | 'down' | 'top' | 'bottom';
+  amount?: number;
+  value?: string;
+  label?: string;
+  ms?: number;
+}
+
+export interface AiSkill {
+  id: string;
+  name: string;
+  description: string;
+  builtIn?: boolean;
+  defaultTargets?: string[];
+  variables?: AiSkillVariable[];
+  steps: AiSkillStep[];
+  createdAt: number;
+  lastRunAt?: number;
+  runCount: number;
+}
+
+export interface AiTaskRecord {
+  id: string;
+  title: string;
+  clientName: string;
+  tabId?: string;
+  url?: string;
+  nodeId?: string;
+  exitIp?: string;
+  targets?: string[];
+  status: 'done' | 'error';
+  startedAt: number;
+  durationMs: number;
+  tokensSaved: number;
+  tokensUsed: number;
+  steps: AiSkillStep[];
+  summary?: string;
+  error?: string;
+}
+
+export interface AiUsageStats {
+  totalTasks: number;
+  totalActions: number;
+  tokensSaved: number;
+  tokensUsed: number;
+  secondsSaved: number;
+}
+
+export interface ConnectedAgentInfo {
+  id: string;
+  name: string;
+  protocol: 'mcp' | 'http' | 'cdp';
+  lastSeenAt: number;
+  requestCount: number;
+}
+
+export interface SkillRunTargetResult {
+  targetNodeId: string;
+  resolvedNodeName: string;
+  exitIp?: string;
+  tabId: string;
+  url: string;
+  ok: boolean;
+  summary: string;
+  error?: string;
+  tokensSaved: number;
+  tokensUsed: number;
+}
+
+export interface SkillRunResult {
+  skillId: string;
+  skillName: string;
+  startedAt: number;
+  durationMs: number;
+  results: SkillRunTargetResult[];
+  taskRecord: AiTaskRecord;
+}
+
+export interface TabConsoleEntry {
+  level: number;
+  message: string;
+  line: number;
+  sourceId: string;
+  timestamp: number;
+}
+
+export interface McpServerInfo {
+  serverScriptPath: string;
+  nodePath: string;
+  apiUrl: string;
+  requireAuth: boolean;
+  authToken: string;
+  cdpUrl: string;
+}
+
 export interface FindResultPayload {
   tabId: string;
   activeMatchOrdinal: number;
@@ -153,7 +363,14 @@ export interface AppStateSnapshot {
   appRules: AppRouteRule[];
   bookmarks: BookmarkItem[];
   history: HistoryItem[];
+  extensions: InstalledExtension[];
   tunSettings: TunSettings;
+  aiSettings: AiAgentSettings;
+  aiSkills: AiSkill[];
+  aiTasks: AiTaskRecord[];
+  aiStats: AiUsageStats;
+  connectedAgents: ConnectedAgentInfo[];
+  agentStatus: AgentServerStatus;
   coreStatus: CoreStatus;
 }
 
@@ -211,6 +428,40 @@ export interface ElectronAPI {
   setSplitBounds: (left: ViewportBounds, right: ViewportBounds) => Promise<void>;
   setBrowserBounds: (bounds: ViewportBounds) => Promise<void>;
   setBrowserVisible: (visible: boolean) => Promise<void>;
+  detachTabToNewWindow: (tabId: string, screenX?: number, screenY?: number) => Promise<void>;
+  notifyTabDragMove: (dragging: boolean) => Promise<void>;
+  reorderTabs: (fromIndex: number, toIndex: number) => Promise<void>;
+  showTabContextMenu: (tabId: string) => Promise<void>;
+
+  // Chrome / Zip Extensions
+  installExtensionZip: (zipPath?: string) => Promise<InstalledExtension | null>;
+  installExtensionFolder: () => Promise<InstalledExtension | null>;
+  toggleExtension: (extId: string, enabled: boolean) => Promise<InstalledExtension | null>;
+  reloadExtension: (extId: string) => Promise<InstalledExtension | null>;
+  removeExtension: (extId: string) => Promise<void>;
+  openExtensionPage: (extId: string, page: 'popup' | 'options') => Promise<void>;
+  openExtensionPopupWindow: (extId: string) => Promise<void>;
+  openExtensionFolder: (extId: string) => Promise<void>;
+  getPathForFile: (file: File) => string;
+
+  // AI Agent Control & MCP
+  updateAiSettings: (patch: Partial<AiAgentSettings>) => Promise<AiAgentSettings>;
+  getAgentLogs: () => Promise<AgentActionLogEntry[]>;
+  clearAgentLogs: () => Promise<void>;
+  setAgentPaused: (paused: boolean) => Promise<AgentServerStatus>;
+  previewTabSnapshot: (tabId: string) => Promise<AgentPageSnapshot>;
+  getMcpServerInfo: () => Promise<McpServerInfo>;
+  saveAiSkill: (
+    skill: Omit<AiSkill, 'id' | 'createdAt' | 'runCount'> & { id?: string }
+  ) => Promise<AiSkill>;
+  deleteAiSkill: (skillId: string) => Promise<void>;
+  runAiSkill: (
+    skillId: string,
+    targets: string[],
+    vars?: Record<string, string>
+  ) => Promise<SkillRunResult>;
+  makeSkillFromTask: (taskId: string, name?: string) => Promise<AiSkill>;
+  clearAiTasks: () => Promise<void>;
 
   // Bookmarks, History, Downloads & Clear Data
   addBookmark: (title: string, url: string) => Promise<BookmarkItem>;
@@ -235,6 +486,7 @@ export interface ElectronAPI {
   reloadTun: () => Promise<CoreStatus>;
 
   // Window controls (frameless Edge/Chrome title bar)
+  createNewWindow: (options?: { url?: string; nodeId?: string; incognito?: boolean }) => Promise<void>;
   windowMinimize: () => Promise<void>;
   windowToggleMaximize: () => Promise<boolean>;
   windowToggleFullscreen: () => Promise<boolean>;
@@ -249,4 +501,6 @@ export interface ElectronAPI {
   onWindowMaximized: (cb: (maximized: boolean) => void) => () => void;
   onDownloadsUpdated: (cb: (items: DownloadItem[]) => void) => () => void;
   onFindResult: (cb: (result: FindResultPayload) => void) => () => void;
+  onAgentLogAppended: (cb: (entry: AgentActionLogEntry) => void) => () => void;
+  onTabDropHighlight: (cb: (highlighted: boolean) => void) => () => void;
 }

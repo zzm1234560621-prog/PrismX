@@ -1,12 +1,13 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { session, WebContentsView } from 'electron';
-import type { BrowserWindow, NativeImage, NavigationHistory, Session } from 'electron';
+import type { BrowserWindow, NativeImage, NavigationHistory, Session, WebContents } from 'electron';
 import type {
   BrowserTabState,
   DownloadItem,
   FindResultPayload,
   ProxyNode,
+  TabConsoleEntry,
   ViewportBounds,
 } from '../../shared/types';
 import { resolveTargetNode } from '../../shared/countryGroups';
@@ -27,6 +28,7 @@ export interface CreateTabOptions {
   url?: string;
   nodeId?: string;
   incognito?: boolean;
+  partition?: string;
 }
 
 export interface TabManagerCallbacks {
@@ -34,6 +36,14 @@ export interface TabManagerCallbacks {
   onFindResult?: (payload: FindResultPayload) => void;
   onDownloadUpdate?: (item: DownloadItem) => void;
   onHistoryVisit?: (visit: { url: string; title: string; nodeId: string }) => void;
+  onSessionCreated?: (ses: Session) => Promise<void> | void;
+}
+
+export interface DetachedTab {
+  readonly state: BrowserTabState;
+  readonly view: WebContentsView;
+  readonly ses: Session;
+  readonly appliedPort: number | null;
 }
 
 interface ManagedTab {
@@ -41,6 +51,8 @@ interface ManagedTab {
   readonly view: WebContentsView;
   readonly ses: Session;
   appliedPort: number | null;
+  consoleLogs: TabConsoleEntry[];
+  disposeListeners: () => void;
 }
 
 function splitHost(value: string): string {
@@ -71,7 +83,7 @@ export function normalizeUrl(input: string): string {
   if (!raw) return HOME_URL;
   const lower = raw.toLowerCase();
   if (lower === HOME_URL) return HOME_URL;
-  if (lower.startsWith('about:')) return raw;
+  if (lower.startsWith('about:') || lower.startsWith('chrome-extension://')) return raw;
   if (/^https?:\/\//i.test(raw)) return raw;
   if (looksLikeHostOrIp(raw)) {
     const scheme = isLocalHost(splitHost(raw)) ? 'http' : 'https';
@@ -147,12 +159,14 @@ export class TabManager {
   async createTab(options: CreateTabOptions = {}): Promise<BrowserTabState> {
     const id = makeTabId();
     const incognito = Boolean(options.incognito);
-    const partition = incognito ? `incognito-${id}` : `persist:tab-${id}`;
+    const partition =
+      options.partition?.trim() || (incognito ? `incognito-${id}` : `persist:tab-${id}`);
     const nodeId = options.nodeId?.trim() || DIRECT_NODE_ID;
     const url = normalizeUrl(options.url ?? '');
     const ses = session.fromPartition(partition);
 
     this.bindDownloadsForSession(ses);
+    await this.callbacks.onSessionCreated?.(ses);
 
     let appliedPort: number | null = null;
     try {
@@ -184,15 +198,18 @@ export class TabManager {
       createdAt: Date.now(),
     };
 
-    const tab: ManagedTab = { state, view, ses, appliedPort };
+    const tab: ManagedTab = {
+      state,
+      view,
+      ses,
+      appliedPort,
+      consoleLogs: [],
+      disposeListeners: () => {},
+    };
     this.tabs.set(id, tab);
-    this.wireTabEvents(tab);
+    tab.disposeListeners = this.wireTabEvents(tab);
 
     view.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
-    view.webContents.setWindowOpenHandler(({ url: popupUrl }) => {
-      void this.createTab({ url: popupUrl, nodeId: tab.state.nodeId, incognito });
-      return { action: 'deny' };
-    });
 
     this.activeTabId = id;
     if (this.splitTabId === id) {
@@ -450,9 +467,11 @@ export class TabManager {
     const active = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
     if (!active || active.state.url === HOME_URL) return;
     if (this.win.isDestroyed() || active.view.webContents.isDestroyed()) return;
-    if (this.attachedTabIds.has(active.state.id)) {
-      active.view.setBounds(normalized);
+    if (!this.attachedTabIds.has(active.state.id)) {
+      this.syncViewAttachment();
+      return;
     }
+    active.view.setBounds(normalized);
   }
 
   setBrowserVisible(visible: boolean): void {
@@ -485,6 +504,145 @@ export class TabManager {
     };
   }
 
+  getTab(tabId: string): BrowserTabState | undefined {
+    const found = this.tabs.get(tabId);
+    return found ? { ...found.state } : undefined;
+  }
+
+  getTabWebContents(tabId: string): WebContents | null {
+    const found = this.tabs.get(tabId);
+    if (!found || found.view.webContents.isDestroyed()) return null;
+    return found.view.webContents;
+  }
+
+  getTabConsoleLogs(tabId: string): TabConsoleEntry[] {
+    const found = this.tabs.get(tabId);
+    return found ? [...found.consoleLogs] : [];
+  }
+
+  async waitForTabLoad(tabId: string, timeoutMs = 15000): Promise<boolean> {
+    const found = this.tabs.get(tabId);
+    if (!found) return false;
+    if (!found.state.isLoading) return true;
+    const wc = found.view.webContents;
+    if (wc.isDestroyed()) return false;
+
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!wc.isDestroyed()) {
+          wc.removeListener('did-stop-loading', onStop);
+          wc.removeListener('did-fail-load', onStop);
+        }
+        resolve(ok);
+      };
+      const onStop = () => done(true);
+      const timer = setTimeout(() => done(false), Math.max(200, timeoutMs));
+      wc.once('did-stop-loading', onStop);
+      wc.once('did-fail-load', onStop);
+    });
+  }
+
+  getAllSessions(): Session[] {
+    return [...this.tabs.values()].map((t) => t.ses);
+  }
+
+  reorderTabs(fromIndex: number, toIndex: number): void {
+    const entries = [...this.tabs.entries()];
+    if (
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= entries.length ||
+      toIndex >= entries.length ||
+      fromIndex === toIndex
+    ) {
+      return;
+    }
+    const [moved] = entries.splice(fromIndex, 1);
+    entries.splice(toIndex, 0, moved);
+    this.tabs.clear();
+    for (const [k, v] of entries) {
+      this.tabs.set(k, v);
+    }
+    this.emitTabs();
+  }
+
+  detachTab(tabId: string): DetachedTab | null {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return null;
+
+    const ids = [...this.tabs.keys()];
+    const index = ids.indexOf(tabId);
+    const wasActive = this.activeTabId === tabId;
+
+    tab.disposeListeners();
+    this.tabs.delete(tabId);
+    this.attachedTabIds.delete(tabId);
+    if (this.splitTabId === tabId) {
+      this.splitTabId = null;
+    }
+
+    try {
+      tab.view.setVisible(false);
+    } catch {}
+    this.detachView(tab.view);
+
+    if (wasActive) {
+      const remaining = ids.filter((candidate) => candidate !== tabId);
+      this.activeTabId =
+        remaining.length === 0
+          ? null
+          : remaining[Math.min(Math.max(index, 0), remaining.length - 1)] ?? null;
+      if (this.splitTabId === this.activeTabId) {
+        this.splitTabId = null;
+      }
+    }
+
+    this.syncViewAttachment();
+    this.emitTabs();
+
+    return {
+      state: tab.state,
+      view: tab.view,
+      ses: tab.ses,
+      appliedPort: tab.appliedPort,
+    };
+  }
+
+  adoptTab(detached: DetachedTab, activate = true): BrowserTabState {
+    this.bindDownloadsForSession(detached.ses);
+    const tab: ManagedTab = {
+      state: detached.state,
+      view: detached.view,
+      ses: detached.ses,
+      appliedPort: detached.appliedPort,
+      consoleLogs: [],
+      disposeListeners: () => {},
+    };
+    this.tabs.set(tab.state.id, tab);
+    tab.disposeListeners = this.wireTabEvents(tab);
+
+    if (!detached.view.webContents.isDestroyed()) {
+      try {
+        detached.view.webContents.setZoomFactor(detached.state.zoomFactor ?? 1);
+      } catch {}
+    }
+
+    if (activate || !this.activeTabId) {
+      this.activeTabId = tab.state.id;
+    }
+    if (this.splitTabId === tab.state.id) {
+      this.splitTabId = null;
+    }
+
+    this.syncViewAttachment();
+    this.emitTabs();
+    return { ...tab.state };
+  }
+
   destroy(): void {
     const tabs = [...this.tabs.values()];
     this.tabs.clear();
@@ -493,6 +651,7 @@ export class TabManager {
     this.attachedTabIds.clear();
 
     for (const tab of tabs) {
+      tab.disposeListeners();
       try {
         tab.view.setVisible(false);
       } catch {}
@@ -518,15 +677,18 @@ export class TabManager {
 
     const desired = new Map<string, { tab: ManagedTab; bounds: ViewportBounds | null }>();
 
+    const hasPositiveSize = (b: ViewportBounds | null): b is ViewportBounds =>
+      Boolean(b && b.width > 0 && b.height > 0);
+
     if (this.browserVisible) {
       if (split) {
-        if (active && active.state.url !== HOME_URL) {
+        if (active && active.state.url !== HOME_URL && hasPositiveSize(this.splitLeftBounds)) {
           desired.set(active.state.id, { tab: active, bounds: this.splitLeftBounds });
         }
-        if (split.state.url !== HOME_URL) {
+        if (split.state.url !== HOME_URL && hasPositiveSize(this.splitRightBounds)) {
           desired.set(split.state.id, { tab: split, bounds: this.splitRightBounds });
         }
-      } else if (active && active.state.url !== HOME_URL) {
+      } else if (active && active.state.url !== HOME_URL && hasPositiveSize(this.viewportBounds)) {
         desired.set(active.state.id, { tab: active, bounds: this.viewportBounds });
       }
     }
@@ -652,10 +814,20 @@ export class TabManager {
     });
   }
 
-  private wireTabEvents(tab: ManagedTab): void {
+  private wireTabEvents(tab: ManagedTab): () => void {
     const wc = tab.view.webContents;
+    if (wc.isDestroyed()) return () => {};
 
-    wc.on('found-in-page', (_event, result) => {
+    wc.setWindowOpenHandler(({ url: popupUrl }) => {
+      void this.createTab({
+        url: popupUrl,
+        nodeId: tab.state.nodeId,
+        incognito: Boolean(tab.state.incognito),
+      });
+      return { action: 'deny' };
+    });
+
+    const onFindInPage = (_event: Electron.Event, result: Electron.Result) => {
       if (!this.isLive(tab)) return;
       this.callbacks.onFindResult?.({
         tabId: tab.state.id,
@@ -663,22 +835,22 @@ export class TabManager {
         matches: result.matches,
         finalUpdate: result.finalUpdate,
       });
-    });
+    };
 
-    wc.on('page-title-updated', (_event, title) => {
+    const onTitleUpdated = (_event: Electron.Event, title: string) => {
       if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
       const nextTitle = (title ?? '').trim();
       if (nextTitle) tab.state.title = nextTitle;
       this.emitTabs();
-    });
+    };
 
-    wc.on('did-start-loading', () => {
+    const onStartLoading = () => {
       if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
       tab.state.isLoading = true;
       this.emitTabs();
-    });
+    };
 
-    wc.on('did-stop-loading', () => {
+    const onStopLoading = () => {
       if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
       const currentUrl = wc.getURL();
       if (currentUrl) tab.state.url = currentUrl;
@@ -686,39 +858,50 @@ export class TabManager {
       this.syncHistory(tab);
       this.emitTabs();
       this.syncViewAttachment();
-    });
+    };
 
-    wc.on('did-navigate', (_event, url) => {
+    const onDidNavigate = (_event: Electron.Event, url: string) => {
       if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
       if (url) tab.state.url = url;
       tab.state.isLoading = false;
       this.syncHistory(tab);
       this.emitTabs();
       this.syncViewAttachment();
-      if (url && !url.startsWith('about:') && !tab.state.incognito) {
+      if (
+        url &&
+        !url.startsWith('about:') &&
+        !url.startsWith('chrome-extension://') &&
+        !tab.state.incognito
+      ) {
         this.callbacks.onHistoryVisit?.({
           url,
           title: tab.state.title || url,
           nodeId: tab.state.nodeId,
         });
       }
-    });
+    };
 
-    wc.on('did-navigate-in-page', (_event, url) => {
+    const onDidNavigateInPage = (_event: Electron.Event, url: string) => {
       if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
       if (url) tab.state.url = url;
       this.syncHistory(tab);
       this.emitTabs();
-    });
+    };
 
-    wc.on('page-favicon-updated', (_event, favicons) => {
+    const onFaviconUpdated = (_event: Electron.Event, favicons: string[]) => {
       if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
       const favicon = Array.isArray(favicons) ? favicons[0] : undefined;
       tab.state.favicon = favicon || undefined;
       this.emitTabs();
-    });
+    };
 
-    wc.on('did-fail-load', (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
+    const onDidFailLoad = (
+      _event: Electron.Event,
+      errorCode: number,
+      _errorDescription: string,
+      validatedURL: string,
+      isMainFrame: boolean
+    ) => {
       if (!this.isLive(tab) || !isMainFrame || tab.state.url === HOME_URL) return;
       if (errorCode === -3) return;
       tab.state.isLoading = false;
@@ -727,6 +910,49 @@ export class TabManager {
       }
       this.syncHistory(tab);
       this.emitTabs();
-    });
+    };
+
+    const onConsoleMessage = (
+      _event: Electron.Event,
+      level: number,
+      message: string,
+      line: number,
+      sourceId: string
+    ) => {
+      if (!this.isLive(tab)) return;
+      tab.consoleLogs.push({
+        level,
+        message: message.slice(0, 1000),
+        line,
+        sourceId,
+        timestamp: Date.now(),
+      });
+      if (tab.consoleLogs.length > 100) {
+        tab.consoleLogs.shift();
+      }
+    };
+
+    wc.on('found-in-page', onFindInPage);
+    wc.on('page-title-updated', onTitleUpdated);
+    wc.on('did-start-loading', onStartLoading);
+    wc.on('did-stop-loading', onStopLoading);
+    wc.on('did-navigate', onDidNavigate);
+    wc.on('did-navigate-in-page', onDidNavigateInPage);
+    wc.on('page-favicon-updated', onFaviconUpdated);
+    wc.on('did-fail-load', onDidFailLoad);
+    wc.on('console-message', onConsoleMessage);
+
+    return () => {
+      if (wc.isDestroyed()) return;
+      wc.removeListener('found-in-page', onFindInPage);
+      wc.removeListener('page-title-updated', onTitleUpdated);
+      wc.removeListener('did-start-loading', onStartLoading);
+      wc.removeListener('did-stop-loading', onStopLoading);
+      wc.removeListener('did-navigate', onDidNavigate);
+      wc.removeListener('did-navigate-in-page', onDidNavigateInPage);
+      wc.removeListener('page-favicon-updated', onFaviconUpdated);
+      wc.removeListener('did-fail-load', onDidFailLoad);
+      wc.removeListener('console-message', onConsoleMessage);
+    };
   }
 }

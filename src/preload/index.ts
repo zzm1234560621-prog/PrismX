@@ -1,5 +1,8 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type {
+  AgentActionLogEntry,
+  AiAgentSettings,
+  AiSkill,
   AppRouteRule,
   AppStateSnapshot,
   BatchTestProgress,
@@ -70,6 +73,47 @@ const api: ElectronAPI = {
     ipcRenderer.invoke('tabs:setSplitBounds', left, right),
   setBrowserBounds: (bounds: ViewportBounds) => ipcRenderer.invoke('tabs:setBounds', bounds),
   setBrowserVisible: (visible: boolean) => ipcRenderer.invoke('tabs:setVisible', visible),
+  detachTabToNewWindow: (tabId: string, screenX?: number, screenY?: number) =>
+    ipcRenderer.invoke('tabs:detachToWindow', tabId, screenX, screenY),
+  notifyTabDragMove: (dragging: boolean) => ipcRenderer.invoke('tabs:dragMove', dragging),
+  reorderTabs: (fromIndex: number, toIndex: number) =>
+    ipcRenderer.invoke('tabs:reorder', fromIndex, toIndex),
+  showTabContextMenu: (tabId: string) => ipcRenderer.invoke('tabs:showContextMenu', tabId),
+
+  // Chrome / Zip Extensions
+  installExtensionZip: (zipPath?: string) => ipcRenderer.invoke('extensions:installZip', zipPath),
+  installExtensionFolder: () => ipcRenderer.invoke('extensions:installFolder'),
+  toggleExtension: (extId: string, enabled: boolean) =>
+    ipcRenderer.invoke('extensions:toggle', extId, enabled),
+  reloadExtension: (extId: string) => ipcRenderer.invoke('extensions:reload', extId),
+  removeExtension: (extId: string) => ipcRenderer.invoke('extensions:remove', extId),
+  openExtensionPage: (extId: string, page: 'popup' | 'options') =>
+    ipcRenderer.invoke('extensions:openPage', extId, page),
+  openExtensionPopupWindow: (extId: string) => ipcRenderer.invoke('extensions:openPopupWindow', extId),
+  openExtensionFolder: (extId: string) => ipcRenderer.invoke('extensions:openFolder', extId),
+  getPathForFile: (file: File) => {
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return '';
+    }
+  },
+
+  // AI Agent Control & MCP
+  updateAiSettings: (patch: Partial<AiAgentSettings>) => ipcRenderer.invoke('ai:updateSettings', patch),
+  getAgentLogs: () => ipcRenderer.invoke('ai:getLogs'),
+  clearAgentLogs: () => ipcRenderer.invoke('ai:clearLogs'),
+  setAgentPaused: (paused: boolean) => ipcRenderer.invoke('ai:setPaused', paused),
+  previewTabSnapshot: (tabId: string) => ipcRenderer.invoke('ai:previewSnapshot', tabId),
+  getMcpServerInfo: () => ipcRenderer.invoke('ai:getMcpInfo'),
+  saveAiSkill: (skill: Omit<AiSkill, 'id' | 'createdAt' | 'runCount'> & { id?: string }) =>
+    ipcRenderer.invoke('ai:saveSkill', skill),
+  deleteAiSkill: (skillId: string) => ipcRenderer.invoke('ai:deleteSkill', skillId),
+  runAiSkill: (skillId: string, targets: string[], vars?: Record<string, string>) =>
+    ipcRenderer.invoke('ai:runSkill', skillId, targets, vars),
+  makeSkillFromTask: (taskId: string, name?: string) =>
+    ipcRenderer.invoke('ai:makeSkillFromTask', taskId, name),
+  clearAiTasks: () => ipcRenderer.invoke('ai:clearTasks'),
 
   // Bookmarks, History, Downloads & Clear Data
   addBookmark: (title: string, url: string) => ipcRenderer.invoke('bookmarks:add', title, url),
@@ -95,6 +139,8 @@ const api: ElectronAPI = {
   reloadTun: () => ipcRenderer.invoke('tun:reload'),
 
   // Window controls
+  createNewWindow: (options?: { url?: string; nodeId?: string; incognito?: boolean }) =>
+    ipcRenderer.invoke('window:createNew', options),
   windowMinimize: () => ipcRenderer.invoke('window:minimize'),
   windowToggleMaximize: () => ipcRenderer.invoke('window:toggleMaximize'),
   windowToggleFullscreen: () => ipcRenderer.invoke('window:toggleFullscreen'),
@@ -111,6 +157,10 @@ const api: ElectronAPI = {
   onWindowMaximized: (cb: (maximized: boolean) => void) => subscribe('events:windowMaximized', cb),
   onDownloadsUpdated: (cb: (items: DownloadItem[]) => void) => subscribe('events:downloadsUpdated', cb),
   onFindResult: (cb: (result: FindResultPayload) => void) => subscribe('events:findResult', cb),
+  onAgentLogAppended: (cb: (entry: AgentActionLogEntry) => void) =>
+    subscribe('events:agentLogAppended', cb),
+  onTabDropHighlight: (cb: (highlighted: boolean) => void) =>
+    subscribe('events:tabDropHighlight', cb),
 };
 
 contextBridge.exposeInMainWorld('api', api);

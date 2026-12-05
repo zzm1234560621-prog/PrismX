@@ -16,7 +16,7 @@ const IPWHO_URL = 'http://ipwho.is/';
 const IPIFY_URL = 'http://api.ipify.org?format=json';
 const AWS_CHECKIP_URL = 'http://checkip.amazonaws.com/';
 const MAX_BODY_BYTES = 256 * 1024;
-const USER_AGENT = 'MultiRouteBrowser/1.0 (node-probe)';
+const USER_AGENT = 'PrismX/1.0 (node-probe)';
 
 export interface ProxyHttpResponse {
   statusCode: number;

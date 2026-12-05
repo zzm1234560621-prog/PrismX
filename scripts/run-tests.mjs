@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const root = process.cwd();
-const outFile = path.join(os.tmpdir(), `multiroute-tests-${process.pid}.cjs`);
+const outFile = path.join(os.tmpdir(), `prismx-tests-${process.pid}.cjs`);
 
 await esbuild.build({
   entryPoints: [path.join(root, 'tests', 'core.test.ts')],

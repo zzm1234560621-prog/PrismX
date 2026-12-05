@@ -122,7 +122,7 @@ function resolveUserDataDir(explicit?: string): string {
     }
   }
   const base = process.env.APPDATA || process.env.LOCALAPPDATA || os.tmpdir();
-  return path.join(base, 'MultiRouteBrowser');
+  return path.join(base, 'PrismX');
 }
 
 function appRootCandidates(): string[] {
@@ -153,7 +153,7 @@ function resourcesPath(): string | undefined {
 
 function resolveSingboxPath(explicit?: string): string {
   if (explicit) return explicit;
-  const fromEnv = process.env.MULTIROUTE_SINGBOX_PATH;
+  const fromEnv = process.env.PRISMX_SINGBOX_PATH || process.env.MULTIROUTE_SINGBOX_PATH;
   if (fromEnv) return fromEnv;
 
   const app = getElectronApp();

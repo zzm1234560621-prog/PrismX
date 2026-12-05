@@ -25,7 +25,7 @@ let zipUrl = `https://github.com/SagerNet/sing-box/releases/download/${defaultVe
 try {
   const apiOut = execFileSync(
     'curl.exe',
-    ['-fsSL', '--max-time', '15', '-H', 'User-Agent: multiroute-browser-setup', 'https://api.github.com/repos/SagerNet/sing-box/releases/latest'],
+    ['-fsSL', '--max-time', '15', '-H', 'User-Agent: prismx-setup', 'https://api.github.com/repos/SagerNet/sing-box/releases/latest'],
     { encoding: 'utf8' }
   );
   const data = JSON.parse(apiOut);

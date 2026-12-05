@@ -455,3 +455,38 @@ export function TranslateIcon(props: IconProps) {
     </Svg>
   );
 }
+
+export function PuzzleIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M10.5 4.2a2 2 0 0 1 3.8.8h3.2a1.5 1.5 0 0 1 1.5 1.5v3.2a2 2 0 1 1 0 3.8v3.5a1.5 1.5 0 0 1-1.5 1.5H14a2 2 0 1 0-4 0H6.5A1.5 1.5 0 0 1 5 17v-3.5a2 2 0 1 1 0-3.8V6.5A1.5 1.5 0 0 1 6.5 5h3.2a2 2 0 0 1 .8-.8Z" />
+    </Svg>
+  );
+}
+
+export function WindowIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2.2" />
+      <path d="M3.5 9h17" />
+    </Svg>
+  );
+}
+
+export function BotIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="4" y="7" width="16" height="12" rx="3" />
+      <path d="M12 3.5V7M9 12.5h.01M15 12.5h.01M9.5 15.5h5" />
+    </Svg>
+  );
+}
+
+export function PauseIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="6.5" y="5" width="3.8" height="14" rx="1" />
+      <rect x="13.7" y="5" width="3.8" height="14" rx="1" />
+    </Svg>
+  );
+}

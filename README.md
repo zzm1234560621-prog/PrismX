@@ -1,6 +1,6 @@
-# MultiRoute Browser（多 IP 浏览器 & 应用分流器）
+# PrismX（棱镜工作台）
 
-基于 **Electron + React + TypeScript + sing-box (v1.14)** 构建的 Windows 桌面浏览器与本机应用分流套件：
+基于 **Electron + React + TypeScript + sing-box (v1.14)** 构建的多 IP 隔离工作台、Windows 本机软件 TUN 分流引擎与 AI Agent / MCP 控制中枢：
 
 ## 核心特性
 
@@ -14,8 +14,15 @@
   - 支持 **24 路并发批量测速 + 真实出口 IP 检测**，切换或悬停节点/国家卡片自动触发后台出口 IP 查询并展示真实出口地址与延迟。
 - **全能代理导入（不止于 V2Ray）**：
   - 支持手动快速添加 **SOCKS5 / HTTP / HTTPS**、批量 `ip:port` / `ip:port:user:pass`、**Clash / Mihomo YAML** (`proxies:`)、**WireGuard `.conf`**、以及 **V2Ray / Xray / sing-box** 分享链接（`vmess://`, `vless://`, `trojan://`, `ss://`, `socks5://`, `http://`, `https://`, `hysteria2://`）、Base64 订阅与 JSON 配置。
+- **Chrome 扩展插件支持（`.zip` / `.crx` / 目录）**：
+  - 点击工具栏「扩展」或将 `.zip` / `.crx` 插件包拖入扩展抽屉即可解压安装，自动挂载到所有持久标签页；已启用扩展会在工具栏显示快捷图标，支持独立弹窗窗口、选项页、热重载与卸载。
+- **标签页拖拽分离与多窗口合并**：
+  - 按住标签页向下/向窗口外拖动即可弹出为独立第二窗口（或拖到另一窗口顶部标签栏直接合并），也可右键标签页选择「移至新窗口 / 移至窗口 #N」或按 `Ctrl+Shift+M`。
+- **AI Agent 浏览器控制（HTTP API + CDP + 内置 MCP）**：
+  - 内置本地控制接口 `http://127.0.0.1:19222/api/v1`、标准 Chrome DevTools Protocol (`http://127.0.0.1:9222`)，以及零依赖内置 MCP Server（`dist/mcp/server.cjs` / `resources/scripts/mcp-server.cjs`）。
+  - 支持结构化 DOM 快照（`@e1..@eN` 交互元素编号 + Markdown 压缩文本）、Set-of-Marks 标注截图、点击/输入/按键/选择/滚动/等待/批量动作、多标签 IP 切换以及一键「暂停 / 恢复 AI 控制」开关。
 - **Windows 本机应用按进程分流（TUN 虚拟网卡）**：
-  - 通过 `sing-box` 原生 TUN 网卡（`MultiRouteTUN`），按 `process_name` 或 `process_path` 为本机任意软件分配指定国家/节点出口、直连或拦截，自动扫描运行中与已安装应用，并在主进程退出时自动清理。
+  - 通过 `sing-box` 原生 TUN 网卡（`PrismXTUN`），按 `process_name` 或 `process_path` 为本机任意软件分配指定国家/节点出口、直连或拦截，自动扫描运行中与已安装应用，并在主进程退出时自动清理。
 
 ## 快速开始
 
@@ -36,4 +43,4 @@ npm.cmd start
 - `npm.cmd run typecheck`：运行 TypeScript 类型检查（`tsc --noEmit`）
 - `npm.cmd run build`：编译主进程 (`dist/main/index.cjs`)、预加载脚本 (`dist/preload/index.cjs`) 与渲染进程 (`dist/renderer`)
 - `npm.cmd test`：运行解析器、真实 `sing-box.exe check` 校验与双代理并发端到端路由测试
-- `npm.cmd run package:win`：打包绿色免安装 Windows 桌面版到 `release/MultiRoute-Browser-win-x64/MultiRoute Browser.exe`
+- `npm.cmd run package:win`：打包绿色免安装 Windows 桌面版到 `release/PrismX-win-x64/PrismX.exe`

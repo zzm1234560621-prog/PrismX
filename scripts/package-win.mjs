@@ -3,12 +3,13 @@ import path from 'node:path';
 
 const root = process.cwd();
 const electronDist = path.join(root, 'node_modules', 'electron', 'dist');
-const outDir = path.join(root, 'release', 'MultiRoute-Browser-win-x64');
+const outDir = path.join(root, 'release', 'PrismX-win-x64');
 
 const requiredFiles = [
   path.join(electronDist, 'electron.exe'),
   path.join(root, 'dist', 'main', 'index.cjs'),
   path.join(root, 'dist', 'preload', 'index.cjs'),
+  path.join(root, 'dist', 'mcp', 'server.cjs'),
   path.join(root, 'dist', 'renderer', 'index.html'),
   path.join(root, 'bin', 'sing-box.exe'),
   path.join(root, 'scripts', 'tun-helper.cjs'),
@@ -32,7 +33,7 @@ if (fs.existsSync(defaultAsar)) {
   fs.rmSync(defaultAsar, { force: true });
 }
 
-const exePath = path.join(outDir, 'MultiRoute Browser.exe');
+const exePath = path.join(outDir, 'PrismX.exe');
 fs.renameSync(path.join(outDir, 'electron.exe'), exePath);
 
 const appDir = path.join(outDir, 'resources', 'app');
@@ -44,7 +45,7 @@ fs.writeFileSync(
   path.join(appDir, 'package.json'),
   JSON.stringify(
     {
-      name: rootPkg.name || 'multiroute-browser',
+      name: rootPkg.name || 'prismx',
       version: rootPkg.version || '1.0.0',
       description: rootPkg.description || '',
       main: 'dist/main/index.cjs',
@@ -78,6 +79,10 @@ fs.mkdirSync(scriptsDir, { recursive: true });
 fs.copyFileSync(
   path.join(root, 'scripts', 'tun-helper.cjs'),
   path.join(scriptsDir, 'tun-helper.cjs')
+);
+fs.copyFileSync(
+  path.join(root, 'dist', 'mcp', 'server.cjs'),
+  path.join(scriptsDir, 'mcp-server.cjs')
 );
 
 const exeSizeMb = (fs.statSync(exePath).size / 1024 / 1024).toFixed(1);

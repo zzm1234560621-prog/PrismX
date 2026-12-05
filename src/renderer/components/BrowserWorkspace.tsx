@@ -9,15 +9,22 @@ import {
   resolveTargetNode,
 } from '../../shared/countryGroups';
 import type {
+  AgentActionLogEntry,
+  AgentPageSnapshot,
+  AgentServerStatus,
+  AiAgentSettings,
   BookmarkItem,
   BrowserTabState,
   DownloadItem,
   FindResultPayload,
   HistoryItem,
+  InstalledExtension,
+  McpServerInfo,
   ProxyNode,
   ViewportBounds,
 } from '../../shared/types';
 import { api, DIRECT_NODE_ID, HOME_URL } from '../lib/api';
+import { copyText } from '../lib/clipboard';
 import {
   errorMessage,
   formatClock,
@@ -30,15 +37,21 @@ import {
   truncate,
 } from '../lib/format';
 import {
+  BotIcon,
   CameraIcon,
   CheckIcon,
   CloseIcon,
+  CopyIcon,
   DownloadIcon,
   GaugeIcon,
   HistoryIcon,
   LayersIcon,
+  PauseIcon,
+  PlayIcon,
   PlusIcon,
   PrinterIcon,
+  PuzzleIcon,
+  ReloadIcon,
   SearchIcon,
   SettingsIcon,
   ShieldIcon,
@@ -46,10 +59,19 @@ import {
   StarIcon,
   TranslateIcon,
   TrashIcon,
+  WindowIcon,
 } from '../lib/Icons';
 import { useUi } from '../lib/ui';
 
-export type RightPanelMode = 'route' | 'menu' | 'bookmarks' | 'history' | 'downloads' | null;
+export type RightPanelMode =
+  | 'route'
+  | 'menu'
+  | 'bookmarks'
+  | 'history'
+  | 'downloads'
+  | 'extensions'
+  | 'ai'
+  | null;
 
 export interface BrowserWorkspaceProps {
   activeTab: BrowserTabState | null;
@@ -59,6 +81,10 @@ export interface BrowserWorkspaceProps {
   bookmarks: BookmarkItem[];
   history: HistoryItem[];
   downloads: DownloadItem[];
+  extensions: InstalledExtension[];
+  aiSettings: AiAgentSettings;
+  agentStatus: AgentServerStatus;
+  agentLogs: AgentActionLogEntry[];
   rightPanel: RightPanelMode;
   theme: 'light' | 'dark';
   findOpen: boolean;
@@ -69,6 +95,7 @@ export interface BrowserWorkspaceProps {
   onToggleTheme: () => void;
   onTabsRefresh: () => Promise<void>;
   onStateRefresh: () => Promise<void>;
+  onClearAgentLogs: () => Promise<void>;
   onDownloadsRefresh: () => Promise<void>;
   onCreateTab: (nodeId?: string, url?: string, incognito?: boolean) => Promise<void>;
   onActivateTab: (tabId: string) => Promise<void>;
@@ -119,6 +146,10 @@ export default function BrowserWorkspace({
   bookmarks,
   history,
   downloads,
+  extensions,
+  aiSettings,
+  agentStatus,
+  agentLogs,
   rightPanel,
   theme,
   findOpen,
@@ -129,6 +160,7 @@ export default function BrowserWorkspace({
   onToggleTheme,
   onTabsRefresh,
   onStateRefresh,
+  onClearAgentLogs,
   onDownloadsRefresh,
   onCreateTab,
   onActivateTab,
@@ -161,6 +193,15 @@ export default function BrowserWorkspace({
   const [switchingTarget, setSwitchingTarget] = useState<string | null>(null);
   const [probingIp, setProbingIp] = useState(false);
   const [clearingTab, setClearingTab] = useState(false);
+  const [installingExt, setInstallingExt] = useState(false);
+  const [extDragOver, setExtDragOver] = useState(false);
+
+  const [aiPortDraft, setAiPortDraft] = useState(String(aiSettings.apiPort));
+  const [cdpPortDraft, setCdpPortDraft] = useState(String(aiSettings.cdpPort));
+  const [savingAi, setSavingAi] = useState(false);
+  const [mcpInfo, setMcpInfo] = useState<McpServerInfo | null>(null);
+  const [snapshotPreview, setSnapshotPreview] = useState<AgentPageSnapshot | null>(null);
+  const [capturingSnapshot, setCapturingSnapshot] = useState(false);
 
   const [testProgress, setTestProgress] = useState({ running: false, completed: 0, total: 0 });
   const [hoverCard, setHoverCard] = useState<HoverCardState | null>(null);
@@ -174,6 +215,16 @@ export default function BrowserWorkspace({
     const off = api.onTestProgress((progress) => setTestProgress(progress));
     return () => off();
   }, []);
+
+  useEffect(() => {
+    setAiPortDraft(String(aiSettings.apiPort));
+    setCdpPortDraft(String(aiSettings.cdpPort));
+  }, [aiSettings.apiPort, aiSettings.cdpPort]);
+
+  useEffect(() => {
+    if (rightPanel !== 'ai') return;
+    void api.getMcpServerInfo().then(setMcpInfo).catch(() => {});
+  }, [rightPanel, agentStatus.port, agentStatus.cdpPort, aiSettings.requireAuth, aiSettings.authToken]);
 
   // 同步单视图 / 分屏视口边界到 Electron WebContentsView
   useEffect(() => {
@@ -535,8 +586,8 @@ export default function BrowserWorkspace({
               <div className="newtab-page">
                 <div className="newtab-inner">
                   <div className="newtab-brand">
-                    <div className="newtab-logo">MR</div>
-                    <h1>MultiRoute 多 IP 浏览器</h1>
+                    <div className="newtab-logo">PX</div>
+                    <h1>PrismX 棱镜工作台</h1>
                     <p>
                       当前标签页出口：
                       <strong style={{ color: 'var(--text)' }}>
@@ -1031,6 +1082,21 @@ export default function BrowserWorkspace({
                     type="button"
                     className="edge-menu-item"
                     onClick={() => {
+                      void api.createNewWindow();
+                      onSetRightPanel(null);
+                    }}
+                  >
+                    <span className="edge-menu-left">
+                      <WindowIcon size={15} />
+                      <span>新建窗口</span>
+                    </span>
+                    <span className="edge-menu-kbd">Ctrl+N</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="edge-menu-item"
+                    onClick={() => {
                       void onCreateTab(undefined, undefined, true);
                       onSetRightPanel(null);
                     }}
@@ -1113,6 +1179,32 @@ export default function BrowserWorkspace({
                       <span>下载内容 ({downloads.length})</span>
                     </span>
                     <span className="edge-menu-kbd">Ctrl+J</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="edge-menu-item"
+                    onClick={() => onSetRightPanel('extensions')}
+                  >
+                    <span className="edge-menu-left">
+                      <PuzzleIcon size={15} />
+                      <span>扩展程序 ({extensions.length})</span>
+                    </span>
+                    <span className="edge-menu-kbd">.zip / .crx</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="edge-menu-item"
+                    onClick={() => onSetRightPanel('ai')}
+                  >
+                    <span className="edge-menu-left">
+                      <BotIcon size={15} />
+                      <span>AI Agent 控制与 MCP</span>
+                    </span>
+                    <span className="edge-menu-kbd">
+                      {agentStatus.paused ? '已暂停' : agentStatus.running ? `:${agentStatus.port}` : '已关闭'}
+                    </span>
                   </button>
 
                   <div className="edge-menu-sep" />
@@ -1239,10 +1331,531 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <CloseIcon size={15} />
-                      <span>关闭 MultiRoute Browser</span>
+                      <span>关闭 PrismX 棱镜工作台</span>
                     </span>
                   </button>
                 </div>
+              </div>
+            </>
+          ) : rightPanel === 'extensions' ? (
+            <>
+              <div className="drawer-head">
+                <h3>扩展程序 ({extensions.length})</h3>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="关闭"
+                  onClick={() => onSetRightPanel(null)}
+                >
+                  <CloseIcon size={15} />
+                </button>
+              </div>
+              <div className="drawer-body">
+                <div className="drawer-btn-row">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={installingExt}
+                    onClick={async () => {
+                      setInstallingExt(true);
+                      try {
+                        const added = await api.installExtensionZip();
+                        if (added) {
+                          await onStateRefresh();
+                          ui.notify(`已安装扩展：${added.name} v${added.version}`, 'success');
+                        }
+                      } catch (err) {
+                        ui.notify(`安装失败：${errorMessage(err)}`, 'error');
+                      } finally {
+                        setInstallingExt(false);
+                      }
+                    }}
+                  >
+                    <PuzzleIcon size={13} />
+                    <span>{installingExt ? '安装中…' : '导入 .zip / .crx'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={installingExt}
+                    onClick={async () => {
+                      setInstallingExt(true);
+                      try {
+                        const added = await api.installExtensionFolder();
+                        if (added) {
+                          await onStateRefresh();
+                          ui.notify(`已加载扩展：${added.name} v${added.version}`, 'success');
+                        }
+                      } catch (err) {
+                        ui.notify(`加载失败：${errorMessage(err)}`, 'error');
+                      } finally {
+                        setInstallingExt(false);
+                      }
+                    }}
+                  >
+                    <span>加载解压目录</span>
+                  </button>
+                </div>
+
+                <div
+                  className={`ext-dropzone${extDragOver ? ' is-dragover' : ''}`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setExtDragOver(true);
+                  }}
+                  onDragLeave={() => setExtDragOver(false)}
+                  onDrop={async (e) => {
+                    e.preventDefault();
+                    setExtDragOver(false);
+                    const file = Array.from(e.dataTransfer.files).find((f) => {
+                      const low = f.name.toLowerCase();
+                      return low.endsWith('.zip') || low.endsWith('.crx');
+                    });
+                    if (!file) {
+                      ui.notify('请拖入包含 manifest.json 的 Chrome 扩展 .zip 或 .crx 文件', 'error');
+                      return;
+                    }
+                    const filePath = api.getPathForFile(file);
+                    if (!filePath) {
+                      ui.notify('无法读取拖入文件路径，请点击「导入 .zip / .crx」选择', 'error');
+                      return;
+                    }
+                    setInstallingExt(true);
+                    try {
+                      const added = await api.installExtensionZip(filePath);
+                      if (added) {
+                        await onStateRefresh();
+                        ui.notify(`已安装扩展：${added.name} v${added.version}`, 'success');
+                      }
+                    } catch (err) {
+                      ui.notify(`安装失败：${errorMessage(err)}`, 'error');
+                    } finally {
+                      setInstallingExt(false);
+                    }
+                  }}
+                >
+                  把 Chrome 插件 <strong>.zip</strong> 或 <strong>.crx</strong> 拖放到此处即可安装
+                </div>
+
+                {extensions.length === 0 ? (
+                  <div className="empty-inline">
+                    暂未安装插件。支持导入任意含 <code>manifest.json</code> 的 Chrome / Edge 扩展 <code>.zip</code> / <code>.crx</code> 包或已解压目录，所有持久标签页自动加载。
+                  </div>
+                ) : (
+                  <div className="drawer-list">
+                    {extensions.map((ext) => (
+                      <div key={ext.id} className="ext-card">
+                        <div className="ext-card-head">
+                          <div className="ext-icon">
+                            {ext.iconDataUrl ? (
+                              <img src={ext.iconDataUrl} alt="" />
+                            ) : (
+                              <PuzzleIcon size={15} />
+                            )}
+                          </div>
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                              <span style={{ fontWeight: 600, fontSize: 12.5 }}>
+                                {truncate(ext.name, 20)}
+                              </span>
+                              <span style={{ fontWeight: 400, color: 'var(--text-dim)', fontSize: 11 }}>
+                                v{ext.version}
+                              </span>
+                              {ext.manifestVersion ? (
+                                <span className="badge" style={{ fontSize: 10 }}>
+                                  MV{ext.manifestVersion}
+                                </span>
+                              ) : null}
+                              {ext.enabled && ext.chromeId ? (
+                                <span className="badge badge-success" style={{ fontSize: 10 }}>
+                                  已挂载
+                                </span>
+                              ) : null}
+                            </div>
+                            {ext.description ? (
+                              <div className="panel-list-sub" style={{ whiteSpace: 'normal', marginTop: 2 }}>
+                                {truncate(ext.description, 72)}
+                              </div>
+                            ) : null}
+                            {ext.lastError ? (
+                              <div style={{ color: 'var(--red-text)', fontSize: 11, marginTop: 3 }}>
+                                加载警告：{ext.lastError}
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        <div className="ext-actions">
+                          <label className="drawer-toggle" style={{ fontSize: 11.5 }}>
+                            <input
+                              type="checkbox"
+                              checked={ext.enabled}
+                              onChange={async (e) => {
+                                await api.toggleExtension(ext.id, e.target.checked);
+                                await onStateRefresh();
+                              }}
+                            />
+                            <span>{ext.enabled ? '已启用' : '已停用'}</span>
+                          </label>
+
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                            {ext.popupPath ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  disabled={!ext.enabled}
+                                  onClick={async () => {
+                                    try {
+                                      await api.openExtensionPopupWindow(ext.id);
+                                    } catch (err) {
+                                      ui.notify(errorMessage(err), 'error');
+                                    }
+                                  }}
+                                >
+                                  弹窗
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  disabled={!ext.enabled}
+                                  title="在新标签页中打开扩展页面"
+                                  onClick={async () => {
+                                    try {
+                                      await api.openExtensionPage(ext.id, 'popup');
+                                      await onTabsRefresh();
+                                    } catch (err) {
+                                      ui.notify(errorMessage(err), 'error');
+                                    }
+                                  }}
+                                >
+                                  标签页
+                                </button>
+                              </>
+                            ) : null}
+                            {ext.optionsPath ? (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                disabled={!ext.enabled}
+                                onClick={async () => {
+                                  try {
+                                    await api.openExtensionPage(ext.id, 'options');
+                                    await onTabsRefresh();
+                                  } catch (err) {
+                                    ui.notify(errorMessage(err), 'error');
+                                  }
+                                }}
+                              >
+                                选项
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="重载扩展"
+                              onClick={async () => {
+                                try {
+                                  await api.reloadExtension(ext.id);
+                                  await onStateRefresh();
+                                  ui.notify(`已重载扩展：${ext.name}`, 'success');
+                                } catch (err) {
+                                  ui.notify(errorMessage(err), 'error');
+                                }
+                              }}
+                            >
+                              <ReloadIcon size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              title="打开扩展目录"
+                              onClick={() => void api.openExtensionFolder(ext.id)}
+                            >
+                              目录
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="卸载扩展"
+                              onClick={async () => {
+                                await api.removeExtension(ext.id);
+                                await onStateRefresh();
+                                ui.notify(`已卸载扩展：${ext.name}`, 'info');
+                              }}
+                            >
+                              <TrashIcon size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : rightPanel === 'ai' ? (
+            <>
+              <div className="drawer-head">
+                <h3>AI Agent 浏览器控制</h3>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="关闭"
+                  onClick={() => onSetRightPanel(null)}
+                >
+                  <CloseIcon size={15} />
+                </button>
+              </div>
+              <div className="drawer-body">
+                <div className="drawer-box">
+                  <div className="kv-row">
+                    <span>HTTP API</span>
+                    <strong className="mono">
+                      {agentStatus.running ? agentStatus.url : '未运行'}
+                    </strong>
+                  </div>
+                  <div className="kv-row">
+                    <span>CDP 远程调试</span>
+                    <strong className="mono">
+                      {agentStatus.cdpActive ? agentStatus.cdpUrl : '未启用（需重启）'}
+                    </strong>
+                  </div>
+                  <div className="drawer-badges">
+                    <span className={`badge ${agentStatus.running ? 'badge-success' : ''}`}>
+                      {agentStatus.running ? 'API 就绪' : 'API 停止'}
+                    </span>
+                    <span className={`badge ${agentStatus.paused ? 'badge-warn' : 'badge-success'}`}>
+                      {agentStatus.paused ? '已人工暂停' : '允许执行'}
+                    </span>
+                  </div>
+                  <div className="drawer-btn-row">
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${agentStatus.paused ? 'btn-primary' : 'btn-secondary'}`}
+                      onClick={async () => {
+                        await api.setAgentPaused(!agentStatus.paused);
+                        await onStateRefresh();
+                        ui.notify(agentStatus.paused ? '已恢复 AI 控制' : '已暂停 AI 控制', 'info');
+                      }}
+                    >
+                      {agentStatus.paused ? <PlayIcon size={13} /> : <PauseIcon size={13} />}
+                      <span>{agentStatus.paused ? '恢复 AI 控制' : '暂停 AI 控制'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={capturingSnapshot || !activeTab}
+                      onClick={async () => {
+                        if (!activeTab) return;
+                        setCapturingSnapshot(true);
+                        try {
+                          const snap = await api.previewTabSnapshot(activeTab.id);
+                          setSnapshotPreview(snap);
+                          ui.notify(`已解析 ${snap.elements.length} 个可交互元素 (@e1..@e${snap.elements.length})`, 'success');
+                        } catch (err) {
+                          ui.notify(`快照失败：${errorMessage(err)}`, 'error');
+                        } finally {
+                          setCapturingSnapshot(false);
+                        }
+                      }}
+                    >
+                      <BotIcon size={13} />
+                      <span>{capturingSnapshot ? '解析中…' : '测试当前页快照'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {snapshotPreview ? (
+                  <div className="drawer-box">
+                    <div className="kv-row">
+                      <span>快照元素</span>
+                      <strong>{snapshotPreview.elements.length} 个 (@e1..@e{snapshotPreview.elements.length})</strong>
+                    </div>
+                    <pre className="ai-code-block">{truncate(snapshotPreview.markdown, 650)}</pre>
+                  </div>
+                ) : null}
+
+                <div className="drawer-box">
+                  <label className="drawer-toggle">
+                    <input
+                      type="checkbox"
+                      checked={aiSettings.apiEnabled}
+                      onChange={async (e) => {
+                        await api.updateAiSettings({ apiEnabled: e.target.checked });
+                        await onStateRefresh();
+                      }}
+                    />
+                    <span>启用本地 Agent HTTP API (127.0.0.1)</span>
+                  </label>
+
+                  <label className="drawer-toggle">
+                    <input
+                      type="checkbox"
+                      checked={aiSettings.highlightActions}
+                      onChange={async (e) => {
+                        await api.updateAiSettings({ highlightActions: e.target.checked });
+                        await onStateRefresh();
+                      }}
+                    />
+                    <span>Agent 点击 / 输入时蓝色高亮目标元素</span>
+                  </label>
+
+                  <label className="drawer-toggle">
+                    <input
+                      type="checkbox"
+                      checked={aiSettings.requireAuth}
+                      onChange={async (e) => {
+                        const checked = e.target.checked;
+                        const token =
+                          checked && !aiSettings.authToken
+                            ? Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2)
+                            : aiSettings.authToken;
+                        await api.updateAiSettings({ requireAuth: checked, authToken: token });
+                        await onStateRefresh();
+                      }}
+                    />
+                    <span>要求 Bearer Token 鉴权</span>
+                  </label>
+
+                  {aiSettings.requireAuth ? (
+                    <div className="drawer-btn-row">
+                      <input
+                        readOnly
+                        value={aiSettings.authToken}
+                        style={{ flex: 1, fontSize: 11.5 }}
+                        className="mono"
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={async () => {
+                          await copyText(aiSettings.authToken);
+                          ui.notify('已复制 Token', 'success');
+                        }}
+                      >
+                        <CopyIcon size={12} />
+                      </button>
+                    </div>
+                  ) : null}
+
+                  <div className="ai-port-row">
+                    <label>
+                      <span>API 端口</span>
+                      <input
+                        value={aiPortDraft}
+                        onChange={(e) => setAiPortDraft(e.target.value)}
+                        style={{ width: 82 }}
+                      />
+                    </label>
+                    <label>
+                      <span>CDP 端口</span>
+                      <input
+                        value={cdpPortDraft}
+                        onChange={(e) => setCdpPortDraft(e.target.value)}
+                        style={{ width: 82 }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={savingAi}
+                      onClick={async () => {
+                        setSavingAi(true);
+                        try {
+                          await api.updateAiSettings({
+                            apiPort: Number(aiPortDraft) || 19222,
+                            cdpPort: Number(cdpPortDraft) || 9222,
+                          });
+                          await onStateRefresh();
+                          ui.notify('AI 端口配置已更新（CDP 端口变更将在下次重启生效）', 'success');
+                        } catch (err) {
+                          ui.notify(errorMessage(err), 'error');
+                        } finally {
+                          setSavingAi(false);
+                        }
+                      }}
+                    >
+                      应用
+                    </button>
+                  </div>
+                </div>
+
+                {mcpInfo ? (
+                  <div className="drawer-box">
+                    <div className="kv-row">
+                      <span>MCP / Agent 接入配置</span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={async () => {
+                          const cfg = JSON.stringify(
+                            {
+                              mcpServers: {
+                                prismx: {
+                                  command: mcpInfo.nodePath,
+                                  args: [mcpInfo.serverScriptPath],
+                                  env: {
+                                    PRISMX_API_URL: mcpInfo.apiUrl,
+                                    ...(mcpInfo.requireAuth && mcpInfo.authToken
+                                      ? { PRISMX_API_TOKEN: mcpInfo.authToken }
+                                      : {}),
+                                  },
+                                },
+                              },
+                            },
+                            null,
+                            2
+                          );
+                          await copyText(cfg);
+                          ui.notify('已复制 MCP Server JSON 配置', 'success');
+                        }}
+                      >
+                        <CopyIcon size={12} />
+                        <span>复制 MCP 配置</span>
+                      </button>
+                    </div>
+                    <pre className="ai-code-block">{`# HTTP API (任意 Agent / Python / curl)
+curl ${mcpInfo.apiUrl}/api/v1/tabs/active/snapshot
+
+# Playwright / Puppeteer CDP
+chromium.connectOverCDP("${mcpInfo.cdpUrl}")
+
+# Built-in MCP Script
+node "${mcpInfo.serverScriptPath}"`}</pre>
+                  </div>
+                ) : null}
+
+                <div className="kv-row" style={{ marginTop: 4 }}>
+                  <strong>实时 AI 操作日志 ({agentLogs.length})</strong>
+                  {agentLogs.length > 0 ? (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => void onClearAgentLogs()}
+                    >
+                      清空
+                    </button>
+                  ) : null}
+                </div>
+                {agentLogs.length === 0 ? (
+                  <div className="empty-inline">等待外部 Agent 通过 HTTP API 或 MCP 接入…</div>
+                ) : (
+                  <div className="ai-log-list">
+                    {agentLogs.slice(0, 40).map((entry) => (
+                      <div key={entry.id} className={`ai-log-item${entry.ok ? '' : ' is-err'}`}>
+                        <div className="ai-log-head">
+                          <span className="mono">{entry.action}</span>
+                          <span>{entry.durationMs}ms</span>
+                        </div>
+                        <div className="ai-log-sub">
+                          {entry.ok ? entry.summary : entry.error || entry.summary}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </>
           ) : rightPanel === 'bookmarks' ? (

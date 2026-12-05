@@ -4,41 +4,152 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { app, BrowserWindow, clipboard, dialog, ipcMain, net, session, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, screen, session, shell } from 'electron';
 
 import { resolveTargetNode } from '../shared/countryGroups';
 import type {
+  AgentActionLogEntry,
+  AgentPageSnapshot,
+  AgentServerStatus,
+  AiAgentSettings,
+  AiSkill,
+  AiTaskRecord,
   AppRouteRule,
   AppStateSnapshot,
   BatchTestProgress,
   BookmarkItem,
+  ConnectedAgentInfo,
   DownloadItem,
   InstalledAppInfo,
+  InstalledExtension,
   LogEntry,
+  McpServerInfo,
   ProxyNode,
+  SkillRunResult,
+  SkillRunTargetResult,
   Subscription,
   TunSettings,
   ViewportBounds,
 } from '../shared/types';
-import { TabManager } from './browser/tabManager';
+import { AgentControlServer } from './agent/agentServer';
+import type { AgentHostAdapter, AgentTabInfo } from './agent/agentServer';
+import {
+  captureTabScreenshotBase64,
+  extractPageSnapshot,
+  extractPageText,
+  formatSnapshotAsMarkdown,
+  performClick,
+  performEval,
+  performPress,
+  performScroll,
+  performSelect,
+  performType,
+  performWait,
+} from './agent/pageBridge';
+import { ExtensionManager } from './browser/extensionManager';
+import { HOME_URL, TabManager } from './browser/tabManager';
+import type { DetachedTab } from './browser/tabManager';
 import { lookupNodeExitIp, testProxyNode, testProxyNodes } from './core/nodeTester';
 import { SingboxManager } from './core/singboxManager';
 import { parseProxyInput } from './parsers/proxyParser';
-import { StateStore } from './storage/store';
+import { createDefaultAiSettings, StateStore } from './storage/store';
 import { listRunningProcesses, scanInstalledApps } from './system/processScanner';
 
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
 
 const isSmokeTest =
-  process.argv.includes('--smoke-test') || process.env.MULTIROUTE_SMOKE_TEST === '1';
+  process.argv.includes('--smoke-test') ||
+  process.env.PRISMX_SMOKE_TEST === '1' ||
+  process.env.MULTIROUTE_SMOKE_TEST === '1';
 
 const captureArg = process.argv.find((a) => a.startsWith('--capture-preview='));
 const capturePreviewDir = captureArg ? captureArg.slice('--capture-preview='.length) : null;
 
-let mainWindow: BrowserWindow | null = null;
+function migrateLegacyUserData(userDataDir: string): void {
+  try {
+    const newStatePath = path.join(userDataDir, 'state.json');
+    if (fs.existsSync(newStatePath)) return;
+
+    const legacyDir = path.join(path.dirname(userDataDir), 'multiroute-browser');
+    const legacyStatePath = path.join(legacyDir, 'state.json');
+    if (!fs.existsSync(legacyStatePath)) return;
+
+    fs.mkdirSync(userDataDir, { recursive: true });
+
+    const legacyExtDir = path.join(legacyDir, 'extensions');
+    const newExtDir = path.join(userDataDir, 'extensions');
+    if (fs.existsSync(legacyExtDir) && !fs.existsSync(newExtDir)) {
+      fs.cpSync(legacyExtDir, newExtDir, { recursive: true });
+    }
+
+    const raw = fs.readFileSync(legacyStatePath, 'utf8');
+    const parsed = JSON.parse(raw) as { extensions?: Array<{ dirPath?: string }> };
+    if (Array.isArray(parsed.extensions)) {
+      for (const ext of parsed.extensions) {
+        if (typeof ext.dirPath === 'string' && ext.dirPath.startsWith(legacyExtDir)) {
+          ext.dirPath = path.join(newExtDir, ext.dirPath.slice(legacyExtDir.length));
+        }
+      }
+    }
+    fs.writeFileSync(newStatePath, JSON.stringify(parsed, null, 2), 'utf8');
+  } catch {
+    // Best-effort migration only
+  }
+}
+
+function readBootAiSettings(): AiAgentSettings {
+  const defaults = createDefaultAiSettings();
+  try {
+    const userDataDir = app.getPath('userData');
+    migrateLegacyUserData(userDataDir);
+    const statePath = path.join(userDataDir, 'state.json');
+    if (!fs.existsSync(statePath)) return defaults;
+    const raw = JSON.parse(fs.readFileSync(statePath, 'utf8')) as { aiSettings?: Partial<AiAgentSettings> };
+    const ai = raw?.aiSettings;
+    if (!ai || typeof ai !== 'object') return defaults;
+    return {
+      ...defaults,
+      ...ai,
+      apiPort:
+        typeof ai.apiPort === 'number' && ai.apiPort >= 1024 && ai.apiPort <= 65535
+          ? Math.trunc(ai.apiPort)
+          : defaults.apiPort,
+      cdpPort:
+        typeof ai.cdpPort === 'number' && ai.cdpPort >= 1024 && ai.cdpPort <= 65535
+          ? Math.trunc(ai.cdpPort)
+          : defaults.cdpPort,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+const bootAiSettings = !isSmokeTest && !capturePreviewDir ? readBootAiSettings() : createDefaultAiSettings();
+let cdpBootState = {
+  enabled: bootAiSettings.cdpEnabled,
+  port: bootAiSettings.cdpPort,
+  active: false,
+};
+
+if (!isSmokeTest && !capturePreviewDir && bootAiSettings.cdpEnabled) {
+  app.commandLine.appendSwitch('remote-debugging-port', String(bootAiSettings.cdpPort));
+  app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1');
+  cdpBootState.active = true;
+}
+
+interface WindowContext {
+  id: number;
+  win: BrowserWindow;
+  tabManager: TabManager;
+}
+
+const windows = new Map<number, WindowContext>();
+let windowSeq = 0;
 let store: StateStore;
 let singbox: SingboxManager;
-let tabManager: TabManager;
+let extensionManager: ExtensionManager;
+let agentServer: AgentControlServer | null = null;
+let extensionPopupWin: BrowserWindow | null = null;
 let isShuttingDown = false;
 let activeTestAbort: AbortController | null = null;
 let cachedInstalledApps: InstalledAppInfo[] | null = null;
@@ -46,32 +157,713 @@ let pendingAppScan: Promise<InstalledAppInfo[]> | null = null;
 const pendingExitLookups = new Map<string, Promise<ProxyNode | null>>();
 let downloadsList: DownloadItem[] = [];
 
+function getWindowContext(event: Electron.IpcMainInvokeEvent): WindowContext | undefined {
+  return windows.get(event.sender.id);
+}
+
+function getFocusedOrAnyWindow(): BrowserWindow | undefined {
+  const focused = BrowserWindow.getFocusedWindow();
+  if (focused && !focused.isDestroyed()) return focused;
+  for (const ctx of windows.values()) {
+    if (!ctx.win.isDestroyed()) return ctx.win;
+  }
+  return undefined;
+}
+
+function buildDefaultAgentStatus(): AgentServerStatus {
+  const ai = store ? store.getAiSettings() : createDefaultAiSettings();
+  return {
+    running: false,
+    url: `http://127.0.0.1:${ai.apiPort}`,
+    port: ai.apiPort,
+    requireAuth: ai.requireAuth,
+    paused: false,
+    cdpEnabled: cdpBootState.enabled,
+    cdpPort: cdpBootState.port,
+    cdpUrl: `http://127.0.0.1:${cdpBootState.port}`,
+    cdpActive: cdpBootState.active,
+  };
+}
+
+function buildConnectedAgents(): ConnectedAgentInfo[] {
+  const list = agentServer ? agentServer.getConnectedAgents() : [];
+  if (cdpBootState.active) {
+    list.push({
+      id: 'cdp:local',
+      name: `CDP Endpoint (:${cdpBootState.port})`,
+      protocol: 'cdp',
+      lastSeenAt: Date.now(),
+      requestCount: 0,
+    });
+  }
+  return list;
+}
+
 function buildSnapshot(): AppStateSnapshot {
   const persisted = store.getSnapshot();
   return {
     ...persisted,
+    connectedAgents: buildConnectedAgents(),
+    agentStatus: agentServer ? agentServer.getStatus() : buildDefaultAgentStatus(),
     coreStatus: singbox.getStatus(),
   };
 }
 
+function safeSend(win: BrowserWindow, channel: string, payload: unknown): void {
+  if (win.isDestroyed()) return;
+  try {
+    const wc = win.webContents;
+    if (!wc.isDestroyed()) {
+      wc.send(channel, payload);
+    }
+  } catch {
+    // Window or webContents already torn down
+  }
+}
+
+function sendToAllWindows(channel: string, payload: unknown): void {
+  for (const ctx of windows.values()) {
+    safeSend(ctx.win, channel, payload);
+  }
+}
+
 function broadcastState(): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send('events:stateUpdated', buildSnapshot());
+  sendToAllWindows('events:stateUpdated', buildSnapshot());
 }
 
 function broadcastLog(entry: LogEntry): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send('events:logAppended', entry);
+  sendToAllWindows('events:logAppended', entry);
+}
+
+function broadcastAgentLog(entry: AgentActionLogEntry): void {
+  sendToAllWindows('events:agentLogAppended', entry);
 }
 
 function broadcastTestProgress(progress: BatchTestProgress): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send('events:testProgress', progress);
+  sendToAllWindows('events:testProgress', progress);
 }
 
 function broadcastDownloads(): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send('events:downloadsUpdated', downloadsList);
+  sendToAllWindows('events:downloadsUpdated', downloadsList);
+}
+
+function resolveMcpServerScriptPath(): string {
+  const candidates = [
+    path.join(process.resourcesPath || '', 'scripts', 'mcp-server.cjs'),
+    path.join(app.getAppPath(), 'dist', 'mcp', 'server.cjs'),
+    path.resolve(__dirname, '..', 'mcp', 'server.cjs'),
+    path.join(process.cwd(), 'dist', 'mcp', 'server.cjs'),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) return candidate;
+  }
+  return path.join(process.cwd(), 'dist', 'mcp', 'server.cjs');
+}
+
+function findTabContext(tabId: string): { ctx: WindowContext; tab: AgentTabInfo } | null {
+  for (const ctx of windows.values()) {
+    if (ctx.win.isDestroyed()) continue;
+    const state = ctx.tabManager.getTabsState();
+    const found = state.tabs.find((t) => t.id === tabId);
+    if (found) {
+      return {
+        ctx,
+        tab: {
+          ...found,
+          windowId: ctx.id,
+          active: state.activeTabId === found.id,
+        },
+      };
+    }
+  }
+  return null;
+}
+
+function getPreferredWindowContext(windowId?: number): WindowContext | undefined {
+  if (typeof windowId === 'number') {
+    for (const ctx of windows.values()) {
+      if (ctx.id === windowId && !ctx.win.isDestroyed()) return ctx;
+    }
+  }
+  const focused = BrowserWindow.getFocusedWindow();
+  if (focused && !focused.isDestroyed()) {
+    const ctx = windows.get(focused.webContents.id);
+    if (ctx) return ctx;
+  }
+  for (const ctx of windows.values()) {
+    if (!ctx.win.isDestroyed()) return ctx;
+  }
+  return undefined;
+}
+
+function buildHomeSnapshot(tabId: string): AgentPageSnapshot {
+  const snapshot: AgentPageSnapshot = {
+    tabId,
+    url: HOME_URL,
+    title: 'PrismX 新标签页',
+    viewport: { width: 1200, height: 760, scrollX: 0, scrollY: 0, scrollHeight: 760 },
+    headings: [{ level: 1, text: 'PrismX 棱镜工作台新标签页' }],
+    elements: [],
+    readableText: '当前标签页处于新标签页 (about:home)。请使用 browser_navigate 或点击快捷站点导航到目标网页。',
+    markdown: '',
+    capturedAt: Date.now(),
+  };
+  snapshot.markdown = formatSnapshotAsMarkdown(snapshot);
+  return snapshot;
+}
+
+function requireTabWebContents(tabId: string): { ctx: WindowContext; wc: Electron.WebContents; isHome: boolean } {
+  const located = findTabContext(tabId);
+  if (!located) {
+    throw new Error(`找不到标签页：${tabId}`);
+  }
+  const wc = located.ctx.tabManager.getTabWebContents(tabId);
+  if (!wc) {
+    throw new Error(`标签页视图已销毁：${tabId}`);
+  }
+  return { ctx: located.ctx, wc, isHome: located.tab.url === HOME_URL };
+}
+
+function applyTemplateVars(raw: string | undefined, vars: Record<string, string>): string {
+  if (!raw) return '';
+  return raw.replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (_m, key: string) => vars[key] ?? '');
+}
+
+function computeSnapshotTokenMetrics(rawHtmlChars: number, markdownChars: number): {
+  tokensSaved: number;
+  tokensUsed: number;
+} {
+  const rawTokens = Math.max(200, Math.round(rawHtmlChars / 4));
+  const compactTokens = Math.max(40, Math.round(markdownChars / 4));
+  const tokensSaved = Math.max(0, rawTokens - compactTokens);
+  return { tokensSaved, tokensUsed: compactTokens };
+}
+
+function saveAiSkillItem(
+  input: Omit<AiSkill, 'id' | 'createdAt' | 'runCount'> & { id?: string }
+): AiSkill {
+  const existing = store.getAiSkills();
+  const match = input.id ? existing.find((s) => s.id === input.id) : undefined;
+  const saved: AiSkill = match
+    ? {
+        ...match,
+        name: input.name.trim(),
+        description: input.description.trim(),
+        defaultTargets: input.defaultTargets ?? match.defaultTargets,
+        variables: input.variables ?? match.variables,
+        steps: input.steps,
+      }
+    : {
+        id: `skill_${crypto.randomBytes(5).toString('hex')}`,
+        name: input.name.trim(),
+        description: input.description.trim(),
+        defaultTargets: input.defaultTargets ?? ['direct'],
+        variables: input.variables,
+        steps: input.steps,
+        createdAt: Date.now(),
+        runCount: 0,
+      };
+  const next = match
+    ? existing.map((s) => (s.id === saved.id ? saved : s))
+    : [saved, ...existing];
+  store.setAiSkills(next);
+  broadcastState();
+  return saved;
+}
+
+function deleteAiSkillItem(skillId: string): boolean {
+  const existing = store.getAiSkills();
+  const next = existing.filter((s) => s.id !== skillId);
+  if (next.length === existing.length) return false;
+  store.setAiSkills(next);
+  broadcastState();
+  return true;
+}
+
+async function runSkillAcrossTargets(
+  skillId: string,
+  rawTargets: string[],
+  vars: Record<string, string> = {},
+  clientName = 'AI 工作台'
+): Promise<SkillRunResult> {
+  const skill = store.getAiSkills().find((s) => s.id === skillId);
+  if (!skill) throw new Error(`未找到技能：${skillId}`);
+
+  const mergedVars: Record<string, string> = {};
+  for (const v of skill.variables ?? []) {
+    mergedVars[v.key] = vars[v.key] ?? v.defaultValue;
+  }
+  for (const [k, v] of Object.entries(vars)) {
+    mergedVars[k] = v;
+  }
+
+  const targets = [...new Set((rawTargets.length > 0 ? rawTargets : ['direct']).map((t) => t.trim()).filter(Boolean))].slice(0, 6);
+  const startedAt = Date.now();
+  const ctx = getPreferredWindowContext();
+  if (!ctx) throw new Error('没有可用的浏览器窗口');
+
+  const nodes = store.getNodes();
+  if (nodes.length > 0 && !singbox.getStatus().browserCoreRunning) {
+    await singbox.startBrowserCore(nodes).catch(() => {});
+  }
+
+  const results: SkillRunTargetResult[] = await Promise.all(
+    targets.map(async (targetNodeId): Promise<SkillRunTargetResult> => {
+      const resolved = resolveTargetNode(nodes, targetNodeId);
+      const resolvedNodeName =
+        targetNodeId === 'direct' ? '直连 (本机 IP)' : resolved?.name ?? targetNodeId;
+      let tabId = '';
+      let finalUrl = HOME_URL;
+      let tokensSaved = 0;
+      let tokensUsed = 0;
+      let summary = '';
+
+      try {
+        const created = await ctx.tabManager.createTab({ nodeId: targetNodeId, url: HOME_URL });
+        tabId = created.id;
+
+        for (const step of skill.steps) {
+          if (step.type === 'route' && step.nodeId) {
+            await ctx.tabManager.setTabNode(tabId, applyTemplateVars(step.nodeId, mergedVars), false);
+          } else if (step.type === 'navigate') {
+            const dest = applyTemplateVars(step.url, mergedVars);
+            await ctx.tabManager.navigate(tabId, dest);
+            await ctx.tabManager.waitForTabLoad(tabId, 15000);
+            finalUrl = ctx.tabManager.getTab(tabId)?.url ?? dest;
+          } else if (step.type === 'sleep') {
+            await new Promise((r) => setTimeout(r, Math.max(50, Math.min(8000, step.ms ?? 350))));
+          } else {
+            const wc = ctx.tabManager.getTabWebContents(tabId);
+            if (!wc) throw new Error('标签页尚未就绪');
+            if (step.type === 'click') {
+              await performClick(wc, {
+                ref: step.ref,
+                selector: applyTemplateVars(step.selector, mergedVars) || undefined,
+                text: applyTemplateVars(step.text, mergedVars) || undefined,
+                highlight: store.getAiSettings().highlightActions,
+              });
+            } else if (step.type === 'type') {
+              await performType(wc, {
+                ref: step.ref,
+                selector: applyTemplateVars(step.selector, mergedVars) || undefined,
+                text: applyTemplateVars(step.text, mergedVars),
+                highlight: store.getAiSettings().highlightActions,
+              });
+            } else if (step.type === 'press' && step.key) {
+              await performPress(wc, { key: step.key });
+            } else if (step.type === 'select') {
+              await performSelect(wc, {
+                ref: step.ref,
+                selector: applyTemplateVars(step.selector, mergedVars) || undefined,
+                value: step.value,
+                label: step.label,
+              });
+            } else if (step.type === 'scroll') {
+              await performScroll(wc, { direction: step.direction, amount: step.amount });
+            } else if (step.type === 'wait') {
+              await performWait(
+                wc,
+                () => {
+                  const t = ctx.tabManager.getTab(tabId);
+                  return t ? { isLoading: t.isLoading, url: t.url } : undefined;
+                },
+                {
+                  selector: applyTemplateVars(step.selector, mergedVars) || undefined,
+                  text: applyTemplateVars(step.text, mergedVars) || undefined,
+                  load: true,
+                }
+              );
+            } else if (step.type === 'snapshot') {
+              const curTab = ctx.tabManager.getTab(tabId);
+              const snap =
+                curTab?.url === HOME_URL
+                  ? buildHomeSnapshot(tabId)
+                  : await extractPageSnapshot(wc, tabId, { maxElements: 80, maxTextChars: 3000 });
+              const m = computeSnapshotTokenMetrics(
+                snap.rawHtmlChars ?? snap.markdown.length * 4,
+                snap.markdown.length
+              );
+              tokensSaved += m.tokensSaved;
+              tokensUsed += m.tokensUsed;
+              summary = snap.readableText.slice(0, 260) || snap.title;
+            }
+          }
+        }
+
+        if (!summary) {
+          const wc = ctx.tabManager.getTabWebContents(tabId);
+          if (wc && ctx.tabManager.getTab(tabId)?.url !== HOME_URL) {
+            const text = await extractPageText(wc, 300);
+            summary = text.slice(0, 220);
+          }
+        }
+
+        return {
+          targetNodeId,
+          resolvedNodeName,
+          exitIp: resolved?.exitIp,
+          tabId,
+          url: ctx.tabManager.getTab(tabId)?.url ?? finalUrl,
+          ok: true,
+          summary: summary || '执行成功',
+          tokensSaved,
+          tokensUsed,
+        };
+      } catch (err) {
+        return {
+          targetNodeId,
+          resolvedNodeName,
+          exitIp: resolved?.exitIp,
+          tabId,
+          url: finalUrl,
+          ok: false,
+          summary: '',
+          error: err instanceof Error ? err.message : String(err),
+          tokensSaved,
+          tokensUsed,
+        };
+      }
+    })
+  );
+
+  const durationMs = Date.now() - startedAt;
+  const totalSaved = results.reduce((acc, r) => acc + r.tokensSaved, 0);
+  const totalUsed = results.reduce((acc, r) => acc + r.tokensUsed, 0);
+  const okCount = results.filter((r) => r.ok).length;
+
+  store.setAiSkills(
+    store.getAiSkills().map((s) =>
+      s.id === skill.id ? { ...s, runCount: s.runCount + 1, lastRunAt: Date.now() } : s
+    )
+  );
+
+  const taskRecord: AiTaskRecord = {
+    id: `task_${crypto.randomBytes(5).toString('hex')}`,
+    title: `${skill.name} (${okCount}/${results.length} 路成功)`,
+    clientName,
+    tabId: results[0]?.tabId,
+    url: results[0]?.url,
+    nodeId: targets[0],
+    exitIp: results[0]?.exitIp,
+    targets,
+    status: okCount > 0 ? 'done' : 'error',
+    startedAt,
+    durationMs,
+    tokensSaved: totalSaved,
+    tokensUsed: totalUsed,
+    steps: skill.steps,
+    summary: results
+      .map((r) => `[${r.resolvedNodeName}${r.exitIp ? ` ${r.exitIp}` : ''}] ${r.ok ? r.summary.slice(0, 80) : `失败: ${r.error}`}`)
+      .join('\n'),
+  };
+  store.addAiTask(taskRecord);
+  store.addAiUsage({
+    totalTasks: 1,
+    totalActions: skill.steps.length * results.length,
+    tokensSaved: totalSaved,
+    tokensUsed: totalUsed,
+    secondsSaved: Math.max(8, Math.round(skill.steps.length * results.length * 12)),
+  });
+  broadcastState();
+
+  return {
+    skillId: skill.id,
+    skillName: skill.name,
+    startedAt,
+    durationMs,
+    results,
+    taskRecord,
+  };
+}
+
+function makeSkillFromTaskRecord(taskId: string, customName?: string): AiSkill {
+  const task = store.getAiTasks().find((t) => t.id === taskId);
+  if (!task) throw new Error('未找到对应的任务记录');
+  const steps =
+    task.steps.length > 0
+      ? task.steps
+      : task.url
+        ? [{ type: 'navigate' as const, url: task.url }, { type: 'snapshot' as const }]
+        : [{ type: 'snapshot' as const }];
+  return saveAiSkillItem({
+    name: customName?.trim() || task.title.replace(/\s*\(\d+\/\d+.*\)$/, ''),
+    description: `由任务记录保存 (${task.clientName})`,
+    defaultTargets: task.targets && task.targets.length > 0 ? task.targets : task.nodeId ? [task.nodeId] : ['direct'],
+    steps,
+  });
+}
+
+function buildAgentHostAdapter(): AgentHostAdapter {
+  return {
+    getWindows: () =>
+      [...windows.values()]
+        .filter((ctx) => !ctx.win.isDestroyed())
+        .map((ctx) => {
+          const st = ctx.tabManager.getTabsState();
+          return {
+            windowId: ctx.id,
+            focused: ctx.win.isFocused(),
+            tabCount: st.tabs.length,
+            activeTabId: st.activeTabId,
+          };
+        }),
+    listTabs: (windowId?: number) => {
+      const out: AgentTabInfo[] = [];
+      for (const ctx of windows.values()) {
+        if (ctx.win.isDestroyed()) continue;
+        if (typeof windowId === 'number' && ctx.id !== windowId) continue;
+        const st = ctx.tabManager.getTabsState();
+        for (const tab of st.tabs) {
+          out.push({
+            ...tab,
+            windowId: ctx.id,
+            active: st.activeTabId === tab.id,
+          });
+        }
+      }
+      return out;
+    },
+    getTab: (tabId: string) => findTabContext(tabId)?.tab,
+    getActiveTabId: () => {
+      const ctx = getPreferredWindowContext();
+      return ctx?.tabManager.getTabsState().activeTabId ?? null;
+    },
+    createTab: async (opts) => {
+      const ctx = getPreferredWindowContext(opts?.windowId);
+      if (!ctx) throw new Error('没有可用的浏览器窗口');
+      const created = await ctx.tabManager.createTab({
+        url: opts?.url,
+        nodeId: opts?.nodeId,
+        incognito: opts?.incognito,
+      });
+      ensureTargetExitIpInBackground(created.nodeId);
+      return created;
+    },
+    closeTab: async (tabId: string) => {
+      const located = findTabContext(tabId);
+      if (!located) return false;
+      located.ctx.tabManager.closeTab(tabId);
+      if (located.ctx.tabManager.getTabsState().tabs.length === 0 && windows.size > 1) {
+        located.ctx.win.close();
+      }
+      return true;
+    },
+    activateTab: async (tabId: string) => {
+      const located = findTabContext(tabId);
+      if (!located) return false;
+      located.ctx.tabManager.activateTab(tabId);
+      if (located.ctx.win.isMinimized()) located.ctx.win.restore();
+      located.ctx.win.focus();
+      ensureTargetExitIpInBackground(located.tab.nodeId);
+      return true;
+    },
+    detachTab: async (tabId: string, opts) => {
+      const located = findTabContext(tabId);
+      if (!located) return null;
+      if (located.ctx.tabManager.getTabsState().tabs.length <= 1) {
+        return { windowId: located.ctx.id, tab: located.tab };
+      }
+      const detached = located.ctx.tabManager.detachTab(tabId);
+      if (!detached) return null;
+      const b = located.ctx.win.getBounds();
+      const newCtx = await createBrowserWindow({
+        x: typeof opts?.x === 'number' ? opts.x : b.x + 36,
+        y: typeof opts?.y === 'number' ? opts.y : b.y + 36,
+        initialDetachedTab: detached,
+      });
+      return { windowId: newCtx.id, tab: detached.state };
+    },
+    setTabNode: async (tabId: string, nodeId: string, reloadAfter = false) => {
+      const located = findTabContext(tabId);
+      if (!located) return null;
+      await located.ctx.tabManager.setTabNode(tabId, nodeId, reloadAfter);
+      ensureTargetExitIpInBackground(nodeId);
+      return located.ctx.tabManager.getTab(tabId) ?? null;
+    },
+    clearTabData: async (tabId: string) => {
+      const located = findTabContext(tabId);
+      if (!located) return false;
+      await located.ctx.tabManager.clearTabData(tabId);
+      return true;
+    },
+    navigateTab: async (tabId: string, urlOrQuery: string, waitUntilLoad = false) => {
+      const located = findTabContext(tabId);
+      if (!located) return null;
+      await located.ctx.tabManager.navigate(tabId, urlOrQuery);
+      if (waitUntilLoad) {
+        await located.ctx.tabManager.waitForTabLoad(tabId, 15000);
+      }
+      return located.ctx.tabManager.getTab(tabId) ?? null;
+    },
+    goBack: async (tabId: string) => {
+      const located = findTabContext(tabId);
+      if (!located) return false;
+      located.ctx.tabManager.goBack(tabId);
+      return true;
+    },
+    goForward: async (tabId: string) => {
+      const located = findTabContext(tabId);
+      if (!located) return false;
+      located.ctx.tabManager.goForward(tabId);
+      return true;
+    },
+    reloadTab: async (tabId: string) => {
+      const located = findTabContext(tabId);
+      if (!located) return false;
+      located.ctx.tabManager.reload(tabId);
+      return true;
+    },
+    stopTab: async (tabId: string) => {
+      const located = findTabContext(tabId);
+      if (!located) return false;
+      located.ctx.tabManager.stop(tabId);
+      return true;
+    },
+    getSnapshot: async (tabId: string, opts) => {
+      const { wc, isHome } = requireTabWebContents(tabId);
+      if (isHome) return buildHomeSnapshot(tabId);
+      return await extractPageSnapshot(wc, tabId, opts);
+    },
+    getText: async (tabId: string, maxChars?: number) => {
+      const { wc, isHome } = requireTabWebContents(tabId);
+      if (isHome) return buildHomeSnapshot(tabId).readableText;
+      return await extractPageText(wc, maxChars);
+    },
+    getScreenshot: async (tabId: string, opts) => {
+      const { ctx, wc, isHome } = requireTabWebContents(tabId);
+      if (isHome) {
+        const format = opts?.format === 'jpeg' ? 'jpeg' : 'png';
+        const img = await ctx.win.webContents.capturePage();
+        const size = img.getSize();
+        const buf = format === 'jpeg' ? img.toJPEG(opts?.quality ?? 85) : img.toPNG();
+        return {
+          format,
+          mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+          base64: buf.toString('base64'),
+          width: size.width,
+          height: size.height,
+        };
+      }
+      return await captureTabScreenshotBase64(wc, { ...opts, tabId });
+    },
+    getConsoleLogs: (tabId: string) => {
+      const located = findTabContext(tabId);
+      return located ? located.ctx.tabManager.getTabConsoleLogs(tabId) : [];
+    },
+    click: async (tabId: string, params) => {
+      const { wc, isHome } = requireTabWebContents(tabId);
+      if (isHome) throw new Error('新标签页不支持 DOM 点击，请先导航到网页');
+      return await performClick(wc, params);
+    },
+    type: async (tabId: string, params) => {
+      const { wc, isHome } = requireTabWebContents(tabId);
+      if (isHome) throw new Error('新标签页不支持 DOM 输入，请先导航到网页');
+      return await performType(wc, params);
+    },
+    press: async (tabId: string, params) => {
+      const { wc } = requireTabWebContents(tabId);
+      return await performPress(wc, params);
+    },
+    select: async (tabId: string, params) => {
+      const { wc, isHome } = requireTabWebContents(tabId);
+      if (isHome) throw new Error('新标签页不支持下拉框选择，请先导航到网页');
+      return await performSelect(wc, params);
+    },
+    scroll: async (tabId: string, params) => {
+      const { wc, isHome } = requireTabWebContents(tabId);
+      if (isHome) throw new Error('新标签页不支持网页滚动');
+      return await performScroll(wc, params);
+    },
+    wait: async (tabId: string, params) => {
+      const { ctx, wc } = requireTabWebContents(tabId);
+      return await performWait(
+        wc,
+        () => {
+          const t = ctx.tabManager.getTab(tabId);
+          return t ? { isLoading: t.isLoading, url: t.url } : undefined;
+        },
+        params
+      );
+    },
+    eval: async (tabId: string, script: string) => {
+      const { wc, isHome } = requireTabWebContents(tabId);
+      if (isHome) throw new Error('不能在内部新标签页执行脚本，请先导航到网页');
+      return await performEval(wc, script);
+    },
+    listNodes: () => store.getNodes(),
+    testNode: async (nodeId: string) => {
+      const nodes = store.getNodes();
+      const target = nodes.find((n) => n.id === nodeId);
+      if (!target) return null;
+      if (!singbox.getStatus().browserCoreRunning && nodes.length > 0) {
+        await singbox.startBrowserCore(nodes);
+      }
+      const updated = await testProxyNode(target);
+      store.setNodes(store.getNodes().map((n) => (n.id === nodeId ? updated : n)));
+      for (const ctx of windows.values()) {
+        await ctx.tabManager.refreshProxiesForNodes();
+      }
+      broadcastState();
+      return updated;
+    },
+    listExtensions: () => store.getExtensions(),
+    installExtensionZip: async (zipPath: string) => {
+      const installed = await extensionManager.installFromZip(zipPath);
+      store.setExtensions([installed, ...store.getExtensions()]);
+      await syncAllSessionsExtensions();
+      broadcastState();
+      return store.getExtensions().find((e) => e.id === installed.id) ?? installed;
+    },
+    listSkills: () => store.getAiSkills(),
+    saveSkill: (skill) => saveAiSkillItem(skill),
+    deleteSkill: (skillId) => deleteAiSkillItem(skillId),
+    runSkill: (skillId, targets, vars, clientName) =>
+      runSkillAcrossTargets(skillId, targets, vars, clientName),
+    listTasks: () => store.getAiTasks(),
+    getStats: () => store.getAiStats(),
+    recordSnapshotUsage: (rawHtmlChars, markdownChars) => {
+      const m = computeSnapshotTokenMetrics(rawHtmlChars, markdownChars);
+      store.addAiUsage({
+        totalActions: 1,
+        tokensSaved: m.tokensSaved,
+        tokensUsed: m.tokensUsed,
+        secondsSaved: 6,
+      });
+      broadcastState();
+    },
+    recordAgentTask: (task) => {
+      const saved: AiTaskRecord = {
+        ...task,
+        id: `task_${crypto.randomBytes(5).toString('hex')}`,
+      };
+      store.addAiTask(saved);
+      store.addAiUsage({
+        totalTasks: 1,
+        totalActions: Math.max(1, saved.steps.length),
+        tokensSaved: saved.tokensSaved,
+        tokensUsed: saved.tokensUsed,
+        secondsSaved: Math.max(5, saved.steps.length * 10),
+      });
+      broadcastState();
+      return saved;
+    },
+  };
+}
+
+async function syncAllSessionsExtensions(): Promise<void> {
+  if (!extensionManager) return;
+  const exts = store.getExtensions();
+  let changed = false;
+  for (const ctx of windows.values()) {
+    for (const ses of ctx.tabManager.getAllSessions()) {
+      const didChange = await extensionManager.syncSessionExtensions(ses, exts);
+      if (didChange) changed = true;
+    }
+  }
+  if (changed) {
+    store.setExtensions(exts, true);
+    broadcastState();
+  }
 }
 
 async function lookupNodeExitIpDeduped(nodeId: string): Promise<ProxyNode | null> {
@@ -170,7 +962,7 @@ async function fetchSubscriptionPayload(url: string): Promise<string> {
   try {
     const res = await net.fetch(url, {
       headers: {
-        'User-Agent': 'clash-verge/v1.7.7 sing-box MultiRouteBrowser/1.0',
+        'User-Agent': 'clash-verge/v1.7.7 sing-box PrismX/1.0',
         Accept: '*/*',
       },
       signal: AbortSignal.timeout(20000),
@@ -205,8 +997,8 @@ function isLikelySubscriptionUrl(line: string): boolean {
 async function syncBrowserCoreAndTabs(): Promise<void> {
   const nodes = store.getNodes();
   await singbox.startBrowserCore(nodes);
-  if (tabManager) {
-    await tabManager.refreshProxiesForNodes();
+  for (const ctx of windows.values()) {
+    await ctx.tabManager.refreshProxiesForNodes();
   }
   if (singbox.getStatus().tunRunning) {
     await singbox.reloadTun(nodes, store.getAppRules(), store.getTunSettings());
@@ -321,10 +1113,11 @@ function registerIpcHandlers(): void {
       store.setTunSettings({ defaultOutbound: 'direct' });
     }
 
-    const tabs = tabManager.getTabsState().tabs;
-    for (const tab of tabs) {
-      if (tab.nodeId === nodeId) {
-        await tabManager.setTabNode(tab.id, 'direct', false);
+    for (const ctx of windows.values()) {
+      for (const tab of ctx.tabManager.getTabsState().tabs) {
+        if (tab.nodeId === nodeId) {
+          await ctx.tabManager.setTabNode(tab.id, 'direct', false);
+        }
       }
     }
 
@@ -334,10 +1127,11 @@ function registerIpcHandlers(): void {
   ipcMain.handle('nodes:clearAll', async () => {
     store.setNodes([]);
     store.setTunSettings({ defaultOutbound: 'direct' });
-    const tabs = tabManager.getTabsState().tabs;
-    for (const tab of tabs) {
-      if (tab.nodeId !== 'direct') {
-        await tabManager.setTabNode(tab.id, 'direct', false);
+    for (const ctx of windows.values()) {
+      for (const tab of ctx.tabManager.getTabsState().tabs) {
+        if (tab.nodeId !== 'direct') {
+          await ctx.tabManager.setTabNode(tab.id, 'direct', false);
+        }
       }
     }
     await syncBrowserCoreAndTabs();
@@ -355,7 +1149,9 @@ function registerIpcHandlers(): void {
     const updated = await testProxyNode(target);
     const merged = store.getNodes().map((n) => (n.id === nodeId ? updated : n));
     store.setNodes(merged);
-    await tabManager?.refreshProxiesForNodes();
+    for (const ctx of windows.values()) {
+      await ctx.tabManager.refreshProxiesForNodes();
+    }
     broadcastState();
     return updated;
   });
@@ -411,7 +1207,9 @@ function registerIpcHandlers(): void {
       const resultMap = new Map(results.map((r) => [r.id, r]));
       const merged = store.getNodes().map((n) => resultMap.get(n.id) ?? n);
       store.setNodes(merged, true);
-      await tabManager?.refreshProxiesForNodes();
+      for (const ctx of windows.values()) {
+        await ctx.tabManager.refreshProxiesForNodes();
+      }
       broadcastState();
       return merged;
     } finally {
@@ -514,71 +1312,86 @@ function registerIpcHandlers(): void {
     }
   });
 
-  // Browser Tabs & Edge Tools
-  ipcMain.handle('tabs:getAll', () => tabManager.getTabsState());
+  // Browser Tabs & Edge Tools (scoped per BrowserWindow)
+  ipcMain.handle('tabs:getAll', (event) => {
+    const ctx = getWindowContext(event);
+    return ctx ? ctx.tabManager.getTabsState() : { tabs: [], activeTabId: null, splitTabId: null };
+  });
   ipcMain.handle(
     'tabs:create',
-    async (_event, options?: { url?: string; nodeId?: string; incognito?: boolean }) => {
-      const created = await tabManager.createTab(options);
+    async (event, options?: { url?: string; nodeId?: string; incognito?: boolean }) => {
+      const ctx = getWindowContext(event);
+      if (!ctx) throw new Error('Browser window context not found');
+      const created = await ctx.tabManager.createTab(options);
       ensureTargetExitIpInBackground(created.nodeId);
       return created;
     }
   );
-  ipcMain.handle('tabs:close', (_event, tabId: string) => {
-    tabManager.closeTab(tabId);
+  ipcMain.handle('tabs:close', (event, tabId: string) => {
+    const ctx = getWindowContext(event);
+    if (!ctx) return;
+    ctx.tabManager.closeTab(tabId);
+    if (ctx.tabManager.getTabsState().tabs.length === 0 && windows.size > 1) {
+      ctx.win.close();
+    }
   });
-  ipcMain.handle('tabs:activate', (_event, tabId: string) => {
-    tabManager.activateTab(tabId);
-    const active = tabManager.getTabsState().tabs.find((t) => t.id === tabId);
+  ipcMain.handle('tabs:activate', (event, tabId: string) => {
+    const ctx = getWindowContext(event);
+    if (!ctx) return;
+    ctx.tabManager.activateTab(tabId);
+    const active = ctx.tabManager.getTabsState().tabs.find((t) => t.id === tabId);
     ensureTargetExitIpInBackground(active?.nodeId);
   });
-  ipcMain.handle('tabs:navigate', (_event, tabId: string, urlOrQuery: string) =>
-    tabManager.navigate(tabId, urlOrQuery)
+  ipcMain.handle('tabs:navigate', (event, tabId: string, urlOrQuery: string) =>
+    getWindowContext(event)?.tabManager.navigate(tabId, urlOrQuery)
   );
-  ipcMain.handle('tabs:goBack', (_event, tabId: string) => {
-    tabManager.goBack(tabId);
+  ipcMain.handle('tabs:goBack', (event, tabId: string) => {
+    getWindowContext(event)?.tabManager.goBack(tabId);
   });
-  ipcMain.handle('tabs:goForward', (_event, tabId: string) => {
-    tabManager.goForward(tabId);
+  ipcMain.handle('tabs:goForward', (event, tabId: string) => {
+    getWindowContext(event)?.tabManager.goForward(tabId);
   });
-  ipcMain.handle('tabs:reload', (_event, tabId: string) => {
-    tabManager.reload(tabId);
+  ipcMain.handle('tabs:reload', (event, tabId: string) => {
+    getWindowContext(event)?.tabManager.reload(tabId);
   });
-  ipcMain.handle('tabs:stop', (_event, tabId: string) => {
-    tabManager.stop(tabId);
+  ipcMain.handle('tabs:stop', (event, tabId: string) => {
+    getWindowContext(event)?.tabManager.stop(tabId);
   });
   ipcMain.handle(
     'tabs:setNode',
-    async (_event, tabId: string, nodeId: string, reloadAfter?: boolean) => {
-      await tabManager.setTabNode(tabId, nodeId, reloadAfter);
+    async (event, tabId: string, nodeId: string, reloadAfter?: boolean) => {
+      await getWindowContext(event)?.tabManager.setTabNode(tabId, nodeId, reloadAfter);
       ensureTargetExitIpInBackground(nodeId);
     }
   );
-  ipcMain.handle('tabs:clearData', (_event, tabId: string) => tabManager.clearTabData(tabId));
-  ipcMain.handle('tabs:openDevTools', (_event, tabId: string) => {
-    tabManager.openDevTools(tabId);
+  ipcMain.handle('tabs:clearData', (event, tabId: string) =>
+    getWindowContext(event)?.tabManager.clearTabData(tabId)
+  );
+  ipcMain.handle('tabs:openDevTools', (event, tabId: string) => {
+    getWindowContext(event)?.tabManager.openDevTools(tabId);
   });
-  ipcMain.handle('tabs:setZoom', (_event, tabId: string, zoomFactor: number) =>
-    tabManager.setTabZoom(tabId, zoomFactor)
+  ipcMain.handle('tabs:setZoom', (event, tabId: string, zoomFactor: number) =>
+    getWindowContext(event)?.tabManager.setTabZoom(tabId, zoomFactor) ?? 1
   );
   ipcMain.handle(
     'tabs:findInPage',
-    (_event, tabId: string, text: string, options?: { forward?: boolean; findNext?: boolean }) => {
-      tabManager.findInPage(tabId, text, options);
+    (event, tabId: string, text: string, options?: { forward?: boolean; findNext?: boolean }) => {
+      getWindowContext(event)?.tabManager.findInPage(tabId, text, options);
     }
   );
-  ipcMain.handle('tabs:stopFindInPage', (_event, tabId: string) => {
-    tabManager.stopFindInPage(tabId);
+  ipcMain.handle('tabs:stopFindInPage', (event, tabId: string) => {
+    getWindowContext(event)?.tabManager.stopFindInPage(tabId);
   });
-  ipcMain.handle('tabs:print', (_event, tabId: string) => {
-    tabManager.printTab(tabId);
+  ipcMain.handle('tabs:print', (event, tabId: string) => {
+    getWindowContext(event)?.tabManager.printTab(tabId);
   });
-  ipcMain.handle('tabs:screenshot', async (_event, tabId: string) => {
-    const img = await tabManager.captureScreenshot(tabId);
+  ipcMain.handle('tabs:screenshot', async (event, tabId: string) => {
+    const ctx = getWindowContext(event);
+    if (!ctx) return { copied: false };
+    const img = await ctx.tabManager.captureScreenshot(tabId);
     if (!img) return { copied: false };
     clipboard.writeImage(img);
-    if (!mainWindow) return { copied: true };
-    const res = await dialog.showSaveDialog(mainWindow, {
+    const res = await dialog.showSaveDialog(ctx.win, {
       title: '保存网页截图',
       defaultPath: `screenshot-${Date.now()}.png`,
       filters: [{ name: 'PNG 图片', extensions: ['png'] }],
@@ -589,17 +1402,439 @@ function registerIpcHandlers(): void {
     }
     return { copied: true };
   });
-  ipcMain.handle('tabs:setSplit', (_event, tabId: string | null) => {
-    tabManager.setSplitTab(tabId);
+  ipcMain.handle('tabs:setSplit', (event, tabId: string | null) => {
+    getWindowContext(event)?.tabManager.setSplitTab(tabId);
   });
-  ipcMain.handle('tabs:setSplitBounds', (_event, left: ViewportBounds, right: ViewportBounds) => {
-    tabManager.setSplitBounds(left, right);
+  ipcMain.handle('tabs:setSplitBounds', (event, left: ViewportBounds, right: ViewportBounds) => {
+    getWindowContext(event)?.tabManager.setSplitBounds(left, right);
   });
-  ipcMain.handle('tabs:setBounds', (_event, bounds: ViewportBounds) => {
-    tabManager.setViewportBounds(bounds);
+  ipcMain.handle('tabs:setBounds', (event, bounds: ViewportBounds) => {
+    getWindowContext(event)?.tabManager.setViewportBounds(bounds);
   });
-  ipcMain.handle('tabs:setVisible', (_event, visible: boolean) => {
-    tabManager.setBrowserVisible(visible);
+  ipcMain.handle('tabs:setVisible', (event, visible: boolean) => {
+    getWindowContext(event)?.tabManager.setBrowserVisible(visible);
+  });
+  ipcMain.handle('tabs:reorder', (event, fromIndex: number, toIndex: number) => {
+    getWindowContext(event)?.tabManager.reorderTabs(fromIndex, toIndex);
+  });
+  ipcMain.handle('tabs:dragMove', (event, dragging: boolean) => {
+    const srcCtx = getWindowContext(event);
+    if (!dragging || !srcCtx) {
+      sendToAllWindows('events:tabDropHighlight', false);
+      return;
+    }
+
+    const pt = screen.getCursorScreenPoint();
+    for (const targetCtx of windows.values()) {
+      if (targetCtx === srcCtx || targetCtx.win.isDestroyed()) {
+        safeSend(targetCtx.win, 'events:tabDropHighlight', false);
+        continue;
+      }
+      const b = targetCtx.win.getBounds();
+      const hit =
+        pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y - 24 && pt.y <= b.y + 96;
+      safeSend(targetCtx.win, 'events:tabDropHighlight', hit);
+    }
+  });
+  ipcMain.handle(
+    'tabs:detachToWindow',
+    async (event, tabId: string, screenX?: number, screenY?: number) => {
+      sendToAllWindows('events:tabDropHighlight', false);
+
+      const srcCtx = getWindowContext(event);
+      if (!srcCtx) return;
+
+      const hasPointerDrop = typeof screenX === 'number' && typeof screenY === 'number';
+      const cursorPt = hasPointerDrop ? screen.getCursorScreenPoint() : null;
+
+      // Check if cursor landed inside another window's top bar to dock/merge into it
+      if (cursorPt) {
+        for (const targetCtx of windows.values()) {
+          if (targetCtx === srcCtx || targetCtx.win.isDestroyed()) continue;
+          const b = targetCtx.win.getBounds();
+          if (
+            cursorPt.x >= b.x &&
+            cursorPt.x <= b.x + b.width &&
+            cursorPt.y >= b.y - 24 &&
+            cursorPt.y <= b.y + 96
+          ) {
+            const detached = srcCtx.tabManager.detachTab(tabId);
+            if (!detached) return;
+            targetCtx.tabManager.adoptTab(detached, true);
+            if (targetCtx.win.isMinimized()) targetCtx.win.restore();
+            targetCtx.win.focus();
+            if (srcCtx.tabManager.getTabsState().tabs.length === 0) {
+              srcCtx.win.close();
+            }
+            return;
+          }
+        }
+      }
+
+      // Tear off into a brand-new standalone BrowserWindow
+      if (srcCtx.tabManager.getTabsState().tabs.length <= 1) return;
+      const detached = srcCtx.tabManager.detachTab(tabId);
+      if (!detached) return;
+      const srcBounds = srcCtx.win.getBounds();
+      await createBrowserWindow({
+        x: cursorPt ? cursorPt.x - 160 : srcBounds.x + 36,
+        y: cursorPt ? cursorPt.y - 18 : srcBounds.y + 36,
+        initialDetachedTab: detached,
+      });
+    }
+  );
+  ipcMain.handle('tabs:showContextMenu', (event, tabId: string) => {
+    const ctx = getWindowContext(event);
+    if (!ctx) return;
+    const state = ctx.tabManager.getTabsState();
+    const tab = state.tabs.find((t) => t.id === tabId);
+    if (!tab) return;
+
+    const otherWindows = [...windows.values()].filter(
+      (candidate) => candidate !== ctx && !candidate.win.isDestroyed()
+    );
+
+    const template: Electron.MenuItemConstructorOptions[] = [
+      {
+        label: '移至新窗口',
+        enabled: state.tabs.length > 1,
+        click: () => {
+          const detached = ctx.tabManager.detachTab(tabId);
+          if (detached) {
+            const b = ctx.win.getBounds();
+            void createBrowserWindow({
+              x: b.x + 36,
+              y: b.y + 36,
+              initialDetachedTab: detached,
+            });
+          }
+        },
+      },
+      ...otherWindows.map((targetCtx, idx) => ({
+        label: `移至窗口 #${targetCtx.id || idx + 1}`,
+        click: () => {
+          const detached = ctx.tabManager.detachTab(tabId);
+          if (!detached) return;
+          targetCtx.tabManager.adoptTab(detached, true);
+          if (targetCtx.win.isMinimized()) targetCtx.win.restore();
+          targetCtx.win.focus();
+          if (ctx.tabManager.getTabsState().tabs.length === 0) {
+            ctx.win.close();
+          }
+        },
+      })),
+      {
+        label: '复制标签页',
+        click: () => {
+          void ctx.tabManager.createTab({
+            url: tab.url,
+            nodeId: tab.nodeId,
+            incognito: tab.incognito,
+          });
+        },
+      },
+      {
+        label: '重新加载',
+        enabled: tab.url !== 'about:home',
+        click: () => {
+          ctx.tabManager.reload(tabId);
+        },
+      },
+      {
+        label: '分屏显示',
+        enabled: state.tabs.length > 1,
+        click: () => {
+          if (state.activeTabId === tabId) {
+            const other = state.tabs.find((t) => t.id !== tabId);
+            if (other) ctx.tabManager.setSplitTab(other.id);
+          } else {
+            ctx.tabManager.setSplitTab(tabId);
+          }
+        },
+      },
+      { type: 'separator' },
+      {
+        label: '关闭标签页',
+        click: () => {
+          ctx.tabManager.closeTab(tabId);
+          if (ctx.tabManager.getTabsState().tabs.length === 0 && windows.size > 1) {
+            ctx.win.close();
+          }
+        },
+      },
+      {
+        label: '关闭其他标签页',
+        enabled: state.tabs.length > 1,
+        click: () => {
+          for (const t of state.tabs) {
+            if (t.id !== tabId) ctx.tabManager.closeTab(t.id);
+          }
+        },
+      },
+    ];
+    const menu = Menu.buildFromTemplate(template);
+    menu.popup({ window: ctx.win });
+  });
+
+  // Chrome / Zip Extensions
+  ipcMain.handle('extensions:installZip', async (event, zipPath?: string) => {
+    let targetPath = zipPath?.trim();
+    if (!targetPath) {
+      const parentWin = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
+      const res = parentWin
+        ? await dialog.showOpenDialog(parentWin, {
+            title: '选择 Chrome 扩展包 (.zip / .crx)',
+            properties: ['openFile'],
+            filters: [{ name: 'Chrome 扩展包 (.zip, .crx)', extensions: ['zip', 'crx'] }],
+          })
+        : await dialog.showOpenDialog({
+            title: '选择 Chrome 扩展包 (.zip / .crx)',
+            properties: ['openFile'],
+            filters: [{ name: 'Chrome 扩展包 (.zip, .crx)', extensions: ['zip', 'crx'] }],
+          });
+      if (res.canceled || res.filePaths.length === 0) return null;
+      targetPath = res.filePaths[0];
+    }
+
+    const installed = await extensionManager.installFromZip(targetPath);
+    store.setExtensions([installed, ...store.getExtensions()]);
+    await syncAllSessionsExtensions();
+    broadcastState();
+    return store.getExtensions().find((e) => e.id === installed.id) ?? installed;
+  });
+
+  ipcMain.handle('extensions:installFolder', async (event) => {
+    const parentWin = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
+    const res = parentWin
+      ? await dialog.showOpenDialog(parentWin, {
+          title: '选择已解压的扩展文件夹（含 manifest.json）',
+          properties: ['openDirectory'],
+        })
+      : await dialog.showOpenDialog({
+          title: '选择已解压的扩展文件夹（含 manifest.json）',
+          properties: ['openDirectory'],
+        });
+    if (res.canceled || res.filePaths.length === 0) return null;
+
+    const installed = extensionManager.installFromFolder(res.filePaths[0]);
+    store.setExtensions([installed, ...store.getExtensions()]);
+    await syncAllSessionsExtensions();
+    broadcastState();
+    return store.getExtensions().find((e) => e.id === installed.id) ?? installed;
+  });
+
+  ipcMain.handle('extensions:toggle', async (_event, extId: string, enabled: boolean) => {
+    const list = store.getExtensions();
+    const target = list.find((e) => e.id === extId);
+    if (!target) return null;
+    const updatedList = list.map((e) => (e.id === extId ? { ...e, enabled } : e));
+    store.setExtensions(updatedList);
+    await syncAllSessionsExtensions();
+    broadcastState();
+    return store.getExtensions().find((e) => e.id === extId) ?? null;
+  });
+
+  ipcMain.handle('extensions:reload', async (_event, extId: string) => {
+    const list = store.getExtensions();
+    const target = list.find((e) => e.id === extId);
+    if (!target) return null;
+    const refreshed = extensionManager.reloadExtensionMetadata(target);
+    // Clear chromeId temporarily so syncSessionExtensions reloads from disk if needed
+    for (const ctx of windows.values()) {
+      for (const ses of ctx.tabManager.getAllSessions()) {
+        if (refreshed.chromeId) {
+          try {
+            const anySes = ses as unknown as {
+              removeExtension?: (id: string) => void;
+              extensions?: { removeExtension?: (id: string) => void };
+            };
+            if (anySes.extensions?.removeExtension) {
+              anySes.extensions.removeExtension(refreshed.chromeId);
+            } else {
+              anySes.removeExtension?.(refreshed.chromeId);
+            }
+          } catch {}
+        }
+      }
+    }
+    const nextList = list.map((e) => (e.id === extId ? { ...refreshed, chromeId: undefined } : e));
+    store.setExtensions(nextList);
+    await syncAllSessionsExtensions();
+    broadcastState();
+    return store.getExtensions().find((e) => e.id === extId) ?? null;
+  });
+
+  ipcMain.handle('extensions:remove', async (_event, extId: string) => {
+    const list = store.getExtensions();
+    const target = list.find((e) => e.id === extId);
+    if (target) {
+      extensionManager.deleteExtensionFiles(target);
+    }
+    store.setExtensions(list.filter((e) => e.id !== extId));
+    await syncAllSessionsExtensions();
+    broadcastState();
+  });
+
+  ipcMain.handle('extensions:openPage', async (event, extId: string, page: 'popup' | 'options') => {
+    const ctx = getWindowContext(event);
+    if (!ctx) return;
+    await syncAllSessionsExtensions();
+    const ext = store.getExtensions().find((e) => e.id === extId);
+    if (!ext) throw new Error('未找到指定扩展');
+    if (!ext.enabled) throw new Error('请先启用该扩展');
+    if (!ext.chromeId) {
+      throw new Error(ext.lastError ? `扩展加载失败：${ext.lastError}` : '扩展尚未在当前会话完成加载');
+    }
+    const relPath = page === 'popup' ? ext.popupPath : ext.optionsPath;
+    if (!relPath) {
+      throw new Error(page === 'popup' ? '该扩展未提供弹窗界面' : '该扩展未提供设置选项页');
+    }
+
+    const tabsState = ctx.tabManager.getTabsState();
+    const activeTab = tabsState.tabs.find((t) => t.id === tabsState.activeTabId);
+    const url = `chrome-extension://${ext.chromeId}/${relPath.replace(/^\/+/, '')}`;
+    await ctx.tabManager.createTab({
+      url,
+      nodeId: activeTab?.nodeId,
+      partition: activeTab?.partition,
+      incognito: activeTab?.incognito,
+    });
+  });
+
+  ipcMain.handle('extensions:openPopupWindow', async (event, extId: string) => {
+    const ctx = getWindowContext(event);
+    if (!ctx) return;
+    await syncAllSessionsExtensions();
+    const ext = store.getExtensions().find((e) => e.id === extId);
+    if (!ext) throw new Error('未找到指定扩展');
+    if (!ext.enabled) throw new Error('请先启用该扩展');
+    if (!ext.chromeId) {
+      throw new Error(ext.lastError ? `扩展加载失败：${ext.lastError}` : '扩展尚未在当前会话完成加载');
+    }
+    const relPath = ext.popupPath || ext.optionsPath;
+    if (!relPath) {
+      throw new Error('该扩展未声明弹窗或选项界面');
+    }
+
+    const tabsState = ctx.tabManager.getTabsState();
+    const activeTab = tabsState.tabs.find((t) => t.id === tabsState.activeTabId);
+    const partition =
+      activeTab && !activeTab.incognito ? activeTab.partition : 'persist:ext-default';
+    const ses = session.fromPartition(partition);
+    await extensionManager.syncSessionExtensions(ses, store.getExtensions());
+
+    if (extensionPopupWin && !extensionPopupWin.isDestroyed()) {
+      extensionPopupWin.close();
+      extensionPopupWin = null;
+    }
+
+    const parentBounds = ctx.win.getBounds();
+    const popupWin = new BrowserWindow({
+      width: 420,
+      height: 580,
+      x: Math.max(0, parentBounds.x + parentBounds.width - 440),
+      y: Math.max(0, parentBounds.y + 84),
+      parent: ctx.win,
+      title: ext.name,
+      autoHideMenuBar: true,
+      resizable: true,
+      webPreferences: {
+        partition,
+        contextIsolation: true,
+        sandbox: true,
+        nodeIntegration: false,
+      },
+    });
+    extensionPopupWin = popupWin;
+    popupWin.on('closed', () => {
+      if (extensionPopupWin === popupWin) extensionPopupWin = null;
+    });
+    popupWin.webContents.on('before-input-event', (_e, input) => {
+      if (input.key === 'Escape' && !popupWin.isDestroyed()) {
+        popupWin.close();
+      }
+    });
+    const url = `chrome-extension://${ext.chromeId}/${relPath.replace(/^\/+/, '')}`;
+    await popupWin.loadURL(url);
+  });
+
+  ipcMain.handle('extensions:openFolder', async (_event, extId: string) => {
+    const ext = store.getExtensions().find((e) => e.id === extId);
+    if (!ext) throw new Error('未找到指定扩展');
+    await shell.openPath(ext.dirPath);
+  });
+
+  // AI Agent Control & MCP
+  ipcMain.handle('ai:updateSettings', async (_event, patch: Partial<AiAgentSettings>) => {
+    const next = store.setAiSettings(patch);
+    if (agentServer) {
+      await agentServer.reconfigure(next);
+    }
+    broadcastState();
+    return next;
+  });
+  ipcMain.handle('ai:getLogs', () => agentServer?.getLogs() ?? []);
+  ipcMain.handle('ai:clearLogs', () => {
+    agentServer?.clearLogs();
+  });
+  ipcMain.handle('ai:setPaused', (_event, paused: boolean) => {
+    const status = agentServer ? agentServer.setPaused(Boolean(paused)) : buildDefaultAgentStatus();
+    broadcastState();
+    return status;
+  });
+  ipcMain.handle('ai:previewSnapshot', async (event, tabId: string) => {
+    const ctx = getWindowContext(event);
+    if (!ctx) throw new Error('Browser window context not found');
+    const tab = ctx.tabManager.getTab(tabId);
+    if (!tab) throw new Error('未找到指定标签页');
+    if (tab.url === HOME_URL) return buildHomeSnapshot(tabId);
+    const wc = ctx.tabManager.getTabWebContents(tabId);
+    if (!wc) throw new Error('标签页尚未就绪');
+    const snap = await extractPageSnapshot(wc, tabId, { maxElements: 120, maxTextChars: 6000 });
+    const m = computeSnapshotTokenMetrics(
+      snap.rawHtmlChars ?? snap.markdown.length * 4,
+      snap.markdown.length
+    );
+    store.addAiUsage({
+      totalActions: 1,
+      tokensSaved: m.tokensSaved,
+      tokensUsed: m.tokensUsed,
+      secondsSaved: 5,
+    });
+    broadcastState();
+    return snap;
+  });
+  ipcMain.handle('ai:getMcpInfo', (): McpServerInfo => {
+    const ai = store.getAiSettings();
+    const status = agentServer ? agentServer.getStatus() : buildDefaultAgentStatus();
+    return {
+      serverScriptPath: resolveMcpServerScriptPath(),
+      nodePath: 'node',
+      apiUrl: status.url,
+      requireAuth: ai.requireAuth,
+      authToken: ai.authToken,
+      cdpUrl: status.cdpUrl,
+    };
+  });
+  ipcMain.handle(
+    'ai:saveSkill',
+    (_event, skill: Omit<AiSkill, 'id' | 'createdAt' | 'runCount'> & { id?: string }) =>
+      saveAiSkillItem(skill)
+  );
+  ipcMain.handle('ai:deleteSkill', (_event, skillId: string) => {
+    deleteAiSkillItem(skillId);
+  });
+  ipcMain.handle(
+    'ai:runSkill',
+    async (_event, skillId: string, targets: string[], vars?: Record<string, string>) =>
+      await runSkillAcrossTargets(skillId, targets, vars)
+  );
+  ipcMain.handle('ai:makeSkillFromTask', (_event, taskId: string, name?: string) =>
+    makeSkillFromTaskRecord(taskId, name)
+  );
+  ipcMain.handle('ai:clearTasks', () => {
+    store.clearAiTasks();
+    broadcastState();
   });
 
   // Bookmarks, History, Downloads & Clear Data
@@ -646,7 +1881,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'data:clearAll',
     async (_event, opts: { cache?: boolean; cookies?: boolean; history?: boolean; downloads?: boolean }) => {
-      await tabManager.clearAllSessionsData({ cache: opts.cache, cookies: opts.cookies });
+      for (const ctx of windows.values()) {
+        await ctx.tabManager.clearAllSessionsData({ cache: opts.cache, cookies: opts.cookies });
+      }
       if (opts.history) store.clearHistory();
       if (opts.downloads) {
         downloadsList = [];
@@ -661,16 +1898,25 @@ function registerIpcHandlers(): void {
   ipcMain.handle('apps:scanInstalled', (_event, forceRefresh?: boolean) =>
     getInstalledApps(Boolean(forceRefresh))
   );
-  ipcMain.handle('apps:pickExe', async () => {
-    if (!mainWindow) return null;
-    const res = await dialog.showOpenDialog(mainWindow, {
-      title: '选择要分流的应用程序 (.exe)',
-      properties: ['openFile'],
-      filters: [
-        { name: 'Windows 可执行程序', extensions: ['exe'] },
-        { name: '所有文件', extensions: ['*'] },
-      ],
-    });
+  ipcMain.handle('apps:pickExe', async (event) => {
+    const parentWin = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
+    const res = parentWin
+      ? await dialog.showOpenDialog(parentWin, {
+          title: '选择要分流的应用程序 (.exe)',
+          properties: ['openFile'],
+          filters: [
+            { name: 'Windows 可执行程序', extensions: ['exe'] },
+            { name: '所有文件', extensions: ['*'] },
+          ],
+        })
+      : await dialog.showOpenDialog({
+          title: '选择要分流的应用程序 (.exe)',
+          properties: ['openFile'],
+          filters: [
+            { name: 'Windows 可执行程序', extensions: ['exe'] },
+            { name: '所有文件', extensions: ['*'] },
+          ],
+        });
     if (res.canceled || res.filePaths.length === 0) return null;
     const exePath = res.filePaths[0];
     return {
@@ -741,29 +1987,39 @@ function registerIpcHandlers(): void {
     return status;
   });
 
-  // Frameless Edge/Chrome window controls
-  ipcMain.handle('window:minimize', () => {
-    mainWindow?.minimize();
+  // Frameless Edge/Chrome window controls (scoped per window + new window)
+  ipcMain.handle(
+    'window:createNew',
+    async (_event, options?: { url?: string; nodeId?: string; incognito?: boolean }) => {
+      await createBrowserWindow({ initialTab: options });
+    }
+  );
+  ipcMain.handle('window:minimize', (event) => {
+    getWindowContext(event)?.win.minimize();
   });
-  ipcMain.handle('window:toggleMaximize', () => {
-    if (!mainWindow) return false;
-    if (mainWindow.isMaximized()) {
-      mainWindow.unmaximize();
+  ipcMain.handle('window:toggleMaximize', (event) => {
+    const win = getWindowContext(event)?.win;
+    if (!win) return false;
+    if (win.isMaximized()) {
+      win.unmaximize();
       return false;
     }
-    mainWindow.maximize();
+    win.maximize();
     return true;
   });
-  ipcMain.handle('window:toggleFullscreen', () => {
-    if (!mainWindow) return false;
-    const next = !mainWindow.isFullScreen();
-    mainWindow.setFullScreen(next);
+  ipcMain.handle('window:toggleFullscreen', (event) => {
+    const win = getWindowContext(event)?.win;
+    if (!win) return false;
+    const next = !win.isFullScreen();
+    win.setFullScreen(next);
     return next;
   });
-  ipcMain.handle('window:close', () => {
-    mainWindow?.close();
+  ipcMain.handle('window:close', (event) => {
+    getWindowContext(event)?.win.close();
   });
-  ipcMain.handle('window:isMaximized', () => Boolean(mainWindow?.isMaximized()));
+  ipcMain.handle('window:isMaximized', (event) =>
+    Boolean(getWindowContext(event)?.win.isMaximized())
+  );
 }
 
 async function runSmokeTest(): Promise<void> {
@@ -796,15 +2052,19 @@ async function runSmokeTest(): Promise<void> {
         nodeIntegration: false,
       },
     });
-    mainWindow = win;
 
-    tabManager = new TabManager(win, () => store.getNodes(), () => {});
+    const smokeTabs = new TabManager(win, () => store.getNodes(), () => {});
+    assert.equal(
+      smokeTabs.normalizeUrl('chrome-extension://abcdef/popup.html'),
+      'chrome-extension://abcdef/popup.html',
+      'chrome-extension:// URLs must be preserved verbatim'
+    );
     const rendererHtml = resolveRendererHtml();
     assert.equal(fs.existsSync(rendererHtml), true, `Renderer HTML missing at ${rendererHtml}`);
     await win.loadFile(rendererHtml);
 
-    const tabA = await tabManager.createTab({ nodeId: parsed.nodes[0].id });
-    const tabB = await tabManager.createTab({ nodeId: parsed.nodes[1].id });
+    const tabA = await smokeTabs.createTab({ nodeId: parsed.nodes[0].id });
+    const tabB = await smokeTabs.createTab({ nodeId: parsed.nodes[1].id });
 
     const proxyA = await session.fromPartition(tabA.partition).resolveProxy('https://example.com');
     const proxyB = await session.fromPartition(tabB.partition).resolveProxy('https://example.com');
@@ -819,7 +2079,117 @@ async function runSmokeTest(): Promise<void> {
     );
     assert.notEqual(tabA.partition, tabB.partition, 'Tab partitions must be isolated');
 
-    tabManager.destroy();
+    // Verify real Electron 35 .zip extension install & session loading
+    const extSrcDir = path.join(tempUserData, 'smoke-ext-src');
+    fs.mkdirSync(extSrcDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(extSrcDir, 'manifest.json'),
+      JSON.stringify({
+        manifest_version: 3,
+        name: 'Smoke Test Ext',
+        version: '1.0.0',
+        action: { default_popup: 'popup.html' },
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(extSrcDir, 'popup.html'), '<html>smoke popup</html>', 'utf8');
+    const smokeZip = path.join(tempUserData, 'smoke-ext.zip');
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Compress-Archive -Path $env:MR_SMOKE_EXT_SRC -DestinationPath $env:MR_SMOKE_EXT_ZIP -Force',
+        ],
+        {
+          env: { ...process.env, MR_SMOKE_EXT_SRC: extSrcDir, MR_SMOKE_EXT_ZIP: smokeZip },
+          windowsHide: true,
+        },
+        (err) => (err ? reject(err) : resolve())
+      );
+    });
+    const extMgr = new ExtensionManager(tempUserData);
+    const smokeExt = await extMgr.installFromZip(smokeZip);
+    await extMgr.syncSessionExtensions(session.fromPartition(tabA.partition), [smokeExt]);
+    assert.ok(smokeExt.chromeId, `Expected Electron session to load .zip extension, got error: ${smokeExt.lastError}`);
+    assert.equal(smokeExt.lastError, undefined);
+
+    // Verify tab detach -> adopt across two real BrowserWindows
+    const win2 = new BrowserWindow({
+      width: 1100,
+      height: 760,
+      show: false,
+      webPreferences: {
+        preload: path.resolve(__dirname, '..', 'preload', 'index.cjs'),
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    await win2.loadFile(rendererHtml);
+    const smokeTabs2 = new TabManager(win2, () => store.getNodes(), () => {});
+    const detached = smokeTabs.detachTab(tabB.id);
+    assert.ok(detached, 'detachTab must return detached tab');
+    const adopted = smokeTabs2.adoptTab(detached, true);
+    assert.equal(adopted.id, tabB.id);
+    assert.equal(smokeTabs.getTabsState().tabs.length, 1);
+    assert.equal(smokeTabs2.getTabsState().tabs.length, 1);
+    const win2WcId = win2.webContents.id;
+    const closedPromise = new Promise<void>((resolve) => {
+      win2.once('closed', () => {
+        smokeTabs2.destroy();
+        windows.delete(win2WcId);
+        resolve();
+      });
+    });
+    win2.close();
+    await closedPromise;
+
+    // Verify AgentControlServer starts on ephemeral port and responds to HTTP
+    const smokeAgent = new AgentControlServer({
+      userDataDir: tempUserData,
+      settings: { ...createDefaultAiSettings(), apiPort: 0 },
+      adapter: {
+        getWindows: () => [],
+        listTabs: () => [],
+        getTab: () => undefined,
+        getActiveTabId: () => null,
+        createTab: async () => tabA,
+        closeTab: async () => true,
+        activateTab: async () => true,
+        detachTab: async () => null,
+        setTabNode: async () => null,
+        clearTabData: async () => true,
+        navigateTab: async () => null,
+        goBack: async () => true,
+        goForward: async () => true,
+        reloadTab: async () => true,
+        stopTab: async () => true,
+        getSnapshot: async () => buildHomeSnapshot(tabA.id),
+        getText: async () => '',
+        getScreenshot: async () => ({ format: 'png', mimeType: 'image/png', base64: '', width: 1, height: 1 }),
+        getConsoleLogs: () => [],
+        click: async () => ({ ok: true }),
+        type: async () => ({ ok: true }),
+        press: async () => ({ ok: true }),
+        select: async () => ({ ok: true }),
+        scroll: async () => ({ ok: true, scrollX: 0, scrollY: 0 }),
+        wait: async () => ({ ok: true, matched: true }),
+        eval: async () => null,
+        listNodes: () => store.getNodes(),
+        testNode: async () => null,
+        listExtensions: () => [smokeExt],
+        installExtensionZip: async () => smokeExt,
+      },
+    });
+    const agentSt = await smokeAgent.start();
+    assert.equal(agentSt.running, true);
+    const healthRes = await fetch(`${agentSt.url}/api/v1/health`);
+    assert.equal(healthRes.status, 200);
+    await smokeAgent.stop();
+
+    smokeTabs.destroy();
     win.destroy();
     await singbox.shutdown();
 
@@ -834,28 +2204,37 @@ async function runSmokeTest(): Promise<void> {
   }
 }
 
-async function createMainWindow(): Promise<void> {
-  const userDataDir = app.getPath('userData');
-  store = new StateStore(userDataDir, {
-    onWarn: (msg) => appendAppLog('warn', msg),
-  });
-  store.load();
+async function createBrowserWindow(options?: {
+  x?: number;
+  y?: number;
+  initialTab?: { url?: string; nodeId?: string; incognito?: boolean };
+  initialDetachedTab?: DetachedTab;
+  show?: boolean;
+}): Promise<WindowContext> {
+  const width = 1380;
+  const height = 860;
+  let winX: number | undefined;
+  let winY: number | undefined;
 
-  singbox = new SingboxManager({
-    userDataDir,
-    onLog: (entry) => broadcastLog(entry),
-    onStatusChange: () => broadcastState(),
-  });
-  await singbox.init();
+  if (typeof options?.x === 'number' && typeof options?.y === 'number') {
+    const workArea = screen.getDisplayNearestPoint({
+      x: Math.round(options.x),
+      y: Math.round(options.y),
+    }).workArea;
+    winX = Math.max(workArea.x, Math.min(Math.round(options.x), workArea.x + workArea.width - 360));
+    winY = Math.max(workArea.y, Math.min(Math.round(options.y), workArea.y + workArea.height - 200));
+  }
 
   const win = new BrowserWindow({
-    width: 1380,
-    height: 860,
+    width,
+    height,
+    ...(typeof winX === 'number' && typeof winY === 'number' ? { x: winX, y: winY } : {}),
     minWidth: 980,
     minHeight: 620,
+    show: options?.show ?? true,
     frame: false,
     backgroundColor: '#e8eaed',
-    title: 'MultiRoute Browser',
+    title: 'PrismX — 棱镜工作台',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.resolve(__dirname, '..', 'preload', 'index.cjs'),
@@ -864,25 +2243,20 @@ async function createMainWindow(): Promise<void> {
       sandbox: false,
     },
   });
-  mainWindow = win;
 
   win.on('maximize', () => {
-    if (!win.isDestroyed()) win.webContents.send('events:windowMaximized', true);
+    safeSend(win, 'events:windowMaximized', true);
   });
   win.on('unmaximize', () => {
-    if (!win.isDestroyed()) win.webContents.send('events:windowMaximized', false);
+    safeSend(win, 'events:windowMaximized', false);
   });
 
-  tabManager = new TabManager(win, () => store.getNodes(), {
+  const tm = new TabManager(win, () => store.getNodes(), {
     onTabsChanged: (payload) => {
-      if (!win.isDestroyed()) {
-        win.webContents.send('events:tabsUpdated', payload);
-      }
+      safeSend(win, 'events:tabsUpdated', payload);
     },
     onFindResult: (result) => {
-      if (!win.isDestroyed()) {
-        win.webContents.send('events:findResult', result);
-      }
+      safeSend(win, 'events:findResult', result);
     },
     onDownloadUpdate: (item) => {
       const idx = downloadsList.findIndex((d) => d.id === item.id);
@@ -903,28 +2277,82 @@ async function createMainWindow(): Promise<void> {
       });
       broadcastState();
     },
+    onSessionCreated: async (ses) => {
+      if (!extensionManager) return;
+      const exts = store.getExtensions();
+      const changed = await extensionManager.syncSessionExtensions(ses, exts);
+      if (changed) {
+        store.setExtensions(exts, true);
+        broadcastState();
+      }
+    },
   });
 
-  registerIpcHandlers();
+  windowSeq += 1;
+  const ctx: WindowContext = { id: windowSeq, win, tabManager: tm };
+  const wcId = win.webContents.id;
+  windows.set(wcId, ctx);
 
   win.on('closed', () => {
-    if (mainWindow === win) {
-      mainWindow = null;
-    }
+    tm.destroy();
+    windows.delete(wcId);
   });
 
   await win.loadFile(resolveRendererHtml());
+  if (win.isDestroyed()) return ctx;
+  if (options?.initialDetachedTab) {
+    tm.adoptTab(options.initialDetachedTab, true);
+    ensureTargetExitIpInBackground(options.initialDetachedTab.state.nodeId);
+  } else if (tm.getTabsState().tabs.length === 0) {
+    const initial = options?.initialTab ?? { url: 'about:home', nodeId: 'direct' };
+    const created = await tm.createTab(initial);
+    ensureTargetExitIpInBackground(created.nodeId);
+  }
+
+  return ctx;
+}
+
+async function initApp(): Promise<void> {
+  const userDataDir = app.getPath('userData');
+  migrateLegacyUserData(userDataDir);
+  store = new StateStore(userDataDir, {
+    onWarn: (msg) => appendAppLog('warn', msg),
+  });
+  store.load();
+
+  extensionManager = new ExtensionManager(userDataDir);
+
+  singbox = new SingboxManager({
+    userDataDir,
+    onLog: (entry) => broadcastLog(entry),
+    onStatusChange: () => broadcastState(),
+  });
+  await singbox.init();
+
+  agentServer = new AgentControlServer({
+    userDataDir,
+    settings: store.getAiSettings(),
+    adapter: buildAgentHostAdapter(),
+    getCdpState: () => ({
+      enabled: store.getAiSettings().cdpEnabled,
+      port: cdpBootState.port,
+      active: cdpBootState.active,
+    }),
+    onActionLog: (entry) => broadcastAgentLog(entry),
+    onStatusChange: () => broadcastState(),
+  });
+  if (store.getAiSettings().apiEnabled) {
+    await agentServer.start();
+  }
+
+  registerIpcHandlers();
+  await createBrowserWindow({ initialTab: { url: 'about:home', nodeId: 'direct' } });
 
   if (store.getNodes().length > 0) {
     await singbox.startBrowserCore(store.getNodes());
   }
 
-  if (tabManager.getTabsState().tabs.length === 0) {
-    await tabManager.createTab({ url: 'about:home', nodeId: 'direct' });
-  }
-
   void getInstalledApps(false).catch(() => {});
-
   broadcastState();
 }
 
@@ -934,6 +2362,7 @@ async function runPreviewCapture(outDir: string): Promise<void> {
     fs.mkdirSync(outDir, { recursive: true });
     store = new StateStore(tempUserData);
     store.load();
+    extensionManager = new ExtensionManager(tempUserData);
 
     singbox = new SingboxManager({ userDataDir: tempUserData });
     await singbox.init();
@@ -958,6 +2387,19 @@ async function runPreviewCapture(outDir: string): Promise<void> {
     parsed.nodes[4].latencyMs = 56;
     store.setNodes(parsed.nodes);
 
+    const demoExt: InstalledExtension = {
+      id: 'ext_demo',
+      name: 'MultiRoute Demo Helper',
+      version: '1.2.0',
+      description: '示例 Chrome .zip 扩展卡片预览',
+      dirPath: path.join(tempUserData, 'extensions', 'ext_demo'),
+      enabled: true,
+      popupPath: 'popup.html',
+      optionsPath: 'options.html',
+      installedAt: Date.now(),
+    };
+    store.setExtensions([demoExt]);
+
     store.setAppRules([
       {
         id: 'rule_demo1',
@@ -969,28 +2411,13 @@ async function runPreviewCapture(outDir: string): Promise<void> {
       },
     ]);
 
-    const win = new BrowserWindow({
-      width: 1380,
-      height: 860,
-      show: false,
-      frame: false,
-      backgroundColor: '#e8eaed',
-      webPreferences: {
-        preload: path.resolve(__dirname, '..', 'preload', 'index.cjs'),
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: false,
-      },
-    });
-    mainWindow = win;
-    tabManager = new TabManager(win, () => store.getNodes(), (payload) => {
-      if (!win.isDestroyed()) win.webContents.send('events:tabsUpdated', payload);
-    });
     registerIpcHandlers();
-
-    await win.loadFile(resolveRendererHtml());
-    await tabManager.createTab({ url: 'about:home', nodeId: 'country:US' });
-    await tabManager.createTab({ url: 'about:home', nodeId: 'country:JP' });
+    const ctx = await createBrowserWindow({
+      show: false,
+      initialTab: { url: 'about:home', nodeId: 'country:US' },
+    });
+    const { win, tabManager: tm } = ctx;
+    await tm.createTab({ url: 'about:home', nodeId: 'country:JP' });
 
     await win.webContents.executeJavaScript(`
       new Promise((resolve) => {
@@ -1015,6 +2442,14 @@ async function runPreviewCapture(outDir: string): Promise<void> {
     await new Promise((r) => setTimeout(r, 350));
     const menuImg = await win.webContents.capturePage();
     fs.writeFileSync(path.join(outDir, 'browser-menu-preview.png'), menuImg.toPNG());
+
+    // Open Extensions panel preview
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-nav="extensions"]')?.click()`
+    );
+    await new Promise((r) => setTimeout(r, 350));
+    const extImg = await win.webContents.capturePage();
+    fs.writeFileSync(path.join(outDir, 'browser-extensions-preview.png'), extImg.toPNG());
 
     // Open right route drawer
     await win.webContents.executeJavaScript(
@@ -1053,7 +2488,8 @@ async function runPreviewCapture(outDir: string): Promise<void> {
     const settingsImg = await win.webContents.capturePage();
     fs.writeFileSync(path.join(outDir, 'settings-preview.png'), settingsImg.toPNG());
 
-    tabManager.destroy();
+    tm.destroy();
+    windows.clear();
     win.destroy();
     await singbox.shutdown();
     console.log('PREVIEW_CAPTURED_OK');
@@ -1076,7 +2512,7 @@ app.whenReady().then(async () => {
     await runPreviewCapture(capturePreviewDir);
     return;
   }
-  await createMainWindow();
+  await initApp();
 });
 
 app.on('before-quit', (event) => {
@@ -1085,7 +2521,11 @@ app.on('before-quit', (event) => {
   event.preventDefault();
   void (async () => {
     try {
-      tabManager?.destroy();
+      for (const ctx of windows.values()) {
+        ctx.tabManager.destroy();
+      }
+      windows.clear();
+      await agentServer?.stop();
       await singbox?.shutdown();
     } catch {
       // ignore

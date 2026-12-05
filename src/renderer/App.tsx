@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { FormEvent } from 'react';
+import type { FormEvent, PointerEvent as ReactPointerEvent } from 'react';
 
 import {
   extractCountryCode,
@@ -8,6 +8,7 @@ import {
   resolveTargetNode,
 } from '../shared/countryGroups';
 import type {
+  AgentActionLogEntry,
   AppStateSnapshot,
   BrowserTabState,
   DownloadItem,
@@ -15,6 +16,7 @@ import type {
   LogEntry,
 } from '../shared/types';
 import AppRoutingView from './components/AppRoutingView';
+import AiHubView from './components/AiHubView';
 import BrowserWorkspace from './components/BrowserWorkspace';
 import type { RightPanelMode } from './components/BrowserWorkspace';
 import { Modal } from './components/Modal';
@@ -26,6 +28,7 @@ import {
   AlertIcon,
   ArrowLeftIcon,
   ArrowRightIcon,
+  BotIcon,
   CloseIcon,
   CodeIcon,
   GlobeIcon,
@@ -33,12 +36,12 @@ import {
   LockIcon,
   MoreHorizontalIcon,
   PlusIcon,
+  PuzzleIcon,
   ReloadIcon,
   RouteIcon,
   SearchIcon,
   SettingsIcon,
   ShieldIcon,
-  SplitIcon,
   StarIcon,
   StopIcon,
   UnlockIcon,
@@ -46,7 +49,7 @@ import {
 import { UiContext } from './lib/ui';
 import type { ToastTone, UiApi } from './lib/ui';
 
-export type ViewId = 'browser' | 'routing' | 'settings';
+export type ViewId = 'browser' | 'ai' | 'routing' | 'settings';
 type ThemeMode = 'light' | 'dark';
 
 interface Toast {
@@ -95,6 +98,8 @@ export default function App() {
   const [splitTabId, setSplitTabId] = useState<string | null>(null);
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [agentLogs, setAgentLogs] = useState<AgentActionLogEntry[]>([]);
+  const [dropHighlight, setDropHighlight] = useState(false);
   const [view, setView] = useState<ViewId>('browser');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('nodes');
   const [rightPanel, setRightPanel] = useState<RightPanelMode>(null);
@@ -121,7 +126,30 @@ export default function App() {
   const toastSeq = useRef(0);
   const addressRef = useRef<HTMLInputElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
+  const tabsScrollRef = useRef<HTMLDivElement | null>(null);
   const requestedIpSet = useRef(new Set<string>());
+  const dragRef = useRef<{
+    tabId: string;
+    index: number;
+    startX: number;
+    startY: number;
+    pointerId: number;
+    el: HTMLDivElement;
+    active: boolean;
+    detaching: boolean;
+    title: string;
+    badgeLabel: string;
+  } | null>(null);
+  const dragMovedRef = useRef(false);
+  const lastDragHighlightRef = useRef(false);
+  const [dragUi, setDragUi] = useState<{
+    tabId: string;
+    detaching: boolean;
+    x: number;
+    y: number;
+    title: string;
+    badgeLabel: string;
+  } | null>(null);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -160,10 +188,11 @@ export default function App() {
       return;
     }
     try {
-      const [state, tabsPayload, initialLogs, initialDownloads, maxState] = await Promise.all([
+      const [state, tabsPayload, initialLogs, initialAgentLogs, initialDownloads, maxState] = await Promise.all([
         api.getState(),
         api.getTabs(),
         api.getLogs(),
+        api.getAgentLogs().catch(() => []),
         api.getDownloads().catch(() => []),
         api.windowIsMaximized().catch(() => false),
       ]);
@@ -172,6 +201,7 @@ export default function App() {
       setActiveTabId(tabsPayload.activeTabId);
       setSplitTabId(tabsPayload.splitTabId);
       setLogs(initialLogs.slice(-MAX_LOGS));
+      setAgentLogs(initialAgentLogs.slice(0, 200));
       setDownloads(initialDownloads);
       setIsMaximized(maxState);
       setLoadError(null);
@@ -208,6 +238,12 @@ export default function App() {
     const offLogs = api.onLogAppended((entry) => {
       setLogs((prev) => [...prev.slice(-(MAX_LOGS - 1)), entry]);
     });
+    const offAgentLogs = api.onAgentLogAppended((entry) => {
+      setAgentLogs((prev) => [entry, ...prev].slice(0, 200));
+    });
+    const offDropHighlight = api.onTabDropHighlight((highlighted) => {
+      setDropHighlight(highlighted);
+    });
     const offDownloads = api.onDownloadsUpdated((items) => setDownloads(items));
     const offFind = api.onFindResult((res) => setFindResult(res));
     const offMax = api.onWindowMaximized((max) => setIsMaximized(max));
@@ -215,6 +251,8 @@ export default function App() {
       offTabs();
       offState();
       offLogs();
+      offAgentLogs();
+      offDropHighlight();
       offDownloads();
       offFind();
       offMax();
@@ -249,6 +287,11 @@ export default function App() {
   const nodes = snapshot?.nodes ?? [];
   const bookmarks = snapshot?.bookmarks ?? [];
   const history = snapshot?.history ?? [];
+  const extensions = snapshot?.extensions ?? [];
+  const enabledQuickExtensions = useMemo(
+    () => extensions.filter((ext) => ext.enabled && ext.chromeId).slice(0, 5),
+    [extensions],
+  );
   const countryGroups = useMemo(() => groupNodesByCountry(nodes), [nodes]);
 
   const activeResolvedNode = useMemo(
@@ -520,6 +563,9 @@ export default function App() {
       if (mod && e.shiftKey && k === 'n') {
         e.preventDefault();
         void createTab(undefined, undefined, true);
+      } else if (mod && !e.shiftKey && k === 'n') {
+        e.preventDefault();
+        void api.createNewWindow();
       } else if (mod && !e.shiftKey && k === 't') {
         e.preventDefault();
         void createTab();
@@ -552,6 +598,9 @@ export default function App() {
       } else if (mod && !e.shiftKey && k === 'p') {
         e.preventDefault();
         void handlePrint();
+      } else if (mod && e.shiftKey && k === 'm' && activeTab) {
+        e.preventDefault();
+        void api.detachTabToNewWindow(activeTab.id);
       } else if (mod && e.shiftKey && k === 'delete') {
         e.preventDefault();
         setClearDataOpen(true);
@@ -581,6 +630,110 @@ export default function App() {
     setLogs([]);
     notify('日志已清空', 'success');
   }, [notify]);
+
+  const handleClearAgentLogs = useCallback(async () => {
+    await api.clearAgentLogs();
+    setAgentLogs([]);
+    notify('AI 操作日志已清空', 'success');
+  }, [notify]);
+
+  const handleDragPointerMove = useCallback((e: PointerEvent) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+
+    if (!drag.active) {
+      if (Math.hypot(dx, dy) < 6) return;
+      drag.active = true;
+      dragMovedRef.current = true;
+      try {
+        drag.el.setPointerCapture(drag.pointerId);
+      } catch {}
+    }
+
+    const detaching =
+      Math.abs(dy) > 36 ||
+      e.clientY < 0 ||
+      e.clientY > window.innerHeight ||
+      e.clientX < 0 ||
+      e.clientX > window.innerWidth;
+
+    drag.detaching = detaching;
+    setDragUi({
+      tabId: drag.tabId,
+      detaching,
+      x: e.clientX,
+      y: e.clientY,
+      title: drag.title,
+      badgeLabel: drag.badgeLabel,
+    });
+
+    if (detaching || lastDragHighlightRef.current) {
+      lastDragHighlightRef.current = detaching;
+      void api.notifyTabDragMove(detaching).catch(() => {});
+    }
+
+    if (!detaching && tabsScrollRef.current) {
+      const tabEls = Array.from(
+        tabsScrollRef.current.querySelectorAll<HTMLElement>('.edge-tab[data-tab-index]')
+      );
+      for (const el of tabEls) {
+        const candidateIdx = Number(el.dataset.tabIndex);
+        if (!Number.isInteger(candidateIdx) || candidateIdx === drag.index) continue;
+        const rect = el.getBoundingClientRect();
+        const midX = rect.left + rect.width / 2;
+        if (
+          (candidateIdx > drag.index && e.clientX > midX) ||
+          (candidateIdx < drag.index && e.clientX < midX)
+        ) {
+          const fromIdx = drag.index;
+          drag.index = candidateIdx;
+          void api.reorderTabs(fromIdx, candidateIdx);
+          break;
+        }
+      }
+    }
+  }, []);
+
+  const handleDragPointerUp = useCallback(
+    (e: PointerEvent) => {
+      window.removeEventListener('pointermove', handleDragPointerMove);
+      window.removeEventListener('pointerup', handleDragPointerUp);
+      window.removeEventListener('pointercancel', handleDragPointerUp);
+
+      const drag = dragRef.current;
+      dragRef.current = null;
+      setDragUi(null);
+      if (lastDragHighlightRef.current) {
+        lastDragHighlightRef.current = false;
+        void api.notifyTabDragMove(false).catch(() => {});
+      }
+      if (!drag) return;
+      if (drag.active) {
+        try {
+          if (drag.el.hasPointerCapture(drag.pointerId)) {
+            drag.el.releasePointerCapture(drag.pointerId);
+          }
+        } catch {}
+        if (drag.detaching) {
+          void api.detachTabToNewWindow(drag.tabId, e.screenX, e.screenY);
+        }
+        window.setTimeout(() => {
+          dragMovedRef.current = false;
+        }, 50);
+      }
+    },
+    [handleDragPointerMove],
+  );
+
+  useEffect(() => {
+    return () => {
+      window.removeEventListener('pointermove', handleDragPointerMove);
+      window.removeEventListener('pointerup', handleDragPointerUp);
+      window.removeEventListener('pointercancel', handleDragPointerUp);
+    };
+  }, [handleDragPointerMove, handleDragPointerUp]);
 
   const handleConfirmClearData = async () => {
     setClearingData(true);
@@ -628,16 +781,65 @@ export default function App() {
     );
   }
 
+  const onTabPointerDown = (
+    e: ReactPointerEvent<HTMLDivElement>,
+    tab: BrowserTabState,
+    index: number,
+    badgeLabel: string,
+  ) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('button.tab-close')) return;
+    dragMovedRef.current = false;
+    dragRef.current = {
+      tabId: tab.id,
+      index,
+      startX: e.clientX,
+      startY: e.clientY,
+      pointerId: e.pointerId,
+      el: e.currentTarget,
+      active: false,
+      detaching: false,
+      title: tab.title || HOME_TITLE,
+      badgeLabel,
+    };
+    window.addEventListener('pointermove', handleDragPointerMove);
+    window.addEventListener('pointerup', handleDragPointerUp);
+    window.addEventListener('pointercancel', handleDragPointerUp);
+  };
+
   const core = snapshot.coreStatus;
+  const agentStatus = snapshot.agentStatus;
 
   return (
     <UiContext.Provider value={uiApi}>
-      <div className="app-shell">
+      <div className={`app-shell${dropHighlight ? ' is-drop-target' : ''}`}>
+        {dropHighlight ? (
+          <div className="window-drop-banner">松开鼠标将标签页合并到此窗口</div>
+        ) : null}
+
+        {dragUi ? (
+          <div
+            className={`tab-drag-ghost${dragUi.detaching ? ' is-detaching' : ''}`}
+            style={{
+              left: Math.min(window.innerWidth - 210, Math.max(8, dragUi.x + 10)),
+              top: Math.min(window.innerHeight - 52, Math.max(8, dragUi.y + 12)),
+            }}
+          >
+            <div className="tab-drag-ghost-title">{truncate(dragUi.title, 20)}</div>
+            <div className="tab-drag-ghost-sub">
+              {dragUi.detaching ? '松开弹出独立窗口 / 拖到他窗口合并' : `排序中 · ${dragUi.badgeLabel}`}
+            </div>
+          </div>
+        ) : null}
+
         {/* Edge / Chrome Row 1: Tab Strip + Native Window Controls */}
         <header className="edge-tabstrip">
-          <div className="edge-tabs-scroll" role="tablist" aria-label="标签页">
-            {tabs.map((tab) => {
+          <div ref={tabsScrollRef} className="edge-tabs-scroll" role="tablist" aria-label="标签页">
+            {tabs.map((tab, tabIdx) => {
               const isCur = view === 'browser' && tab.id === activeTab?.id;
+              const isDragging = dragUi?.tabId === tab.id;
+              const isDetaching = isDragging && dragUi?.detaching;
+              const isAiControlled = agentStatus?.activeAgentTabId === tab.id;
               const cCode = extractCountryCode(tab.nodeId);
               const badgeLabel =
                 tab.nodeId === DIRECT_NODE_ID
@@ -650,11 +852,20 @@ export default function App() {
               return (
                 <div
                   key={tab.id}
+                  data-tab-index={tabIdx}
                   role="tab"
                   aria-selected={isCur}
                   tabIndex={0}
-                  className={`edge-tab${isCur ? ' is-active' : ''}`}
-                  onClick={() => void activateTab(tab.id)}
+                  className={`edge-tab${isCur ? ' is-active' : ''}${isDragging ? ' is-dragging' : ''}${isDetaching ? ' is-detaching' : ''}`}
+                  onPointerDown={(e) => onTabPointerDown(e, tab, tabIdx, badgeLabel)}
+                  onClick={() => {
+                    if (dragMovedRef.current) return;
+                    void activateTab(tab.id);
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    void api.showTabContextMenu(tab.id);
+                  }}
                   onAuxClick={(e) => {
                     if (e.button === 1) {
                       e.preventDefault();
@@ -668,6 +879,11 @@ export default function App() {
                     {tab.incognito ? '隐私 · ' : ''}
                     {tab.title || HOME_TITLE}
                   </span>
+                  {isAiControlled ? (
+                    <span className="tab-ai-badge" title="AI Agent 最近操作过此标签页">
+                      AI
+                    </span>
+                  ) : null}
                   <span
                     className="tab-route-badge"
                     style={
@@ -814,14 +1030,57 @@ export default function App() {
               <span>{activeRoutePillText}</span>
             </button>
 
+            {enabledQuickExtensions.map((ext) => (
+              <button
+                key={ext.id}
+                type="button"
+                className="ext-quick-btn"
+                title={ext.popupPath ? `${ext.name} — 点击打开扩展弹窗` : `${ext.name} — 点击打开扩展`}
+                onClick={async () => {
+                  try {
+                    if (ext.popupPath || ext.optionsPath) {
+                      await api.openExtensionPopupWindow(ext.id);
+                    } else {
+                      togglePanel('extensions');
+                    }
+                  } catch (err) {
+                    notify(errorMessage(err), 'error');
+                  }
+                }}
+              >
+                {ext.iconDataUrl ? (
+                  <img src={ext.iconDataUrl} alt={ext.name} />
+                ) : (
+                  <PuzzleIcon size={14} />
+                )}
+              </button>
+            ))}
+
             <button
               type="button"
-              className={`tool-pill-btn${view === 'browser' && splitTab ? ' is-active' : ''}`}
-              title="并排分屏浏览两个标签页"
-              onClick={() => void toggleSplitView()}
+              data-nav="extensions"
+              className={`tool-pill-btn${view === 'browser' && rightPanel === 'extensions' ? ' is-active' : ''}`}
+              title="管理 Chrome 扩展程序 (.zip / .crx)"
+              onClick={() => togglePanel('extensions')}
             >
-              <SplitIcon size={15} />
-              <span>分屏</span>
+              <PuzzleIcon size={15} />
+              <span>扩展{extensions.length > 0 ? ` (${extensions.length})` : ''}</span>
+            </button>
+
+            <button
+              type="button"
+              data-nav="ai"
+              className={`tool-pill-btn${view === 'ai' ? ' is-active' : ''}`}
+              title="AI 多 IP 工作台 · 技能 / 已连接 Agent / 历史 / MCP"
+              onClick={() => setView((v) => (v === 'ai' ? 'browser' : 'ai'))}
+            >
+              <BotIcon size={15} />
+              <span>AI 模式</span>
+              <span
+                className={`ai-dot${
+                  !agentStatus?.running ? ' is-off' : agentStatus.paused ? ' is-paused' : ''
+                }`}
+              />
             </button>
 
             <button
@@ -889,6 +1148,10 @@ export default function App() {
               bookmarks={bookmarks}
               history={history}
               downloads={downloads}
+              extensions={extensions}
+              aiSettings={snapshot.aiSettings}
+              agentStatus={snapshot.agentStatus}
+              agentLogs={agentLogs}
               rightPanel={rightPanel}
               theme={theme}
               findOpen={findOpen}
@@ -899,6 +1162,7 @@ export default function App() {
               onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
               onTabsRefresh={refreshTabs}
               onStateRefresh={refreshState}
+              onClearAgentLogs={handleClearAgentLogs}
               onDownloadsRefresh={async () => setDownloads(await api.getDownloads().catch(() => []))}
               onCreateTab={createTab}
               onActivateTab={activateTab}
@@ -917,6 +1181,16 @@ export default function App() {
                 setSettingsTab(tab);
                 setView('settings');
               }}
+            />
+          ) : view === 'ai' ? (
+            <AiHubView
+              snapshot={snapshot}
+              activeTab={activeTab}
+              agentLogs={agentLogs}
+              onRefresh={refreshState}
+              onTabsRefresh={refreshTabs}
+              onClearAgentLogs={handleClearAgentLogs}
+              onBackToBrowser={() => setView('browser')}
             />
           ) : view === 'routing' ? (
             <AppRoutingView snapshot={snapshot} onRefresh={refreshState} />
