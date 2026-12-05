@@ -20,7 +20,7 @@ import type {
 } from '../../shared/types';
 import { api, BLOCK_NODE_ID, DIRECT_NODE_ID, MATCH_TYPE_LABELS } from '../lib/api';
 import { copyText } from '../lib/clipboard';
-import { errorMessage, formatLatency, latencyTone, outboundLabel } from '../lib/format';
+import { errorMessage, formatLatency, formatRelative, latencyTone, outboundLabel } from '../lib/format';
 import {
   AlertIcon,
   CodeIcon,
@@ -113,18 +113,37 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     });
   }, [loadScannedApps, refreshSystemProxy]);
 
+  /**
+   * A scanned app can be covered by either a precise rule (this exact executable
+   * path) or a broad one (any process with this exe name). Path rules always win
+   * in the generated sing-box config, so they must win here too — otherwise two
+   * installs of the same app (e.g. `Antigravity.exe` under two user profiles)
+   * would both report the first install's rule and look "stuck" on one node.
+   */
   const findRuleForApp = useCallback(
     (appItem: InstalledAppInfo): AppRouteRule | undefined => {
       const lowerPath = appItem.path.toLowerCase();
       const lowerName = appItem.name.toLowerCase();
+      const byPath = appRules.find(
+        (r) => r.matchType === 'process_path' && r.matchValue.trim().toLowerCase() === lowerPath,
+      );
+      if (byPath) return byPath;
       return appRules.find(
-        (r) =>
-          (r.matchType === 'process_path' && r.matchValue.toLowerCase() === lowerPath) ||
-          (r.matchType === 'process_name' && r.matchValue.toLowerCase() === lowerName),
+        (r) => r.matchType === 'process_name' && r.matchValue.trim().toLowerCase() === lowerName,
       );
     },
     [appRules],
   );
+
+  /** How many scanned apps share one exe file name — those are the merge risks. */
+  const duplicateNameCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of apps) {
+      const key = item.name.toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }, [apps]);
 
   const filteredApps = useMemo(() => {
     const q = appQuery.trim().toLowerCase();
@@ -344,22 +363,46 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
   const handleAssignAppOutbound = async (appItem: InstalledAppInfo, nextTarget: string) => {
     setSavingPath(appItem.path);
     try {
-      const existing = findRuleForApp(appItem);
+      const lowerPath = appItem.path.toLowerCase();
+      const lowerName = appItem.name.toLowerCase();
+      const pathRule = appRules.find(
+        (r) => r.matchType === 'process_path' && r.matchValue.trim().toLowerCase() === lowerPath,
+      );
+      const nameRule = appRules.find(
+        (r) => r.matchType === 'process_name' && r.matchValue.trim().toLowerCase() === lowerName,
+      );
+
       if (nextTarget === UNSET_VALUE) {
-        if (existing) {
-          await api.deleteAppRule(existing.id);
-          await onRefresh();
+        const removable = pathRule ?? nameRule;
+        if (!removable) return;
+        await api.deleteAppRule(removable.id);
+        await onRefresh();
+        if (pathRule && nameRule) {
+          ui.notify(
+            `已删除这条安装的独立规则，但「${nameRule.matchValue}」的进程名规则仍会接管它；如需彻底放开请删除那条规则`,
+            'info',
+          );
+        } else {
           ui.notify(`已取消「${appItem.label}」的独立分流`, 'info');
         }
         return;
       }
 
-      if (existing) {
-        await api.updateAppRule({
-          ...existing,
+      if (pathRule) {
+        await api.updateAppRule({ ...pathRule, enabled: true, targetNodeId: nextTarget });
+      } else if (appItem.path) {
+        // Key every new rule on the full executable path: two installs of the same
+        // app (same exe name, different directories) must stay independent. A
+        // name-based rule would match both and pin them to one exit.
+        await api.addAppRule({
           enabled: true,
+          label: appItem.label,
+          matchType: 'process_path',
+          matchValue: appItem.path,
           targetNodeId: nextTarget,
         });
+      } else if (nameRule) {
+        await api.updateAppRule({ ...nameRule, enabled: true, targetNodeId: nextTarget });
       } else {
         await api.addAppRule({
           enabled: true,
@@ -370,7 +413,13 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
         });
       }
       await onRefresh();
-      ui.notify(`已将「${appItem.label}」设为：${outboundLabel(nodes, nextTarget)}`, 'success');
+      const createdPathRule = !pathRule && Boolean(appItem.path);
+      ui.notify(
+        `已将「${appItem.label}」设为：${outboundLabel(nodes, nextTarget)}${
+          createdPathRule ? '（按完整路径匹配，只影响这条安装）' : ''
+        }`,
+        'success',
+      );
     } catch (err) {
       ui.notify(`保存分流规则失败：${errorMessage(err)}`, 'error');
     } finally {
@@ -568,6 +617,25 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 <option value="system">System（系统栈）</option>
               </select>
             </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>国家最快自动巡检：</span>
+              <select
+                className="select"
+                value={String(tunSettings.autoHealthCheckMinutes ?? 5)}
+                onChange={(e) =>
+                  void api
+                    .updateTunSettings({ autoHealthCheckMinutes: Number(e.target.value) })
+                    .then(onRefresh)
+                }
+              >
+                <option value="2">每 2 分钟</option>
+                <option value="5">每 5 分钟（推荐）</option>
+                <option value="10">每 10 分钟</option>
+                <option value="30">每 30 分钟</option>
+                <option value="0">关闭</option>
+              </select>
+            </label>
           </div>
 
           {sysProxy?.enabled ? (
@@ -705,6 +773,16 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                         {rule ? (
                           <span className="chip chip-tiny chip-accent">
                             已分流：{outboundLabel(nodes, rule.targetNodeId)}
+                          </span>
+                        ) : null}
+                        {rule &&
+                        rule.matchType === 'process_name' &&
+                        (duplicateNameCounts.get(appItem.name.toLowerCase()) ?? 0) > 1 ? (
+                          <span
+                            className="chip chip-tiny chip-warn"
+                            title="这个进程名在本机有多个可执行文件，按进程名匹配会把它们并到同一个出口；在右侧下拉里重新选一次出口，就会改成按完整路径匹配"
+                          >
+                            同名合并
                           </span>
                         ) : null}
                       </div>
@@ -886,6 +964,11 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                           {extractCountryCode(rule.targetNodeId) ? (
                             <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>
                               当前选用：{resolved.name}
+                              {resolved.lastTestedAt ? ` · 更新于 ${formatRelative(resolved.lastTestedAt)}` : ''}
+                            </span>
+                          ) : resolved.lastTestedAt ? (
+                            <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>
+                              更新于 {formatRelative(resolved.lastTestedAt)}
                             </span>
                           ) : null}
                         </div>

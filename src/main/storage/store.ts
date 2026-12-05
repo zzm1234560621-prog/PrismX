@@ -44,6 +44,7 @@ export function createDefaultTunSettings(): TunSettings {
     defaultOutbound: 'direct',
     strictRoute: false,
     stack: 'gvisor',
+    autoHealthCheckMinutes: 5,
   };
 }
 
@@ -185,12 +186,22 @@ function sanitizeTunSettings(value: unknown): TunSettings {
       ? rawStack
       : defaults.stack;
 
+  const rawInterval = value['autoHealthCheckMinutes'];
+  const parsedInterval = typeof rawInterval === 'number' ? rawInterval : Number(rawInterval);
+  const autoHealthCheckMinutes =
+    rawInterval !== undefined && Number.isFinite(parsedInterval) && parsedInterval === 0
+      ? 0
+      : Number.isFinite(parsedInterval) && parsedInterval > 0
+        ? Math.min(120, Math.max(1, Math.round(parsedInterval)))
+        : defaults.autoHealthCheckMinutes;
+
   return {
     enabled: typeof value['enabled'] === 'boolean' ? value['enabled'] : defaults.enabled,
     defaultOutbound,
     strictRoute:
       typeof value['strictRoute'] === 'boolean' ? value['strictRoute'] : defaults.strictRoute,
     stack,
+    autoHealthCheckMinutes,
   };
 }
 

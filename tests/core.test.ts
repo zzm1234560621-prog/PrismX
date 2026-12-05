@@ -25,6 +25,8 @@ import { describe, test } from 'node:test';
 // unbundled; the `@ts-ignore` comments keep `tsc --noEmit` happy because the repo
 // tsconfig does not enable `allowImportingTsExtensions`.
 // @ts-ignore -- runtime extension required by Node's native TS loader
+import { CountryHealthMonitor, collectActiveTargets, computeResolvedTunSignature } from '../src/main/core/countryHealthMonitor.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
 import { TUN_GATEWAY_ADDRESS, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, stringifySingboxConfig } from '../src/main/core/configBuilder.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { allocateLocalPort, decodeBase64Flexible, parseProxyInput } from '../src/main/parsers/proxyParser.ts';
@@ -801,9 +803,11 @@ describe(
       assert.equal(detoured.type, 'udp');
       assert.equal(detoured.detour, `out-${vmess.id}`);
       assert.ok(config.dns.rules);
+      // DNS rules follow the same precedence as route rules: the sing-box guard
+      // first, then precise `process_path` rules, then broad `process_name` ones.
       assert.deepEqual(
         config.dns.rules.map((rule) => rule.server),
-        ['local-dns', `dns-${vmess.id}`, `dns-${vless.id}`, 'local-dns', `dns-${unused.id}`]
+        ['local-dns', `dns-${vless.id}`, `dns-${vmess.id}`, 'local-dns', `dns-${unused.id}`]
       );
       assert.ok(
         Array.isArray(config.dns.rules[0]?.process_name) &&
@@ -860,6 +864,69 @@ describe(
       assert.ok(config.route.rules.some((rule) => rule.ip_is_private === true && rule.outbound === 'direct'));
 
       assertCheckOk(runSingboxCheck(config, 'tun-per-app'), 'TUN config');
+    });
+
+    test('orders process_path rules before process_name rules so two installs of one exe stay independent', () => {
+      const nodes = parseClean([vmessUri(), vlessRealityUri()].join('\n'));
+      assert.equal(nodes.length, 2);
+      const [first, second] = nodes;
+
+      const rules: AppRouteRule[] = [
+        // Listed first on purpose: this is the broad rule that used to shadow every
+        // per-install rule and pin both Antigravity instances to a single exit.
+        {
+          id: 'rule-shared-name',
+          enabled: true,
+          label: 'Shared exe name',
+          matchType: 'process_name',
+          matchValue: 'Antigravity.exe',
+          targetNodeId: first.id,
+        },
+        {
+          id: 'rule-install-a',
+          enabled: true,
+          label: 'Install A',
+          matchType: 'process_path',
+          matchValue: 'C:\\Users\\alpha\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe',
+          targetNodeId: second.id,
+        },
+        {
+          id: 'rule-install-b',
+          enabled: true,
+          label: 'Install B',
+          matchType: 'process_path',
+          matchValue: 'C:\\Users\\beta\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe',
+          targetNodeId: first.id,
+        },
+      ];
+
+      const config = buildTunConfig(nodes, rules, {
+        enabled: true,
+        defaultOutbound: 'direct',
+        strictRoute: false,
+      });
+
+      const pathIndexes = config.route.rules
+        .map((rule, index) => (Array.isArray(rule.process_path) ? index : -1))
+        .filter((index) => index >= 0);
+      const nameIndex = config.route.rules.findIndex(
+        (rule) =>
+          Array.isArray(rule.process_name) &&
+          (rule.process_name as string[]).includes('Antigravity.exe'),
+      );
+      assert.equal(pathIndexes.length, 2);
+      assert.ok(nameIndex > Math.max(...pathIndexes), 'process_name rule must come after process_path rules');
+
+      const ruleFor = (userDir: string) =>
+        config.route.rules.find(
+          (rule) =>
+            Array.isArray(rule.process_path) &&
+            (rule.process_path as string[]).some((value) => value.includes(`\\${userDir}\\`)),
+        );
+      assert.equal(ruleFor('alpha')?.outbound, `out-${second.id}`);
+      assert.equal(ruleFor('beta')?.outbound, `out-${first.id}`);
+
+      assertCheckOk(runSingboxCheck(config, 'tun-same-exe-two-installs'), 'TUN config');
     });
   }
 );
@@ -1745,5 +1812,91 @@ describe('AI Agent HTTP Server & MCP Server', () => {
       assert.equal(fs.existsSync(path.join(root, 'agent-endpoint.json')), false);
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('CountryHealthMonitor (auto-refresh & failover)', () => {
+  const makeNode = (id: string, name: string, latencyMs?: number, testError?: string): ProxyNode => ({
+    id,
+    name,
+    protocol: 'socks',
+    server: '127.0.0.1',
+    port: 1080,
+    singboxOutbound: { type: 'socks', tag: `out-${id}`, server: '127.0.0.1', server_port: 1080 },
+    localPort: 21000 + Number(id.replace(/\D/g, '') || 1),
+    latencyMs: latencyMs ?? null,
+    testError,
+    lastTestedAt: latencyMs || testError ? Date.now() - 60_000 : undefined,
+    createdAt: Date.now(),
+  });
+
+  test('collectActiveTargets extracts deduplicated country codes and pinned nodes from active tabs, enabled rules, and defaultOutbound', () => {
+    const rules: AppRouteRule[] = [
+      { id: 'r1', enabled: true, label: 'App1', matchType: 'process_name', matchValue: 'a.exe', targetNodeId: 'country:MY' },
+      { id: 'r2', enabled: false, label: 'Disabled', matchType: 'process_name', matchValue: 'b.exe', targetNodeId: 'country:US' },
+      { id: 'r3', enabled: true, label: 'Blocked', matchType: 'process_name', matchValue: 'c.exe', targetNodeId: 'block' },
+      { id: 'r4', enabled: true, label: 'Pinned', matchType: 'process_name', matchValue: 'd.exe', targetNodeId: 'node_sg_1' },
+    ];
+    const active = collectActiveTargets(['direct', 'country:JP', 'country:MY'], rules, 'node_de_1');
+    assert.deepEqual(active.countryCodes.sort(), ['JP', 'MY']);
+    assert.deepEqual(active.pinnedNodeIds.sort(), ['node_de_1', 'node_sg_1']);
+  });
+
+  test('automatically fails over when cached fastest country node dies and avoids reload when healthy winner stays unchanged', async () => {
+    let nodes: ProxyNode[] = [
+      makeNode('my-1', 'Malaysia-01', 100),
+      makeNode('my-2', 'Malaysia-02', 250),
+    ];
+    const rules: AppRouteRule[] = [
+      { id: 'r-my', enabled: true, label: 'Bili', matchType: 'process_name', matchValue: 'bili.exe', targetNodeId: 'country:MY' },
+    ];
+
+    let reloadSignals = 0;
+    let simulateMy1Dead = true;
+
+    const monitor = new CountryHealthMonitor({
+      getNodes: () => nodes,
+      mergeNodes: (updatedById) => {
+        nodes = nodes.map((n) => updatedById.get(n.id) ?? n);
+        return nodes;
+      },
+      getActiveTargets: () => ({
+        tabNodeIds: ['country:MY'],
+        appRules: rules,
+        defaultOutbound: 'direct',
+      }),
+      isBrowserCoreRunning: () => true,
+      isManualTestRunning: () => false,
+      probeNode: async (node) => {
+        if (node.id === 'my-1' && simulateMy1Dead) {
+          return { ...node, latencyMs: null, testError: '请求超时 (4500ms)', lastTestedAt: Date.now() };
+        }
+        if (node.id === 'my-2') {
+          return { ...node, latencyMs: 180, testError: undefined, lastTestedAt: Date.now() };
+        }
+        return { ...node, latencyMs: 95, testError: undefined, lastTestedAt: Date.now() };
+      },
+      onNodesUpdated: async ({ tunTargetChanged }) => {
+        if (tunTargetChanged) reloadSignals += 1;
+      },
+    });
+
+    const sigBefore = computeResolvedTunSignature(nodes, rules, 'direct');
+    assert.equal(sigBefore, 'default=direct|r-my=my-1');
+
+    // Run 1: my-1 is dead -> monitor fails over to my-2 and signals TUN change
+    const res1 = await monitor.checkNow('scheduled');
+    assert.equal(res1.probed, 2);
+    assert.equal(res1.tunTargetChanged, true);
+    assert.deepEqual(res1.switchedCountries, ['MY']);
+    assert.equal(reloadSignals, 1);
+    assert.equal(nodes.find((n) => n.id === 'my-1')?.testError, '请求超时 (4500ms)');
+    assert.equal(nodes.find((n) => n.id === 'my-2')?.latencyMs, 180);
+
+    // Run 2: my-2 stays healthy and my-1 stays dead -> winner stays my-2, no TUN reload
+    const res2 = await monitor.checkNow('scheduled');
+    assert.equal(res2.tunTargetChanged, false);
+    assert.deepEqual(res2.switchedCountries, []);
+    assert.equal(reloadSignals, 1);
   });
 });

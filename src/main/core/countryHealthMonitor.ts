@@ -1,0 +1,337 @@
+import {
+  detectNodeCountry,
+  extractCountryCode,
+  pickFastestNode,
+  resolveTargetNode,
+} from '../../shared/countryGroups';
+import type { AppRouteRule, ProxyNode } from '../../shared/types';
+
+export type HealthCheckReason = 'scheduled' | 'startup' | 'stale-select';
+
+export interface ActiveTargetsSnapshot {
+  tabNodeIds: string[];
+  appRules: AppRouteRule[];
+  defaultOutbound: string;
+}
+
+export interface CountryHealthMonitorOptions {
+  getNodes: () => ProxyNode[];
+  mergeNodes: (updatedById: Map<string, ProxyNode>) => ProxyNode[];
+  getActiveTargets: () => ActiveTargetsSnapshot;
+  isBrowserCoreRunning: () => boolean;
+  isManualTestRunning: () => boolean;
+  probeNode: (node: ProxyNode) => Promise<ProxyNode>;
+  lookupExitIp?: (nodeId: string) => Promise<ProxyNode | null>;
+  onNodesUpdated: (info: { tunTargetChanged: boolean; switchedCountries: string[] }) => Promise<void>;
+  onLog?: (message: string) => void;
+}
+
+export interface HealthCheckResult {
+  probed: number;
+  tunTargetChanged: boolean;
+  switchedCountries: string[];
+}
+
+const FAILOVER_LATENCY_THRESHOLD_MS = 1500;
+const PROBE_CONCURRENCY = 4;
+
+/** Deduplicate active country:<CODE> groups and pinned node IDs across tabs, rules, and TUN default. */
+export function collectActiveTargets(
+  tabNodeIds: string[],
+  appRules: AppRouteRule[],
+  defaultOutbound: string,
+): { countryCodes: string[]; pinnedNodeIds: string[] } {
+  const countrySet = new Set<string>();
+  const pinnedSet = new Set<string>();
+
+  const consider = (targetId: string | undefined | null): void => {
+    if (!targetId || targetId === 'direct' || targetId === 'block') return;
+    const code = extractCountryCode(targetId);
+    if (code) {
+      countrySet.add(code);
+    } else {
+      pinnedSet.add(targetId);
+    }
+  };
+
+  for (const id of tabNodeIds) {
+    consider(id);
+  }
+  for (const rule of appRules) {
+    if (rule && rule.enabled) {
+      consider(rule.targetNodeId);
+    }
+  }
+  consider(defaultOutbound);
+
+  return {
+    countryCodes: [...countrySet],
+    pinnedNodeIds: [...pinnedSet],
+  };
+}
+
+/** Deterministic signature of every enabled TUN rule + default outbound resolved node ID. */
+export function computeResolvedTunSignature(
+  nodes: ProxyNode[],
+  appRules: AppRouteRule[],
+  defaultOutbound: string,
+): string {
+  const resolveTag = (targetId: string | undefined | null): string => {
+    if (!targetId) return '';
+    if (targetId === 'direct' || targetId === 'block') return targetId;
+    return resolveTargetNode(nodes, targetId)?.id ?? '';
+  };
+
+  const parts = [`default=${resolveTag(defaultOutbound)}`];
+  for (const rule of appRules) {
+    if (!rule || !rule.enabled) continue;
+    parts.push(`${rule.id}=${resolveTag(rule.targetNodeId)}`);
+  }
+  return parts.join('|');
+}
+
+async function runWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      results[idx] = await worker(items[idx]);
+    }
+  });
+
+  await Promise.all(runners);
+  return results;
+}
+
+function selectBackupCandidates(
+  matching: ProxyNode[],
+  excludeIds: Set<string>,
+  limit: number,
+): ProxyNode[] {
+  return matching
+    .filter((n) => !excludeIds.has(n.id))
+    .sort((a, b) => {
+      const rank = (n: ProxyNode): number => {
+        if (!n.lastTestedAt) return 0; // untested first
+        if (!n.testError) return 1; // previously healthy next
+        return 2; // previously failed last (stalest first)
+      };
+      const rDiff = rank(a) - rank(b);
+      if (rDiff !== 0) return rDiff;
+      const tDiff = (a.lastTestedAt ?? 0) - (b.lastTestedAt ?? 0);
+      if (tDiff !== 0) return tDiff;
+      return (a.latencyMs ?? Number.MAX_SAFE_INTEGER) - (b.latencyMs ?? Number.MAX_SAFE_INTEGER);
+    })
+    .slice(0, limit);
+}
+
+/**
+ * Background monitor that re-probes active country-fastest winners & pinned nodes,
+ * automatically fails over to healthy backups if a cached winner goes dead/slow,
+ * and signals tab/TUN reloads only when resolved endpoints actually change.
+ */
+export class CountryHealthMonitor {
+  private readonly options: CountryHealthMonitorOptions;
+  private timer?: NodeJS.Timeout;
+  private intervalMinutes = 5;
+  private inFlight: Promise<HealthCheckResult> | null = null;
+
+  constructor(options: CountryHealthMonitorOptions) {
+    this.options = options;
+  }
+
+  start(intervalMinutes: number): void {
+    this.updateInterval(intervalMinutes);
+  }
+
+  updateInterval(intervalMinutes: number): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+    const clean = Number.isFinite(intervalMinutes) ? Math.max(0, Math.round(intervalMinutes)) : 5;
+    this.intervalMinutes = clean;
+    if (clean <= 0) return;
+
+    const ms = clean * 60_000;
+    this.timer = setInterval(() => {
+      void this.checkNow('scheduled').catch(() => {});
+    }, ms);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+  }
+
+  async checkNow(
+    reason: HealthCheckReason,
+    specificCountryCode?: string,
+  ): Promise<HealthCheckResult> {
+    if (this.inFlight) {
+      return this.inFlight;
+    }
+
+    const run = this.executeCheck(reason, specificCountryCode).finally(() => {
+      if (this.inFlight === run) {
+        this.inFlight = null;
+      }
+    });
+    this.inFlight = run;
+    return run;
+  }
+
+  private async executeCheck(
+    reason: HealthCheckReason,
+    specificCountryCode?: string,
+  ): Promise<HealthCheckResult> {
+    const empty: HealthCheckResult = { probed: 0, tunTargetChanged: false, switchedCountries: [] };
+    if (!this.options.isBrowserCoreRunning() || this.options.isManualTestRunning()) {
+      return empty;
+    }
+
+    const initialNodes = this.options.getNodes();
+    if (initialNodes.length === 0) return empty;
+
+    const targets = this.options.getActiveTargets();
+    const active = collectActiveTargets(
+      targets.tabNodeIds,
+      targets.appRules,
+      targets.defaultOutbound,
+    );
+
+    const countryCodes = specificCountryCode
+      ? [specificCountryCode]
+      : active.countryCodes;
+    const pinnedIds = specificCountryCode ? [] : active.pinnedNodeIds;
+
+    if (countryCodes.length === 0 && pinnedIds.length === 0) {
+      return empty;
+    }
+
+    const beforeTunSig = computeResolvedTunSignature(
+      initialNodes,
+      targets.appRules,
+      targets.defaultOutbound,
+    );
+
+    const updatedById = new Map<string, ProxyNode>();
+    const beforeWinnerByCountry = new Map<string, string | undefined>();
+    const phase1Nodes: ProxyNode[] = [];
+    const seenPhase1 = new Set<string>();
+
+    const queuePhase1 = (node: ProxyNode | undefined): void => {
+      if (node && !seenPhase1.has(node.id)) {
+        seenPhase1.add(node.id);
+        phase1Nodes.push(node);
+      }
+    };
+
+    for (const code of countryCodes) {
+      const matching = initialNodes.filter((n) => detectNodeCountry(n).code === code);
+      const winner = pickFastestNode(matching);
+      beforeWinnerByCountry.set(code, winner?.id);
+      queuePhase1(winner ?? undefined);
+    }
+
+    for (const nodeId of pinnedIds) {
+      queuePhase1(initialNodes.find((n) => n.id === nodeId));
+    }
+
+    const probeSafely = async (node: ProxyNode): Promise<void> => {
+      if (this.options.isManualTestRunning()) return;
+      try {
+        const result = await this.options.probeNode(node);
+        updatedById.set(node.id, result);
+      } catch {
+        // ignore transient probe errors
+      }
+    };
+
+    // Phase 1: probe current winners + pinned nodes
+    await runWithConcurrency(phase1Nodes, PROBE_CONCURRENCY, probeSafely);
+
+    // Phase 2: failover dead/slow winners & periodically refresh a few stalest backups
+    const phase2Nodes: ProxyNode[] = [];
+    const seenPhase2 = new Set<string>(seenPhase1);
+
+    for (const code of countryCodes) {
+      const matching = initialNodes.filter((n) => detectNodeCountry(n).code === code);
+      const prevWinnerId = beforeWinnerByCountry.get(code);
+      const testedWinner = prevWinnerId ? updatedById.get(prevWinnerId) : undefined;
+      const needsFailover =
+        !testedWinner ||
+        Boolean(testedWinner.testError) ||
+        typeof testedWinner.latencyMs !== 'number' ||
+        testedWinner.latencyMs > FAILOVER_LATENCY_THRESHOLD_MS;
+
+      const backupLimit = needsFailover ? 6 : reason === 'scheduled' ? 3 : 0;
+      if (backupLimit <= 0) continue;
+
+      const backups = selectBackupCandidates(matching, seenPhase2, backupLimit);
+      for (const b of backups) {
+        seenPhase2.add(b.id);
+        phase2Nodes.push(b);
+      }
+    }
+
+    if (phase2Nodes.length > 0 && !this.options.isManualTestRunning()) {
+      await runWithConcurrency(phase2Nodes, PROBE_CONCURRENCY, probeSafely);
+    }
+
+    if (updatedById.size === 0) {
+      return empty;
+    }
+
+    let mergedNodes = this.options.mergeNodes(updatedById);
+
+    const switchedCountries: string[] = [];
+    for (const code of countryCodes) {
+      const matching = mergedNodes.filter((n) => detectNodeCountry(n).code === code);
+      const newWinner = pickFastestNode(matching);
+      const oldWinnerId = beforeWinnerByCountry.get(code);
+      if (newWinner && newWinner.id !== oldWinnerId) {
+        switchedCountries.push(code);
+        this.options.onLog?.(
+          `国家组 ${code} 最快节点自动切换 -> ${newWinner.name}` +
+            (newWinner.latencyMs ? ` (${Math.round(newWinner.latencyMs)} ms)` : ''),
+        );
+      }
+      if (newWinner && !newWinner.testError && !newWinner.exitIp && this.options.lookupExitIp) {
+        const enriched = await this.options.lookupExitIp(newWinner.id).catch(() => null);
+        if (enriched) {
+          mergedNodes = this.options.getNodes();
+        }
+      }
+    }
+
+    const latestTargets = this.options.getActiveTargets();
+    const afterTunSig = computeResolvedTunSignature(
+      mergedNodes,
+      latestTargets.appRules,
+      latestTargets.defaultOutbound,
+    );
+    const tunTargetChanged = afterTunSig !== beforeTunSig;
+
+    await this.options.onNodesUpdated({ tunTargetChanged, switchedCountries });
+
+    return {
+      probed: updatedById.size,
+      tunTargetChanged,
+      switchedCountries,
+    };
+  }
+}
+
+export default CountryHealthMonitor;

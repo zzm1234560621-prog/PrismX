@@ -317,6 +317,7 @@ export interface TunSettings {
   defaultOutbound: string; // 'direct' | nodeId
   strictRoute: boolean;
   stack?: TunStack;
+  autoHealthCheckMinutes?: number;
 }
 
 export interface SystemProxyStatus {

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, screen, session, shell } from 'electron';
 
-import { resolveTargetNode } from '../shared/countryGroups';
+import { extractCountryCode, resolveTargetNode } from '../shared/countryGroups';
 import type {
   AgentActionLogEntry,
   AgentPageSnapshot,
@@ -49,6 +49,10 @@ import {
 import { ExtensionManager } from './browser/extensionManager';
 import { HOME_URL, TabManager } from './browser/tabManager';
 import type { DetachedTab } from './browser/tabManager';
+import {
+  CountryHealthMonitor,
+  computeResolvedTunSignature,
+} from './core/countryHealthMonitor';
 import { lookupNodeExitIp, testProxyNode, testProxyNodes } from './core/nodeTester';
 import { SingboxManager } from './core/singboxManager';
 import {
@@ -157,6 +161,8 @@ let agentServer: AgentControlServer | null = null;
 let extensionPopupWin: BrowserWindow | null = null;
 let isShuttingDown = false;
 let activeTestAbort: AbortController | null = null;
+let healthMonitor: CountryHealthMonitor | null = null;
+let startupHealthTimer: NodeJS.Timeout | null = null;
 let cachedInstalledApps: InstalledAppInfo[] | null = null;
 let pendingAppScan: Promise<InstalledAppInfo[]> | null = null;
 const pendingExitLookups = new Map<string, Promise<ProxyNode | null>>();
@@ -905,6 +911,75 @@ function ensureTargetExitIpInBackground(targetId: string | undefined): void {
   }
 }
 
+function ensureTargetFreshInBackground(targetId: string | undefined | null): void {
+  const code = extractCountryCode(targetId);
+  if (!code || !healthMonitor) return;
+  const resolved = resolveTargetNode(store.getNodes(), targetId);
+  const staleMs = 5 * 60 * 1000;
+  if (
+    !resolved ||
+    Boolean(resolved.testError) ||
+    !resolved.lastTestedAt ||
+    Date.now() - resolved.lastTestedAt > staleMs
+  ) {
+    void healthMonitor.checkNow('stale-select', code).catch(() => {});
+  }
+}
+
+function initHealthMonitor(): void {
+  healthMonitor?.stop();
+  if (startupHealthTimer) {
+    clearTimeout(startupHealthTimer);
+    startupHealthTimer = null;
+  }
+
+  healthMonitor = new CountryHealthMonitor({
+    getNodes: () => store.getNodes(),
+    mergeNodes: (updatedById) => {
+      const merged = store.getNodes().map((n) => updatedById.get(n.id) ?? n);
+      store.setNodes(merged, true);
+      return merged;
+    },
+    getActiveTargets: () => {
+      const tabNodeIds: string[] = [];
+      for (const ctx of windows.values()) {
+        for (const tab of ctx.tabManager.getTabsState().tabs) {
+          tabNodeIds.push(tab.nodeId);
+        }
+      }
+      return {
+        tabNodeIds,
+        appRules: store.getAppRules(),
+        defaultOutbound: store.getTunSettings().defaultOutbound,
+      };
+    },
+    isBrowserCoreRunning: () => singbox.getStatus().browserCoreRunning,
+    isManualTestRunning: () => activeTestAbort !== null,
+    probeNode: (node) => testProxyNode(node, { timeoutMs: 4500, lookupExitIp: false }),
+    lookupExitIp: (nodeId) => lookupNodeExitIpDeduped(nodeId),
+    onNodesUpdated: async ({ tunTargetChanged }) => {
+      for (const ctx of windows.values()) {
+        await ctx.tabManager.refreshProxiesForNodes();
+      }
+      if (tunTargetChanged && singbox.getStatus().tunRunning) {
+        await singbox
+          .reloadTun(store.getNodes(), store.getAppRules(), store.getTunSettings())
+          .catch(() => {});
+      }
+      broadcastState();
+    },
+    onLog: (message) => appendAppLog('info', message),
+  });
+
+  const intervalMinutes = store.getTunSettings().autoHealthCheckMinutes ?? 5;
+  healthMonitor.start(intervalMinutes);
+  startupHealthTimer = setTimeout(() => {
+    startupHealthTimer = null;
+    void healthMonitor?.checkNow('startup').catch(() => {});
+  }, 3000);
+  startupHealthTimer.unref?.();
+}
+
 async function getInstalledApps(forceRefresh = false): Promise<InstalledAppInfo[]> {
   if (!forceRefresh && cachedInstalledApps) {
     return cachedInstalledApps;
@@ -1151,11 +1226,19 @@ function registerIpcHandlers(): void {
       await singbox.startBrowserCore(nodes);
     }
 
+    const tunSettings = store.getTunSettings();
+    const appRules = store.getAppRules();
+    const beforeTunSig = computeResolvedTunSignature(nodes, appRules, tunSettings.defaultOutbound);
+
     const updated = await testProxyNode(target);
     const merged = store.getNodes().map((n) => (n.id === nodeId ? updated : n));
     store.setNodes(merged);
+    const afterTunSig = computeResolvedTunSignature(merged, appRules, tunSettings.defaultOutbound);
     for (const ctx of windows.values()) {
       await ctx.tabManager.refreshProxiesForNodes();
+    }
+    if (singbox.getStatus().tunRunning && afterTunSig !== beforeTunSig) {
+      await singbox.reloadTun(merged, appRules, tunSettings).catch(() => {});
     }
     broadcastState();
     return updated;
@@ -1329,6 +1412,7 @@ function registerIpcHandlers(): void {
       if (!ctx) throw new Error('Browser window context not found');
       const created = await ctx.tabManager.createTab(options);
       ensureTargetExitIpInBackground(created.nodeId);
+      ensureTargetFreshInBackground(created.nodeId);
       return created;
     }
   );
@@ -1367,6 +1451,7 @@ function registerIpcHandlers(): void {
     async (event, tabId: string, nodeId: string, reloadAfter?: boolean) => {
       await getWindowContext(event)?.tabManager.setTabNode(tabId, nodeId, reloadAfter);
       ensureTargetExitIpInBackground(nodeId);
+      ensureTargetFreshInBackground(nodeId);
     }
   );
   ipcMain.handle('tabs:clearData', (event, tabId: string) =>
@@ -1939,6 +2024,7 @@ function registerIpcHandlers(): void {
     if (singbox.getStatus().tunRunning) {
       await singbox.reloadTun(store.getNodes(), store.getAppRules(), store.getTunSettings());
     }
+    ensureTargetFreshInBackground(newRule.targetNodeId);
     broadcastState();
     return newRule;
   });
@@ -1948,6 +2034,7 @@ function registerIpcHandlers(): void {
     if (singbox.getStatus().tunRunning) {
       await singbox.reloadTun(store.getNodes(), store.getAppRules(), store.getTunSettings());
     }
+    ensureTargetFreshInBackground(rule.targetNodeId);
     broadcastState();
   });
 
@@ -1961,6 +2048,12 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('tun:updateSettings', async (_event, patch: Partial<TunSettings>) => {
     const next = store.setTunSettings(patch);
+    if (patch.autoHealthCheckMinutes !== undefined) {
+      healthMonitor?.updateInterval(next.autoHealthCheckMinutes ?? 5);
+    }
+    if (patch.defaultOutbound) {
+      ensureTargetFreshInBackground(patch.defaultOutbound);
+    }
     if (singbox.getStatus().tunRunning) {
       await singbox.reloadTun(store.getNodes(), store.getAppRules(), next);
     }
@@ -2362,6 +2455,7 @@ async function initApp(): Promise<void> {
     await singbox.startBrowserCore(store.getNodes());
   }
 
+  initHealthMonitor();
   void getInstalledApps(false).catch(() => {});
   broadcastState();
 }
@@ -2531,6 +2625,11 @@ app.on('before-quit', (event) => {
   event.preventDefault();
   void (async () => {
     try {
+      if (startupHealthTimer) {
+        clearTimeout(startupHealthTimer);
+        startupHealthTimer = null;
+      }
+      healthMonitor?.stop();
       for (const ctx of windows.values()) {
         ctx.tabManager.destroy();
       }
