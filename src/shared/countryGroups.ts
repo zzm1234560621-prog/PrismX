@@ -1,0 +1,502 @@
+import type { ProxyNode } from './types';
+
+export const COUNTRY_PREFIX = 'country:';
+
+export interface CountryInfo {
+  code: string;
+  name: string;
+  flag: string;
+}
+
+export interface CountryGroup extends CountryInfo {
+  nodes: ProxyNode[];
+  fastestNode: ProxyNode | null;
+  bestLatencyMs: number | null;
+  testedCount: number;
+}
+
+interface CountryRule {
+  code: string;
+  name: string;
+  flag: string;
+  keywords: RegExp;
+  isoCode?: RegExp;
+}
+
+const COUNTRY_RULES: CountryRule[] = [
+  {
+    code: 'HK',
+    name: '香港',
+    flag: '🇭🇰',
+    keywords: /(香港|hong\s*kong|hongkong|🇭🇰)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])HK(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'TW',
+    name: '台湾',
+    flag: '🇹🇼',
+    keywords: /(台湾|台灣|台北|新北|taiwan|taipei|🇹🇼)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])TW(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'JP',
+    name: '日本',
+    flag: '🇯🇵',
+    keywords: /(日本|东京|大阪|埼玉|名古屋|japan|tokyo|osaka|🇯🇵)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])JP(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'SG',
+    name: '新加坡',
+    flag: '🇸🇬',
+    keywords: /(新加坡|狮城|singapore|🇸🇬)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])SG(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'US',
+    name: '美国',
+    flag: '🇺🇸',
+    keywords: /(美国|美國|洛杉矶|硅谷|圣何塞|纽约|西雅图|芝加哥|达拉斯|迈阿密|united\s*states|unitedstates|america|usa|los\s*angeles|san\s*jose|new\s*york|seattle|chicago|🇺🇸)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])US(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'KR',
+    name: '韩国',
+    flag: '🇰🇷',
+    keywords: /(韩国|韓國|首尔|korea|seoul|🇰🇷)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])KR(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'MY',
+    name: '马来西亚',
+    flag: '🇲🇾',
+    keywords: /(马来西亚|馬來西亞|吉隆坡|malaysia|kuala\s*lumpur|🇲🇾)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])MY(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'GB',
+    name: '英国',
+    flag: '🇬🇧',
+    keywords: /(英国|英國|伦敦|曼彻斯特|united\s*kingdom|unitedkingdom|britain|england|london|uk|🇬🇧)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])(GB|UK)(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'DE',
+    name: '德国',
+    flag: '🇩🇪',
+    keywords: /(德国|德國|法兰克福|柏林|germany|frankfurt|berlin|🇩🇪)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])DE(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'FR',
+    name: '法国',
+    flag: '🇫🇷',
+    keywords: /(法国|法國|巴黎|france|paris|🇫🇷)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])FR(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'NL',
+    name: '荷兰',
+    flag: '🇳🇱',
+    keywords: /(荷兰|荷蘭|阿姆斯特丹|netherlands|holland|amsterdam|🇳🇱)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])NL(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'CA',
+    name: '加拿大',
+    flag: '🇨🇦',
+    keywords: /(加拿大|多伦多|温哥华|蒙特利尔|canada|toronto|vancouver|montreal|🇨🇦)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])CA(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'AU',
+    name: '澳大利亚',
+    flag: '🇦🇺',
+    keywords: /(澳大利亚|澳洲|悉尼|墨尔本|australia|sydney|melbourne|🇦🇺)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])AU(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'BR',
+    name: '巴西',
+    flag: '🇧🇷',
+    keywords: /(巴西|圣保罗|brazil|sao\s*paulo|🇧🇷)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])BR(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'IN',
+    name: '印度',
+    flag: '🇮🇳',
+    keywords: /(印度|孟买|新德里|india|mumbai|delhi|🇮🇳)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])IN(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'TR',
+    name: '土耳其',
+    flag: '🇹🇷',
+    keywords: /(土耳其|伊斯坦布尔|turkey|turkiye|istanbul|🇹🇷)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])TR(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'RU',
+    name: '俄罗斯',
+    flag: '🇷🇺',
+    keywords: /(俄罗斯|俄羅斯|莫斯科|russia|moscow|🇷🇺)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])RU(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'VN',
+    name: '越南',
+    flag: '🇻🇳',
+    keywords: /(越南|河内|胡志明|vietnam|🇻🇳)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])VN(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'TH',
+    name: '泰国',
+    flag: '🇹🇭',
+    keywords: /(泰国|曼谷|thailand|bangkok|🇹🇭)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])TH(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'PH',
+    name: '菲律宾',
+    flag: '🇵🇭',
+    keywords: /(菲律宾|馬尼拉|马尼拉|philippines|manila|🇵🇭)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])PH(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'ID',
+    name: '印尼',
+    flag: '🇮🇩',
+    keywords: /(印尼|印度尼西亚|雅加达|indonesia|jakarta|🇮🇩)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])ID(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'CH',
+    name: '瑞士',
+    flag: '🇨🇭',
+    keywords: /(瑞士|苏黎世|switzerland|zurich|🇨🇭)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])CH(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'SE',
+    name: '瑞典',
+    flag: '🇸🇪',
+    keywords: /(瑞典|斯德哥尔摩|sweden|stockholm|🇸🇪)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])SE(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'IT',
+    name: '意大利',
+    flag: '🇮🇹',
+    keywords: /(意大利|米兰|罗马|italy|milan|rome|🇮🇹)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])IT(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'ES',
+    name: '西班牙',
+    flag: '🇪🇸',
+    keywords: /(西班牙|马德里|spain|madrid|🇪🇸)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])ES(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'PL',
+    name: '波兰',
+    flag: '🇵🇱',
+    keywords: /(波兰|华沙|poland|warsaw|🇵🇱)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])PL(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'IE',
+    name: '爱尔兰',
+    flag: '🇮🇪',
+    keywords: /(爱尔兰|都柏林|ireland|dublin|🇮🇪)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])IE(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'AR',
+    name: '阿根廷',
+    flag: '🇦🇷',
+    keywords: /(阿根廷|布宜诺斯艾利斯|argentina|🇦🇷)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])AR(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'MX',
+    name: '墨西哥',
+    flag: '🇲🇽',
+    keywords: /(墨西哥|mexico|🇲🇽)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])MX(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'AE',
+    name: '阿联酋',
+    flag: '🇦🇪',
+    keywords: /(阿联酋|迪拜|uae|dubai|emirates|🇦🇪)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])AE(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'CZ',
+    name: '捷克',
+    flag: '🇨🇿',
+    keywords: /(捷克|布拉格|czech|prague|🇨🇿)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])CZ(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'AT',
+    name: '奥地利',
+    flag: '🇦🇹',
+    keywords: /(奥地利|維也納|维也纳|austria|vienna|🇦🇹)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])AT(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'BE',
+    name: '比利时',
+    flag: '🇧🇪',
+    keywords: /(比利时|比利時|布鲁塞尔|belgium|brussels|🇧🇪)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])BE(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'NO',
+    name: '挪威',
+    flag: '🇳🇴',
+    keywords: /(挪威|奥斯陆|norway|oslo|🇳🇴)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])NO(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'FI',
+    name: '芬兰',
+    flag: '🇫🇮',
+    keywords: /(芬兰|芬蘭|赫尔辛基|finland|helsinki|🇫🇮)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])FI(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'DK',
+    name: '丹麦',
+    flag: '🇩🇰',
+    keywords: /(丹麦|丹麥|哥本哈根|denmark|copenhagen|🇩🇰)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])DK(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'PT',
+    name: '葡萄牙',
+    flag: '🇵🇹',
+    keywords: /(葡萄牙|里斯本|portugal|lisbon|🇵🇹)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])PT(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'HU',
+    name: '匈牙利',
+    flag: '🇭🇺',
+    keywords: /(匈牙利|布达佩斯|hungary|budapest|🇭🇺)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])HU(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'RO',
+    name: '罗马尼亚',
+    flag: '🇷🇴',
+    keywords: /(罗马尼亚|布加勒斯特|romania|bucharest|🇷🇴)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])RO(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'UA',
+    name: '乌克兰',
+    flag: '🇺🇦',
+    keywords: /(乌克兰|基辅|ukraine|kyiv|🇺🇦)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])UA(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'IL',
+    name: '以色列',
+    flag: '🇮🇱',
+    keywords: /(以色列|特拉维夫|israel|tel\s*aviv|🇮🇱)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])IL(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'ZA',
+    name: '南非',
+    flag: '🇿🇦',
+    keywords: /(南非|约翰内斯堡|开普敦|south\s*africa|johannesburg|cape\s*town|🇿🇦)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])ZA(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'NZ',
+    name: '新西兰',
+    flag: '🇳🇿',
+    keywords: /(新西兰|紐西蘭|奥克兰|new\s*zealand|auckland|🇳🇿)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])NZ(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'CL',
+    name: '智利',
+    flag: '🇨🇱',
+    keywords: /(智利|圣地亚哥|chile|santiago|🇨🇱)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])CL(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'CO',
+    name: '哥伦比亚',
+    flag: '🇨🇴',
+    keywords: /(哥伦比亚|波哥大|colombia|bogota|🇨🇴)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])CO(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'LU',
+    name: '卢森堡',
+    flag: '🇱🇺',
+    keywords: /(卢森堡|luxembourg|🇱🇺)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])LU(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'IS',
+    name: '冰岛',
+    flag: '🇮🇸',
+    keywords: /(冰岛|雷克雅未克|iceland|reykjavik|🇮🇸)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])IS(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'GR',
+    name: '希腊',
+    flag: '🇬🇷',
+    keywords: /(希腊|雅典|greece|athens|🇬🇷)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])GR(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'MO',
+    name: '澳门',
+    flag: '🇲🇴',
+    keywords: /(澳门|澳門|macau|macao|🇲🇴)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])MO(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+  {
+    code: 'CN',
+    name: '中国',
+    flag: '🇨🇳',
+    keywords: /(中国|大陸|北京|上海|广州|深圳|回国|china|beijing|shanghai|guangzhou|shenzhen|🇨🇳)/i,
+    isoCode: /(?:^|[\s\-_|[\]()/])CN(?:$|[\s\-_|[\]()/0-9])/i,
+  },
+];
+
+const OTHER_COUNTRY: CountryInfo = {
+  code: 'OTHER',
+  name: '其他地区',
+  flag: '🌐',
+};
+
+export function makeCountryTargetId(code: string): string {
+  return `${COUNTRY_PREFIX}${code}`;
+}
+
+export function isCountryTarget(targetId: string | undefined | null): boolean {
+  return typeof targetId === 'string' && targetId.startsWith(COUNTRY_PREFIX);
+}
+
+export function extractCountryCode(targetId: string | undefined | null): string | null {
+  if (!isCountryTarget(targetId)) return null;
+  return (targetId as string).slice(COUNTRY_PREFIX.length) || null;
+}
+
+export function getCountryInfoByCode(code: string): CountryInfo {
+  const found = COUNTRY_RULES.find((r) => r.code === code);
+  return found ? { code: found.code, name: found.name, flag: found.flag } : OTHER_COUNTRY;
+}
+
+export function detectNodeCountry(node: Pick<ProxyNode, 'name' | 'exitLocation'>): CountryInfo {
+  const sources = [node.exitLocation || '', node.name || ''];
+  for (const text of sources) {
+    if (!text) continue;
+    for (const rule of COUNTRY_RULES) {
+      if (rule.keywords.test(text)) {
+        return { code: rule.code, name: rule.name, flag: rule.flag };
+      }
+    }
+    for (const rule of COUNTRY_RULES) {
+      if (rule.isoCode && rule.isoCode.test(text)) {
+        return { code: rule.code, name: rule.name, flag: rule.flag };
+      }
+    }
+  }
+  return OTHER_COUNTRY;
+}
+
+export function pickFastestNode(nodes: ProxyNode[]): ProxyNode | null {
+  if (nodes.length === 0) return null;
+  const tested = nodes
+    .filter((n) => !n.testError && typeof n.latencyMs === 'number' && n.latencyMs > 0)
+    .sort((a, b) => (a.latencyMs as number) - (b.latencyMs as number));
+  if (tested.length > 0) return tested[0];
+  const healthy = nodes.find((n) => !n.testError);
+  return healthy ?? nodes[0];
+}
+
+export function groupNodesByCountry(nodes: ProxyNode[]): CountryGroup[] {
+  const map = new Map<string, { info: CountryInfo; nodes: ProxyNode[] }>();
+
+  for (const node of nodes) {
+    const info = detectNodeCountry(node);
+    const bucket = map.get(info.code);
+    if (bucket) {
+      bucket.nodes.push(node);
+    } else {
+      map.set(info.code, { info, nodes: [node] });
+    }
+  }
+
+  const groups: CountryGroup[] = [];
+  for (const { info, nodes: list } of map.values()) {
+    const sortedNodes = [...list].sort((a, b) => {
+      const la = !a.testError && typeof a.latencyMs === 'number' && a.latencyMs > 0 ? a.latencyMs : Number.MAX_SAFE_INTEGER;
+      const lb = !b.testError && typeof b.latencyMs === 'number' && b.latencyMs > 0 ? b.latencyMs : Number.MAX_SAFE_INTEGER;
+      return la - lb;
+    });
+    const fastestNode = pickFastestNode(sortedNodes);
+    const testedCount = sortedNodes.filter(
+      (n) => !n.testError && typeof n.latencyMs === 'number' && n.latencyMs > 0,
+    ).length;
+    const bestLatencyMs =
+      fastestNode && !fastestNode.testError && typeof fastestNode.latencyMs === 'number' && fastestNode.latencyMs > 0
+        ? fastestNode.latencyMs
+        : null;
+
+    groups.push({
+      ...info,
+      nodes: sortedNodes,
+      fastestNode,
+      bestLatencyMs,
+      testedCount,
+    });
+  }
+
+  return groups.sort((a, b) => {
+    const la = a.bestLatencyMs ?? Number.MAX_SAFE_INTEGER;
+    const lb = b.bestLatencyMs ?? Number.MAX_SAFE_INTEGER;
+    if (la !== lb) return la - lb;
+    return b.nodes.length - a.nodes.length;
+  });
+}
+
+export function resolveTargetNode(
+  nodes: ProxyNode[],
+  targetId: string | undefined | null,
+): ProxyNode | undefined {
+  if (!targetId || targetId === 'direct' || targetId === 'block') return undefined;
+  const code = extractCountryCode(targetId);
+  if (code) {
+    const matching = nodes.filter((n) => detectNodeCountry(n).code === code);
+    return pickFastestNode(matching) ?? undefined;
+  }
+  return nodes.find((n) => n.id === targetId);
+}
+
+export function formatTargetLabel(
+  nodes: ProxyNode[],
+  targetId: string | undefined | null,
+): string {
+  if (!targetId || targetId === 'direct') return '直连';
+  if (targetId === 'block') return '拦截';
+  const code = extractCountryCode(targetId);
+  if (code) {
+    const info = getCountryInfoByCode(code);
+    return `${info.flag} ${info.name} (最快)`;
+  }
+  return nodes.find((n) => n.id === targetId)?.name ?? '节点已删除';
+}

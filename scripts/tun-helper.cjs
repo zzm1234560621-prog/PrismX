@@ -1,0 +1,625 @@
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * tun-helper.cjs
+ *
+ * Elevated Windows helper that owns a sing-box TUN instance for
+ * multiroute-browser.
+ *
+ * Usage:
+ *   node scripts/tun-helper.cjs <bootstrap.json>
+ *
+ * The bootstrap file is written by the (non-elevated) parent right before it
+ * asks for UAC elevation, so this process can pick up its parameters without
+ * inheriting a command line that the user has to approve:
+ *
+ *   {
+ *     token: string,        // shared secret required in the x-tun-token header
+ *     parentPid: number,    // parent pid; the helper exits when it disappears
+ *     singboxPath: string,  // path to sing-box.exe
+ *     configPath: string,   // path to the generated sing-box config
+ *     logPath: string,      // append-only log for helper + sing-box output
+ *     statusFile: string    // JSON handshake: { port, pid, singboxPid }
+ *   }
+ *
+ * HTTP API (bound to 127.0.0.1, ephemeral port; every request must carry
+ * `x-tun-token: <token>`, otherwise 401):
+ *
+ *   GET  /status  -> { ok, running, pid, singboxPid, lastError }
+ *   POST /reload  -> restart sing-box with the same config
+ *   POST /stop    -> stop sing-box, delete the status file, exit 0
+ *
+ * Only Node.js core modules are used, so the script can be copied next to
+ * sing-box.exe and run without npm install.
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const { execFileSync, spawn } = require('node:child_process');
+
+const USAGE = 'usage: node tun-helper.cjs <bootstrap.json>';
+const WATCHDOG_INTERVAL_MS = 2000;
+const KILL_ESCALATION_MS = 1500;
+const KILL_HARD_TIMEOUT_MS = 4000;
+
+/* -------------------------------------------------------------------------- */
+/* bootstrap                                                                  */
+/* -------------------------------------------------------------------------- */
+
+function die(message) {
+  process.stderr.write(`tun-helper: ${message}\n`);
+  process.exit(1);
+}
+
+const bootstrapArg = process.argv[2];
+if (!bootstrapArg) {
+  die(USAGE);
+}
+
+let bootstrap;
+try {
+  bootstrap = JSON.parse(fs.readFileSync(path.resolve(bootstrapArg), 'utf8'));
+} catch (err) {
+  die(`cannot read bootstrap JSON "${bootstrapArg}": ${err.message}`);
+}
+
+if (!bootstrap || typeof bootstrap !== 'object') {
+  die('bootstrap JSON must be an object');
+}
+
+const token = typeof bootstrap.token === 'string' && bootstrap.token.length > 0 ? bootstrap.token : null;
+const singboxPath = typeof bootstrap.singboxPath === 'string' && bootstrap.singboxPath ? bootstrap.singboxPath : null;
+const configPath = typeof bootstrap.configPath === 'string' && bootstrap.configPath ? bootstrap.configPath : null;
+const logPath = typeof bootstrap.logPath === 'string' && bootstrap.logPath ? bootstrap.logPath : null;
+const statusFile = typeof bootstrap.statusFile === 'string' && bootstrap.statusFile ? bootstrap.statusFile : null;
+const parentPid = Number(bootstrap.parentPid);
+
+if (!token) {
+  die('bootstrap.token is required');
+}
+if (!singboxPath || !configPath) {
+  die('bootstrap.singboxPath and bootstrap.configPath are required');
+}
+
+/* -------------------------------------------------------------------------- */
+/* state                                                                      */
+/* -------------------------------------------------------------------------- */
+
+/** @type {{ proc: import('node:child_process').ChildProcess, exitedNow: boolean, exited: Promise<unknown> } | null} */
+let child = null;
+let lastError = null;
+let reloading = false;
+let stopping = false;
+let exiting = false;
+let currentPort = null;
+let watchdogTimer = null;
+let server = null;
+let logStream = null;
+
+/* -------------------------------------------------------------------------- */
+/* logging                                                                    */
+/* -------------------------------------------------------------------------- */
+
+function timestamp() {
+  return new Date().toISOString();
+}
+
+function logLine(message) {
+  const line = `[${timestamp()}] ${message}\n`;
+  if (logStream) {
+    try {
+      logStream.write(line);
+      return;
+    } catch {
+      // fall through to stderr if the stream is broken
+    }
+  }
+  try {
+    process.stderr.write(line);
+  } catch {
+    // nothing sensible to do if stderr is gone too
+  }
+}
+
+if (logPath) {
+  try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    logStream = fs.createWriteStream(logPath, { flags: 'a' });
+    logStream.on('error', (err) => {
+      try {
+        process.stderr.write(`tun-helper: log write failed: ${err.message}\n`);
+      } catch {
+        // ignore
+      }
+      logStream = null;
+    });
+  } catch (err) {
+    process.stderr.write(`tun-helper: cannot open log file "${logPath}": ${err.message}\n`);
+    logStream = null;
+  }
+}
+
+/** Buffers partial writes from sing-box so the log stays line oriented. */
+function makeLineAppender(label) {
+  let buffer = '';
+  return {
+    push(chunk) {
+      buffer += chunk;
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        logLine(`[${label}] ${line}`);
+      }
+    },
+    flush() {
+      if (buffer.length > 0) {
+        logLine(`[${label}] ${buffer}`);
+        buffer = '';
+      }
+    },
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* status file                                                                */
+/* -------------------------------------------------------------------------- */
+
+function singboxPid() {
+  if (!child || !child.proc) return null;
+  const pid = child.proc.pid;
+  return typeof pid === 'number' && pid > 0 ? pid : null;
+}
+
+function isRunning() {
+  return Boolean(child && !child.proc.killed && !child.exitedNow);
+}
+
+function writeStatusFile() {
+  if (!statusFile || currentPort === null) return;
+  const payload = {
+    port: currentPort,
+    pid: process.pid,
+    singboxPid: singboxPid(),
+  };
+  try {
+    fs.mkdirSync(path.dirname(path.resolve(statusFile)), { recursive: true });
+    fs.writeFileSync(statusFile, `${JSON.stringify(payload)}\n`);
+  } catch (err) {
+    logLine(`[helper] failed to write status file "${statusFile}": ${err.message}`);
+  }
+}
+
+function removeStatusFile() {
+  if (!statusFile) return;
+  try {
+    fs.rmSync(statusFile, { force: true });
+  } catch (err) {
+    logLine(`[helper] failed to remove status file "${statusFile}": ${err.message}`);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* sing-box child                                                             */
+/* -------------------------------------------------------------------------- */
+
+function forceKillTree(pid) {
+  if (typeof pid !== 'number' || pid <= 0) return;
+  logLine(`[helper] escalating to taskkill /PID ${pid} /T /F`);
+  try {
+    execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+  } catch (err) {
+    logLine(`[helper] taskkill failed for pid ${pid}: ${err.message}`);
+    try {
+      process.kill(pid);
+    } catch (fallbackErr) {
+      logLine(`[helper] process.kill(${pid}) fallback failed: ${fallbackErr.message}`);
+    }
+  }
+}
+
+/**
+ * Stops a spawned sing-box process: polite kill() first, then taskkill /T /F
+ * if it is still around after KILL_ESCALATION_MS. Always resolves once the
+ * child has exited (or the hard timeout expired) so callers can wait for the
+ * TUN adapter to be released before starting a new instance.
+ */
+function stopRecord(record) {
+  return new Promise((resolve) => {
+    if (!record || !record.proc) {
+      resolve(false);
+      return;
+    }
+    if (record.exitedNow) {
+      resolve(true);
+      return;
+    }
+
+    const proc = record.proc;
+    let settled = false;
+    let escalationTimer = null;
+    let hardTimer = null;
+
+    const settle = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (escalationTimer) clearTimeout(escalationTimer);
+      if (hardTimer) clearTimeout(hardTimer);
+      resolve(ok);
+    };
+
+    record.exited.then(() => settle(true));
+
+    escalationTimer = setTimeout(() => {
+      escalationTimer = null;
+      if (record.exitedNow) return;
+      logLine(`[helper] sing-box pid ${proc.pid} ignored kill(), forcing`);
+      forceKillTree(proc.pid);
+    }, KILL_ESCALATION_MS);
+
+    hardTimer = setTimeout(() => {
+      logLine(`[helper] sing-box pid ${proc.pid} still has not exited, giving up waiting`);
+      settle(true);
+    }, KILL_HARD_TIMEOUT_MS);
+
+    try {
+      if (!proc.kill()) {
+        logLine(`[helper] kill() reported false for pid ${proc.pid}`);
+        forceKillTree(proc.pid);
+      }
+    } catch (err) {
+      logLine(`[helper] kill() failed for pid ${proc.pid}: ${err.message}`);
+      forceKillTree(proc.pid);
+    }
+  });
+}
+
+function spawnSingbox() {
+  let proc;
+  try {
+    proc = spawn(singboxPath, ['run', '-c', configPath], {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (err) {
+    lastError = `failed to spawn sing-box: ${err.message}`;
+    logLine(`[helper] ${lastError}`);
+    return null;
+  }
+
+  const record = { proc, exitedNow: false, exited: null };
+  let resolveExit;
+  record.exited = new Promise((resolve) => {
+    resolveExit = resolve;
+  });
+
+  const finalize = (info) => {
+    if (record.exitedNow) return;
+    record.exitedNow = true;
+    if (child === record) child = null;
+    resolveExit(info);
+  };
+
+  proc.once('error', (err) => {
+    lastError = `sing-box error: ${err.message}`;
+    logLine(`[helper] ${lastError}`);
+    finalize({ error: err });
+  });
+
+  proc.once('exit', (code, signal) => {
+    const wasRunning = !record.exitedNow;
+    finalize({ code, signal });
+    if (wasRunning) {
+      const detail = signal ? `signal ${signal}` : `code ${code}`;
+      logLine(`[helper] sing-box pid ${record.proc.pid} exited (${detail})`);
+      if (code !== 0 || signal) {
+        lastError = `sing-box exited (${detail})`;
+      }
+    }
+  });
+
+  const stdoutAppender = makeLineAppender('stdout');
+  const stderrAppender = makeLineAppender('stderr');
+  if (proc.stdout) {
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => stdoutAppender.push(chunk));
+  }
+  if (proc.stderr) {
+    proc.stderr.setEncoding('utf8');
+    proc.stderr.on('data', (chunk) => stderrAppender.push(chunk));
+  }
+  proc.once('exit', () => {
+    stdoutAppender.flush();
+    stderrAppender.flush();
+  });
+
+  child = record;
+  logLine(`[helper] spawned sing-box pid ${proc.pid}`);
+  return record;
+}
+
+/* -------------------------------------------------------------------------- */
+/* shutdown                                                                   */
+/* -------------------------------------------------------------------------- */
+
+function shutdown(code) {
+  if (exiting) return;
+  exiting = true;
+  logLine(`[helper] shutting down (code ${code})`);
+
+  if (watchdogTimer) {
+    clearInterval(watchdogTimer);
+    watchdogTimer = null;
+  }
+  if (server) {
+    try {
+      server.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  const record = child;
+  child = null;
+
+  const finish = () => {
+    // Remove the handshake file only once sing-box is on its way out, so the
+    // parent never sees a status file pointing at a live elevated process.
+    removeStatusFile();
+    if (!logStream) {
+      process.exit(code);
+      return;
+    }
+    let exited = false;
+    const doExit = () => {
+      if (exited) return;
+      exited = true;
+      process.exit(code);
+    };
+    const timer = setTimeout(doExit, 300);
+    if (typeof timer.unref === 'function') timer.unref();
+    try {
+      logStream.end(() => {
+        clearTimeout(timer);
+        doExit();
+      });
+    } catch {
+      clearTimeout(timer);
+      doExit();
+    }
+  };
+
+  if (!record) {
+    finish();
+    return;
+  }
+
+  // Never leave an elevated, orphaned sing-box.exe behind.
+  let settled = false;
+  const done = () => {
+    if (settled) return;
+    settled = true;
+    finish();
+  };
+  const timer = setTimeout(done, 5000);
+  if (typeof timer.unref === 'function') timer.unref();
+  stopRecord(record).then(done, done);
+}
+
+/* -------------------------------------------------------------------------- */
+/* HTTP server                                                                */
+/* -------------------------------------------------------------------------- */
+
+function sendJson(res, statusCode, payload, done) {
+  let body;
+  try {
+    body = JSON.stringify(payload);
+  } catch {
+    body = '{"ok":false}';
+  }
+  try {
+    res.writeHead(statusCode, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-length': Buffer.byteLength(body),
+    });
+    if (typeof done === 'function') res.end(body, done);
+    else res.end(body);
+  } catch (err) {
+    logLine(`[helper] failed to send response: ${err.message}`);
+    try {
+      res.destroy();
+    } catch {
+      // ignore
+    }
+    if (typeof done === 'function') done();
+  }
+}
+
+async function handleReload(res) {
+  reloading = true;
+  logLine('[helper] reload requested');
+  try {
+    const previous = child;
+    // Detach first: the old process's exit handler must not clobber the new
+    // child record once it fires.
+    child = null;
+    if (previous) {
+      await stopRecord(previous);
+    }
+
+    const record = spawnSingbox();
+    if (record) lastError = null;
+    writeStatusFile();
+
+    sendJson(res, 200, { ok: true, singboxPid: singboxPid() });
+  } catch (err) {
+    lastError = `reload failed: ${err.message}`;
+    logLine(`[helper] ${lastError}`);
+    sendJson(res, 500, { ok: false, error: lastError });
+  } finally {
+    reloading = false;
+  }
+}
+
+function handleStop(res) {
+  stopping = true;
+  logLine('[helper] stop requested');
+
+  const record = child;
+  child = null;
+  stopRecord(record).then(() => {
+    removeStatusFile();
+    // Respond only after sing-box is gone, then leave once the bytes flushed.
+    sendJson(res, 200, { ok: true }, () => {
+      setTimeout(() => shutdown(0), 10);
+    });
+  });
+}
+
+server = http.createServer((req, res) => {
+  const provided = req.headers['x-tun-token'];
+  if (typeof provided !== 'string' || provided !== token) {
+    req.resume();
+    sendJson(res, 401, { ok: false, error: 'unauthorized' });
+    return;
+  }
+
+  let pathname;
+  try {
+    pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+  } catch {
+    pathname = '/';
+  }
+  if (pathname.length > 1 && pathname.endsWith('/')) {
+    pathname = pathname.replace(/\/+$/u, '');
+  }
+
+  if (pathname === '/status') {
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { ok: false, error: 'method not allowed' });
+      return;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      running: isRunning(),
+      pid: process.pid,
+      singboxPid: singboxPid(),
+      lastError,
+    });
+    return;
+  }
+
+  if (pathname === '/reload') {
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { ok: false, error: 'method not allowed' });
+      return;
+    }
+    req.resume();
+    if (stopping || exiting) {
+      sendJson(res, 503, { ok: false, error: 'shutting down' });
+      return;
+    }
+    if (reloading) {
+      sendJson(res, 409, { ok: false, error: 'reload already in progress' });
+      return;
+    }
+    void handleReload(res);
+    return;
+  }
+
+  if (pathname === '/stop') {
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { ok: false, error: 'method not allowed' });
+      return;
+    }
+    req.resume();
+    if (stopping || exiting) {
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    handleStop(res);
+    return;
+  }
+
+  req.resume();
+  sendJson(res, 404, { ok: false, error: 'not found' });
+});
+
+server.on('error', (err) => {
+  lastError = `http server error: ${err.message}`;
+  logLine(`[helper] ${lastError}`);
+  shutdown(1);
+});
+
+/* -------------------------------------------------------------------------- */
+/* watchdog + lifecycle                                                       */
+/* -------------------------------------------------------------------------- */
+
+function isParentAlive() {
+  if (!Number.isInteger(parentPid) || parentPid <= 0) return true;
+  try {
+    process.kill(parentPid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function startWatchdog() {
+  if (!Number.isInteger(parentPid) || parentPid <= 0) {
+    logLine(`[helper] no valid parentPid (${String(bootstrap.parentPid)}); watchdog disabled`);
+    return;
+  }
+  watchdogTimer = setInterval(() => {
+    if (exiting) return;
+    if (!isParentAlive()) {
+      logLine(`[helper] parent pid ${parentPid} is gone, cleaning up`);
+      shutdown(0);
+    }
+  }, WATCHDOG_INTERVAL_MS);
+}
+
+function start() {
+  spawnSingbox();
+
+  server.listen(0, '127.0.0.1', () => {
+    const address = server.address();
+    currentPort = address && typeof address === 'object' ? address.port : null;
+    if (currentPort === null) {
+      lastError = 'http server did not report a TCP port';
+      logLine(`[helper] ${lastError}`);
+      shutdown(1);
+      return;
+    }
+    logLine(`[helper] listening on 127.0.0.1:${currentPort} (pid ${process.pid})`);
+    writeStatusFile();
+    startWatchdog();
+  });
+}
+
+process.on('SIGINT', () => {
+  logLine('[helper] received SIGINT');
+  shutdown(0);
+});
+
+process.on('SIGTERM', () => {
+  logLine('[helper] received SIGTERM');
+  shutdown(0);
+});
+
+process.on('uncaughtException', (err) => {
+  lastError = `uncaught exception: ${err && err.stack ? err.stack : String(err)}`;
+  logLine(`[helper] ${lastError}`);
+  shutdown(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  logLine(`[helper] unhandled rejection: ${reason && reason.stack ? reason.stack : String(reason)}`);
+});
+
+start();

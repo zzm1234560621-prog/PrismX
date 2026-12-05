@@ -1,0 +1,732 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { session, WebContentsView } from 'electron';
+import type { BrowserWindow, NativeImage, NavigationHistory, Session } from 'electron';
+import type {
+  BrowserTabState,
+  DownloadItem,
+  FindResultPayload,
+  ProxyNode,
+  ViewportBounds,
+} from '../../shared/types';
+import { resolveTargetNode } from '../../shared/countryGroups';
+
+export const HOME_URL = 'about:home';
+export const HOME_TITLE = '新标签页';
+
+const SEARCH_PREFIX = 'https://www.bing.com/search?q=';
+const DIRECT_NODE_ID = 'direct';
+
+export interface TabsChangedPayload {
+  tabs: BrowserTabState[];
+  activeTabId: string | null;
+  splitTabId: string | null;
+}
+
+export interface CreateTabOptions {
+  url?: string;
+  nodeId?: string;
+  incognito?: boolean;
+}
+
+export interface TabManagerCallbacks {
+  onTabsChanged: (payload: TabsChangedPayload) => void;
+  onFindResult?: (payload: FindResultPayload) => void;
+  onDownloadUpdate?: (item: DownloadItem) => void;
+  onHistoryVisit?: (visit: { url: string; title: string; nodeId: string }) => void;
+}
+
+interface ManagedTab {
+  readonly state: BrowserTabState;
+  readonly view: WebContentsView;
+  readonly ses: Session;
+  appliedPort: number | null;
+}
+
+function splitHost(value: string): string {
+  const withoutScheme = value.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '');
+  const hostAndPort = withoutScheme.split(/[/?#]/, 1)[0] ?? '';
+  return hostAndPort.replace(/:\d+$/, '').toLowerCase();
+}
+
+function isLocalHost(host: string): boolean {
+  if (!host) return false;
+  if (host === 'localhost' || host === '0.0.0.0') return true;
+  if (host === '127.0.0.1' || host.startsWith('127.')) return true;
+  if (host === '::1' || host === '[::1]') return true;
+  return false;
+}
+
+function looksLikeHostOrIp(value: string): boolean {
+  if (!value || /\s/.test(value)) return false;
+  const host = splitHost(value);
+  if (!host) return false;
+  if (isLocalHost(host)) return true;
+  if (host.startsWith('[') && host.endsWith(']')) return true;
+  return host.includes('.');
+}
+
+export function normalizeUrl(input: string): string {
+  const raw = (input ?? '').trim();
+  if (!raw) return HOME_URL;
+  const lower = raw.toLowerCase();
+  if (lower === HOME_URL) return HOME_URL;
+  if (lower.startsWith('about:')) return raw;
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (looksLikeHostOrIp(raw)) {
+    const scheme = isLocalHost(splitHost(raw)) ? 'http' : 'https';
+    return `${scheme}://${raw}`;
+  }
+  return SEARCH_PREFIX + encodeURIComponent(raw);
+}
+
+function normalizeBounds(bounds: ViewportBounds): ViewportBounds | null {
+  if (!bounds || typeof bounds !== 'object') return null;
+  const toNumber = (value: unknown, fallback = 0): number => {
+    const numeric = typeof value === 'number' ? value : Number(value);
+    return Number.isFinite(numeric) ? numeric : fallback;
+  };
+  return {
+    x: Math.round(toNumber(bounds.x)),
+    y: Math.round(toNumber(bounds.y)),
+    width: Math.max(0, Math.round(toNumber(bounds.width))),
+    height: Math.max(0, Math.round(toNumber(bounds.height))),
+  };
+}
+
+function makeTabId(): string {
+  return crypto.randomBytes(8).toString('hex');
+}
+
+export class TabManager {
+  private readonly win: BrowserWindow;
+  private readonly getNodes: () => ProxyNode[];
+  private readonly callbacks: TabManagerCallbacks;
+
+  private readonly tabs = new Map<string, ManagedTab>();
+  private readonly downloadBoundSessions = new WeakSet<Session>();
+  private activeTabId: string | null = null;
+  private splitTabId: string | null = null;
+  private attachedTabIds = new Set<string>();
+  private viewportBounds: ViewportBounds | null = null;
+  private splitLeftBounds: ViewportBounds | null = null;
+  private splitRightBounds: ViewportBounds | null = null;
+  private browserVisible = true;
+
+  constructor(
+    win: BrowserWindow,
+    getNodes: () => ProxyNode[],
+    callbacksOrFn: TabManagerCallbacks | ((payload: TabsChangedPayload) => void),
+  ) {
+    this.win = win;
+    this.getNodes = getNodes;
+    this.callbacks =
+      typeof callbacksOrFn === 'function' ? { onTabsChanged: callbacksOrFn } : callbacksOrFn;
+  }
+
+  normalizeUrl(input: string): string {
+    return normalizeUrl(input);
+  }
+
+  async applyProxyToSession(ses: Session, nodeId: string): Promise<number | null> {
+    const node = resolveTargetNode(this.getNodes(), nodeId);
+
+    if (!node) {
+      await ses.setProxy({ mode: 'direct' });
+      return null;
+    }
+
+    await ses.setProxy({
+      mode: 'fixed_servers',
+      proxyRules: `socks5://127.0.0.1:${node.localPort}`,
+      proxyBypassRules: '<local>',
+    });
+    return node.localPort;
+  }
+
+  async createTab(options: CreateTabOptions = {}): Promise<BrowserTabState> {
+    const id = makeTabId();
+    const incognito = Boolean(options.incognito);
+    const partition = incognito ? `incognito-${id}` : `persist:tab-${id}`;
+    const nodeId = options.nodeId?.trim() || DIRECT_NODE_ID;
+    const url = normalizeUrl(options.url ?? '');
+    const ses = session.fromPartition(partition);
+
+    this.bindDownloadsForSession(ses);
+
+    let appliedPort: number | null = null;
+    try {
+      appliedPort = await this.applyProxyToSession(ses, nodeId);
+    } catch (err) {
+      console.warn('[TabManager] failed to apply proxy for new tab:', err);
+    }
+
+    const view = new WebContentsView({
+      webPreferences: {
+        partition,
+        contextIsolation: true,
+        sandbox: true,
+        nodeIntegration: false,
+      },
+    });
+
+    const state: BrowserTabState = {
+      id,
+      title: url === HOME_URL ? (incognito ? '无痕新标签页' : HOME_TITLE) : url,
+      url,
+      isLoading: url !== HOME_URL,
+      canGoBack: false,
+      canGoForward: false,
+      nodeId,
+      partition,
+      incognito,
+      zoomFactor: 1,
+      createdAt: Date.now(),
+    };
+
+    const tab: ManagedTab = { state, view, ses, appliedPort };
+    this.tabs.set(id, tab);
+    this.wireTabEvents(tab);
+
+    view.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+    view.webContents.setWindowOpenHandler(({ url: popupUrl }) => {
+      void this.createTab({ url: popupUrl, nodeId: tab.state.nodeId, incognito });
+      return { action: 'deny' };
+    });
+
+    this.activeTabId = id;
+    if (this.splitTabId === id) {
+      this.splitTabId = null;
+    }
+    this.syncViewAttachment();
+    this.emitTabs();
+
+    if (url !== HOME_URL) {
+      await this.loadInTab(tab, url);
+    }
+
+    return { ...state };
+  }
+
+  closeTab(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return;
+
+    const ids = [...this.tabs.keys()];
+    const index = ids.indexOf(tabId);
+    const wasActive = this.activeTabId === tabId;
+
+    this.tabs.delete(tabId);
+    this.attachedTabIds.delete(tabId);
+    if (this.splitTabId === tabId) {
+      this.splitTabId = null;
+    }
+
+    try {
+      tab.view.setVisible(false);
+    } catch {
+      /* view already torn down */
+    }
+    this.detachView(tab.view);
+    try {
+      if (!tab.view.webContents.isDestroyed()) {
+        tab.view.webContents.close();
+      }
+    } catch (err) {
+      console.warn('[TabManager] failed to close tab contents:', err);
+    }
+
+    if (wasActive) {
+      const remaining = ids.filter((candidate) => candidate !== tabId);
+      this.activeTabId =
+        remaining.length === 0
+          ? null
+          : remaining[Math.min(Math.max(index, 0), remaining.length - 1)] ?? null;
+      if (this.splitTabId === this.activeTabId) {
+        this.splitTabId = null;
+      }
+    }
+
+    this.syncViewAttachment();
+    this.emitTabs();
+  }
+
+  activateTab(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return;
+    this.activeTabId = tabId;
+    if (this.splitTabId === tabId) {
+      this.splitTabId = null;
+    }
+    this.syncViewAttachment();
+    this.emitTabs();
+  }
+
+  async navigate(tabId: string, urlOrQuery: string): Promise<void> {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return;
+
+    const target = normalizeUrl(urlOrQuery);
+
+    if (target === HOME_URL) {
+      const wc = tab.view.webContents;
+      if (!wc.isDestroyed()) {
+        try {
+          wc.stop();
+        } catch {}
+        try {
+          wc.navigationHistory.clear();
+        } catch {}
+      }
+      tab.state.url = HOME_URL;
+      tab.state.title = tab.state.incognito ? '无痕新标签页' : HOME_TITLE;
+      tab.state.favicon = undefined;
+      tab.state.isLoading = false;
+      tab.state.canGoBack = false;
+      tab.state.canGoForward = false;
+      this.syncViewAttachment();
+      this.emitTabs();
+      return;
+    }
+
+    tab.state.url = target;
+    tab.state.favicon = undefined;
+    tab.state.isLoading = true;
+    this.syncViewAttachment();
+    this.emitTabs();
+
+    await this.loadInTab(tab, target);
+  }
+
+  goBack(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.state.url === HOME_URL) return;
+    const history = this.historyOf(tab);
+    if (history?.canGoBack()) history.goBack();
+  }
+
+  goForward(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.state.url === HOME_URL) return;
+    const history = this.historyOf(tab);
+    if (history?.canGoForward()) history.goForward();
+  }
+
+  reload(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.state.url === HOME_URL) return;
+    const wc = tab.view.webContents;
+    if (!wc.isDestroyed()) wc.reload();
+  }
+
+  stop(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.state.url === HOME_URL) return;
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed()) return;
+    wc.stop();
+    tab.state.isLoading = false;
+    this.emitTabs();
+  }
+
+  async setTabNode(tabId: string, nodeId: string, reloadAfter = false): Promise<void> {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return;
+
+    const nextNodeId = nodeId?.trim() || DIRECT_NODE_ID;
+    tab.state.nodeId = nextNodeId;
+
+    try {
+      tab.appliedPort = await this.applyProxyToSession(tab.ses, nextNodeId);
+    } catch (err) {
+      console.warn('[TabManager] failed to update proxy for tab:', err);
+    }
+    try {
+      await tab.ses.closeAllConnections();
+    } catch (err) {
+      console.warn('[TabManager] failed to close tab connections:', err);
+    }
+
+    this.emitTabs();
+
+    if (reloadAfter && tab.state.url !== HOME_URL) {
+      const wc = tab.view.webContents;
+      if (!wc.isDestroyed()) wc.reload();
+    }
+  }
+
+  async clearTabData(tabId: string): Promise<void> {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return;
+    await tab.ses.clearStorageData().catch(() => {});
+    await tab.ses.clearCache().catch(() => {});
+    tab.state.favicon = undefined;
+    this.emitTabs();
+  }
+
+  async clearAllSessionsData(opts: { cache?: boolean; cookies?: boolean }): Promise<void> {
+    const tasks: Promise<void>[] = [];
+    for (const tab of this.tabs.values()) {
+      if (opts.cache) tasks.push(tab.ses.clearCache().catch(() => {}));
+      if (opts.cookies) tasks.push(tab.ses.clearStorageData().catch(() => {}));
+    }
+    await Promise.all(tasks);
+  }
+
+  openDevTools(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.view.webContents.isDestroyed()) return;
+    tab.view.webContents.openDevTools({ mode: 'detach' });
+  }
+
+  setTabZoom(tabId: string, zoomFactor: number): number {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return 1;
+    const clamped = Math.min(2.0, Math.max(0.5, Math.round(zoomFactor * 100) / 100));
+    tab.state.zoomFactor = clamped;
+    if (!tab.view.webContents.isDestroyed()) {
+      tab.view.webContents.setZoomFactor(clamped);
+    }
+    this.emitTabs();
+    return clamped;
+  }
+
+  findInPage(tabId: string, text: string, options?: { forward?: boolean; findNext?: boolean }): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.state.url === HOME_URL || tab.view.webContents.isDestroyed()) return;
+    const query = text.trim();
+    if (!query) {
+      tab.view.webContents.stopFindInPage('clearSelection');
+      return;
+    }
+    tab.view.webContents.findInPage(query, {
+      forward: options?.forward ?? true,
+      findNext: options?.findNext ?? false,
+    });
+  }
+
+  stopFindInPage(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.view.webContents.isDestroyed()) return;
+    tab.view.webContents.stopFindInPage('clearSelection');
+  }
+
+  printTab(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.state.url === HOME_URL || tab.view.webContents.isDestroyed()) return;
+    tab.view.webContents.print({});
+  }
+
+  async captureScreenshot(tabId: string): Promise<NativeImage | null> {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.state.url === HOME_URL || tab.view.webContents.isDestroyed()) {
+      return this.win.webContents.capturePage();
+    }
+    return await tab.view.webContents.capturePage();
+  }
+
+  setSplitTab(tabId: string | null): void {
+    if (!tabId || tabId === this.activeTabId || !this.tabs.has(tabId)) {
+      this.splitTabId = null;
+    } else {
+      this.splitTabId = tabId;
+    }
+    this.syncViewAttachment();
+    this.emitTabs();
+  }
+
+  setSplitBounds(left: ViewportBounds, right: ViewportBounds): void {
+    this.splitLeftBounds = normalizeBounds(left);
+    this.splitRightBounds = normalizeBounds(right);
+    this.syncViewAttachment();
+  }
+
+  setViewportBounds(bounds: ViewportBounds): void {
+    const normalized = normalizeBounds(bounds);
+    if (!normalized) return;
+    this.viewportBounds = normalized;
+
+    if (!this.browserVisible || this.splitTabId) return;
+    const active = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
+    if (!active || active.state.url === HOME_URL) return;
+    if (this.win.isDestroyed() || active.view.webContents.isDestroyed()) return;
+    if (this.attachedTabIds.has(active.state.id)) {
+      active.view.setBounds(normalized);
+    }
+  }
+
+  setBrowserVisible(visible: boolean): void {
+    this.browserVisible = !!visible;
+    this.syncViewAttachment();
+  }
+
+  async refreshProxiesForNodes(): Promise<void> {
+    const tabs = [...this.tabs.values()];
+    await Promise.all(
+      tabs.map(async (tab) => {
+        try {
+          const nextPort = await this.applyProxyToSession(tab.ses, tab.state.nodeId);
+          if (nextPort !== tab.appliedPort) {
+            tab.appliedPort = nextPort;
+            await tab.ses.closeAllConnections();
+          }
+        } catch (err) {
+          console.warn('[TabManager] failed to refresh proxy for tab:', err);
+        }
+      }),
+    );
+  }
+
+  getTabsState(): TabsChangedPayload {
+    return {
+      tabs: [...this.tabs.values()].map((tab) => ({ ...tab.state })),
+      activeTabId: this.activeTabId,
+      splitTabId: this.splitTabId,
+    };
+  }
+
+  destroy(): void {
+    const tabs = [...this.tabs.values()];
+    this.tabs.clear();
+    this.activeTabId = null;
+    this.splitTabId = null;
+    this.attachedTabIds.clear();
+
+    for (const tab of tabs) {
+      try {
+        tab.view.setVisible(false);
+      } catch {}
+      this.detachView(tab.view);
+      try {
+        if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
+      } catch {}
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internals
+  // ---------------------------------------------------------------------------
+
+  private syncViewAttachment(): void {
+    if (this.win.isDestroyed()) return;
+
+    const active = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
+    const split =
+      this.splitTabId && this.splitTabId !== this.activeTabId
+        ? this.tabs.get(this.splitTabId)
+        : undefined;
+
+    const desired = new Map<string, { tab: ManagedTab; bounds: ViewportBounds | null }>();
+
+    if (this.browserVisible) {
+      if (split) {
+        if (active && active.state.url !== HOME_URL) {
+          desired.set(active.state.id, { tab: active, bounds: this.splitLeftBounds });
+        }
+        if (split.state.url !== HOME_URL) {
+          desired.set(split.state.id, { tab: split, bounds: this.splitRightBounds });
+        }
+      } else if (active && active.state.url !== HOME_URL) {
+        desired.set(active.state.id, { tab: active, bounds: this.viewportBounds });
+      }
+    }
+
+    for (const oldId of [...this.attachedTabIds]) {
+      if (!desired.has(oldId)) {
+        const oldTab = this.tabs.get(oldId);
+        this.hideAndDetach(oldTab);
+        this.attachedTabIds.delete(oldId);
+      }
+    }
+
+    for (const [id, { tab, bounds }] of desired.entries()) {
+      if (!this.attachedTabIds.has(id)) {
+        try {
+          this.win.contentView.addChildView(tab.view);
+          this.attachedTabIds.add(id);
+        } catch (err) {
+          console.warn('[TabManager] failed to attach tab view:', err);
+          continue;
+        }
+      }
+      try {
+        tab.view.setVisible(true);
+      } catch {}
+      if (bounds && !tab.view.webContents.isDestroyed()) {
+        try {
+          tab.view.setBounds(bounds);
+        } catch {}
+      }
+    }
+  }
+
+  private hideAndDetach(tab: ManagedTab | undefined): void {
+    if (!tab) return;
+    try {
+      tab.view.setVisible(false);
+    } catch {}
+    this.detachView(tab.view);
+  }
+
+  private detachView(view: WebContentsView): void {
+    if (this.win.isDestroyed()) return;
+    try {
+      this.win.contentView.removeChildView(view);
+    } catch {}
+  }
+
+  private historyOf(tab: ManagedTab): NavigationHistory | null {
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed()) return null;
+    return wc.navigationHistory ?? null;
+  }
+
+  private syncHistory(tab: ManagedTab): void {
+    const history = this.historyOf(tab);
+    if (!history) return;
+    try {
+      tab.state.canGoBack = history.canGoBack();
+      tab.state.canGoForward = history.canGoForward();
+    } catch {}
+  }
+
+  private async loadInTab(tab: ManagedTab, url: string): Promise<void> {
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed()) return;
+    try {
+      await wc.loadURL(url);
+    } catch (err) {
+      console.warn('[TabManager] failed to load url:', url, err);
+      if (this.tabs.get(tab.state.id) === tab) {
+        tab.state.isLoading = false;
+        this.emitTabs();
+      }
+    }
+  }
+
+  private isLive(tab: ManagedTab): boolean {
+    return this.tabs.get(tab.state.id) === tab && !tab.view.webContents.isDestroyed();
+  }
+
+  private emitTabs(): void {
+    try {
+      this.callbacks.onTabsChanged(this.getTabsState());
+    } catch (err) {
+      console.warn('[TabManager] onTabsChanged handler threw:', err);
+    }
+  }
+
+  private bindDownloadsForSession(ses: Session): void {
+    if (this.downloadBoundSessions.has(ses)) return;
+    this.downloadBoundSessions.add(ses);
+
+    ses.on('will-download', (_event, item) => {
+      const id = `dl_${crypto.randomBytes(5).toString('hex')}`;
+      const startedAt = Date.now();
+      const emitItem = (state: DownloadItem['state']) => {
+        this.callbacks.onDownloadUpdate?.({
+          id,
+          filename: item.getFilename() || path.basename(item.getSavePath() || 'download'),
+          url: item.getURL(),
+          savePath: item.getSavePath() || '',
+          receivedBytes: item.getReceivedBytes(),
+          totalBytes: item.getTotalBytes(),
+          state,
+          startedAt,
+        });
+      };
+
+      emitItem('progressing');
+      item.on('updated', (_e, dlState) => {
+        emitItem(dlState === 'interrupted' ? 'interrupted' : 'progressing');
+      });
+      item.once('done', (_e, dlState) => {
+        emitItem(
+          dlState === 'completed'
+            ? 'completed'
+            : dlState === 'cancelled'
+              ? 'cancelled'
+              : 'interrupted',
+        );
+      });
+    });
+  }
+
+  private wireTabEvents(tab: ManagedTab): void {
+    const wc = tab.view.webContents;
+
+    wc.on('found-in-page', (_event, result) => {
+      if (!this.isLive(tab)) return;
+      this.callbacks.onFindResult?.({
+        tabId: tab.state.id,
+        activeMatchOrdinal: result.activeMatchOrdinal,
+        matches: result.matches,
+        finalUpdate: result.finalUpdate,
+      });
+    });
+
+    wc.on('page-title-updated', (_event, title) => {
+      if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
+      const nextTitle = (title ?? '').trim();
+      if (nextTitle) tab.state.title = nextTitle;
+      this.emitTabs();
+    });
+
+    wc.on('did-start-loading', () => {
+      if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
+      tab.state.isLoading = true;
+      this.emitTabs();
+    });
+
+    wc.on('did-stop-loading', () => {
+      if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
+      const currentUrl = wc.getURL();
+      if (currentUrl) tab.state.url = currentUrl;
+      tab.state.isLoading = false;
+      this.syncHistory(tab);
+      this.emitTabs();
+      this.syncViewAttachment();
+    });
+
+    wc.on('did-navigate', (_event, url) => {
+      if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
+      if (url) tab.state.url = url;
+      tab.state.isLoading = false;
+      this.syncHistory(tab);
+      this.emitTabs();
+      this.syncViewAttachment();
+      if (url && !url.startsWith('about:') && !tab.state.incognito) {
+        this.callbacks.onHistoryVisit?.({
+          url,
+          title: tab.state.title || url,
+          nodeId: tab.state.nodeId,
+        });
+      }
+    });
+
+    wc.on('did-navigate-in-page', (_event, url) => {
+      if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
+      if (url) tab.state.url = url;
+      this.syncHistory(tab);
+      this.emitTabs();
+    });
+
+    wc.on('page-favicon-updated', (_event, favicons) => {
+      if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
+      const favicon = Array.isArray(favicons) ? favicons[0] : undefined;
+      tab.state.favicon = favicon || undefined;
+      this.emitTabs();
+    });
+
+    wc.on('did-fail-load', (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
+      if (!this.isLive(tab) || !isMainFrame || tab.state.url === HOME_URL) return;
+      if (errorCode === -3) return;
+      tab.state.isLoading = false;
+      if (!tab.state.title || tab.state.title === validatedURL) {
+        tab.state.title = '无法访问此网站';
+      }
+      this.syncHistory(tab);
+      this.emitTabs();
+    });
+  }
+}

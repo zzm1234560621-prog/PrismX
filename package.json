@@ -1,0 +1,30 @@
+{
+  "name": "multiroute-browser",
+  "version": "1.0.0",
+  "description": "Multi-IP per-tab browser and per-application VPN router powered by Electron and sing-box",
+  "main": "dist/main/index.cjs",
+  "scripts": {
+    "download:singbox": "node scripts/download-singbox.mjs",
+    "build:main": "node scripts/build-main.mjs",
+    "build:renderer": "vite build",
+    "build": "npm.cmd run build:main && npm.cmd run build:renderer",
+    "start": "npm.cmd run build && electron .",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/run-tests.mjs",
+    "package:win": "npm.cmd run build && node scripts/package-win.mjs"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^35.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.0"
+  }
+}

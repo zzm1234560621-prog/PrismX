@@ -1,0 +1,1166 @@
+import { execFile, spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+
+import type { AppRouteRule, CoreStatus, LogEntry, ProxyNode, TunSettings } from '../../shared/types';
+import { buildBrowserConfig, buildTunConfig, stringifySingboxConfig } from './configBuilder';
+
+/**
+ * sing-box process supervisor.
+ *
+ * Two independent cores are managed:
+ *  - "browser core": one `mixed` inbound per node, used by the per-tab Electron proxies.
+ *  - "TUN core": either a directly spawned sing-box (when the app already runs as admin)
+ *    or an elevated helper process launched through `scripts/tun-helper.cjs` via UAC.
+ *
+ * Every config is validated with `sing-box check -c <file>` before it is started.
+ */
+
+const MAX_LOG_ENTRIES = 500;
+const BROWSER_CONFIG_NAME = 'browser-config.json';
+const TUN_CONFIG_NAME = 'tun-config.json';
+const TUN_SESSION_NAME = 'tun-session.json';
+const TUN_STATUS_NAME = 'tun-status.json';
+const TUN_LOG_NAME = 'tun-core.log';
+const TUN_LAUNCHER_PS1_NAME = 'tun-launch.ps1';
+const TUN_LAUNCHER_BAT_NAME = 'tun-launch.bat';
+
+const DEFAULT_TUN_START_TIMEOUT_MS = 15000;
+const BROWSER_START_TIMEOUT_MS = 15000;
+const CONFIG_CHECK_TIMEOUT_MS = 20000;
+
+export interface SingboxManagerOptions {
+  /** Called for every log entry (also appended to the internal ring buffer). */
+  onLog?: (entry: LogEntry) => void;
+  /** Called whenever the aggregated core status changes. */
+  onStatusChange?: (status: CoreStatus) => void;
+  /** Override the sing-box binary (tests / portable installs). */
+  singboxPath?: string;
+  /** Override the writable data directory. */
+  userDataDir?: string;
+  /** Override the directory containing `tun-helper.cjs`. */
+  scriptsDir?: string;
+  /** How long to wait for the elevated TUN helper to publish its status file. */
+  tunStartTimeoutMs?: number;
+}
+
+interface ElectronAppLike {
+  isPackaged?: boolean;
+  getPath?: (name: string) => string;
+  getAppPath?: () => string;
+}
+
+interface TunStatusFilePayload {
+  port?: number;
+  pid?: number;
+  error?: string;
+}
+
+type TunMode = 'none' | 'direct' | 'helper';
+
+interface TunHelperAuth {
+  port: number;
+  token: string;
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/** `require` is only available in the CJS main bundle; never crash without it. */
+function nodeRequire(id: string): unknown {
+  const req = (globalThis as unknown as { require?: (moduleId: string) => unknown }).require;
+  if (typeof req !== 'function') return undefined;
+  try {
+    return req(id);
+  } catch {
+    return undefined;
+  }
+}
+
+function getElectronApp(): ElectronAppLike | undefined {
+  const mod = nodeRequire('electron') as
+    | { app?: ElectronAppLike; default?: { app?: ElectronAppLike } }
+    | undefined;
+  const app = mod?.app ?? mod?.default?.app;
+  return app && typeof app === 'object' ? app : undefined;
+}
+
+function firstExisting(candidates: string[]): string | undefined {
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      // ignore unreadable candidates
+    }
+  }
+  return undefined;
+}
+
+function resolveUserDataDir(explicit?: string): string {
+  if (explicit) return explicit;
+  const app = getElectronApp();
+  if (app?.getPath) {
+    try {
+      const dir = app.getPath('userData');
+      if (dir) return dir;
+    } catch {
+      // fall through
+    }
+  }
+  const base = process.env.APPDATA || process.env.LOCALAPPDATA || os.tmpdir();
+  return path.join(base, 'MultiRouteBrowser');
+}
+
+function appRootCandidates(): string[] {
+  const candidates: string[] = [];
+  const app = getElectronApp();
+  if (app?.getAppPath) {
+    try {
+      const appPath = app.getAppPath();
+      if (appPath) candidates.push(appPath);
+    } catch {
+      // ignore
+    }
+  }
+  candidates.push(process.cwd());
+  // Bundled layout: dist/main/index.cjs -> ../../bin ; source layout: src/main/core -> ../../../bin
+  if (typeof __dirname === 'string' && __dirname) {
+    candidates.push(path.resolve(__dirname, '..', '..'));
+    candidates.push(path.resolve(__dirname, '..', '..', '..'));
+  }
+  return candidates;
+}
+
+/** Electron sets `process.resourcesPath` at runtime; the ambient type only exists when electron types are loaded. */
+function resourcesPath(): string | undefined {
+  const value = (process as unknown as { resourcesPath?: string }).resourcesPath;
+  return typeof value === 'string' && value ? value : undefined;
+}
+
+function resolveSingboxPath(explicit?: string): string {
+  if (explicit) return explicit;
+  const fromEnv = process.env.MULTIROUTE_SINGBOX_PATH;
+  if (fromEnv) return fromEnv;
+
+  const app = getElectronApp();
+  const packagedResources = resourcesPath();
+  if (app?.isPackaged && packagedResources) {
+    return path.join(packagedResources, 'bin', 'sing-box.exe');
+  }
+
+  const candidates = appRootCandidates().map((root) => path.join(root, 'bin', 'sing-box.exe'));
+  return firstExisting(candidates) ?? candidates[0] ?? path.join(process.cwd(), 'bin', 'sing-box.exe');
+}
+
+function resolveScriptsDir(explicit?: string): string {
+  if (explicit) return explicit;
+
+  const roots = appRootCandidates();
+  const packagedResources = resourcesPath();
+  if (packagedResources) {
+    roots.push(packagedResources);
+  }
+
+  const dirs = roots.map((root) => path.join(root, 'scripts'));
+  const withHelper = dirs.find((dir) => {
+    try {
+      return fs.existsSync(path.join(dir, 'tun-helper.cjs'));
+    } catch {
+      return false;
+    }
+  });
+  if (withHelper) return withHelper;
+
+  const existingDir = dirs.find((dir) => {
+    try {
+      return fs.statSync(dir).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  return existingDir ?? dirs[0] ?? path.join(process.cwd(), 'scripts');
+}
+
+function writeFileAtomic(target: string, content: string): void {
+  const dir = path.dirname(target);
+  fs.mkdirSync(dir, { recursive: true });
+  const temp = path.join(dir, `.${path.basename(target)}.${process.pid}.tmp`);
+  fs.writeFileSync(temp, content, 'utf8');
+  try {
+    fs.renameSync(temp, target);
+  } catch {
+    // Windows: rename over an open file can fail; fall back to a direct write.
+    try {
+      fs.rmSync(target, { force: true });
+    } catch {
+      // ignore
+    }
+    fs.renameSync(temp, target);
+  }
+}
+
+function writeJsonAtomic(target: string, value: unknown): void {
+  writeFileAtomic(target, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function execFileAsync(
+  file: string,
+  args: string[],
+  timeoutMs = 15000
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      file,
+      args,
+      { timeout: timeoutMs, windowsHide: true, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' },
+      (error, stdout, stderr) => {
+        const out = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+        const err = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+        if (error) {
+          const enriched = error as Error & { stdout?: string; stderr?: string };
+          enriched.stdout = out;
+          enriched.stderr = err;
+          reject(enriched);
+          return;
+        }
+        resolve({ stdout: out, stderr: err });
+      }
+    );
+  });
+}
+
+function classifyLogLine(line: string): LogEntry['level'] {
+  const lower = line.toLowerCase();
+  if (lower.includes('panic') || lower.includes('fatal') || lower.includes(' error')) return 'error';
+  if (lower.includes('warn')) return 'warn';
+  return 'info';
+}
+
+function isPortOpen(port: number, timeoutMs = 400): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const socket = new net.Socket();
+    const finish = (open: boolean): void => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(open);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+    try {
+      socket.connect(port, '127.0.0.1');
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+/** Terminate a child process, escalating to taskkill on Windows. */
+async function terminateChild(child: ChildProcess, timeoutMs = 4000): Promise<void> {
+  if (child.exitCode !== null || child.signalCode) return;
+
+  const exited = new Promise<void>((resolve) => {
+    child.once('exit', () => resolve());
+  });
+
+  try {
+    child.kill();
+  } catch {
+    // ignore
+  }
+
+  const graceful = await Promise.race([
+    exited.then(() => true),
+    delay(2500).then(() => false),
+  ]);
+  if (graceful) return;
+
+  if (process.platform === 'win32' && typeof child.pid === 'number' && child.exitCode === null) {
+    try {
+      await execFileAsync('taskkill', ['/PID', String(child.pid), '/T', '/F'], 8000);
+    } catch {
+      // ignore
+    }
+  } else {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+  }
+
+  await Promise.race([exited, delay(timeoutMs)]);
+}
+
+function attachLineReader(stream: NodeJS.ReadableStream | null | undefined, onLine: (line: string) => void): void {
+  if (!stream) return;
+  let buffer = '';
+  stream.setEncoding?.('utf8');
+  stream.on('data', (chunk: string | Buffer) => {
+    buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed) onLine(trimmed);
+    }
+  });
+  stream.on('end', () => {
+    const trimmed = buffer.trim();
+    buffer = '';
+    if (trimmed) onLine(trimmed);
+  });
+}
+
+export class SingboxManager {
+  private readonly onLogCallback?: (entry: LogEntry) => void;
+  private readonly onStatusChangeCallback?: (status: CoreStatus) => void;
+  private readonly singboxPath: string;
+  private readonly userDataDir: string;
+  private readonly scriptsDir: string;
+  private readonly tunStartTimeoutMs: number;
+
+  private readonly browserConfigPath: string;
+  private readonly tunConfigPath: string;
+  private readonly sessionFile: string;
+  private readonly statusFile: string;
+  private readonly tunLogPath: string;
+  private readonly launcherPs1Path: string;
+  private readonly launcherBatPath: string;
+
+  private readonly logs: LogEntry[] = [];
+  private nextLogId = 1;
+  private readonly status: CoreStatus;
+
+  private adminCache?: boolean;
+  private browserChild?: ChildProcess;
+  private directTunChild?: ChildProcess;
+  private tunMode: TunMode = 'none';
+  private helperAuth?: TunHelperAuth;
+  private logTailTimer?: NodeJS.Timeout;
+  private logTailOffset = 0;
+  private shuttingDown = false;
+
+  constructor(options: SingboxManagerOptions = {}) {
+    this.onLogCallback = options.onLog;
+    this.onStatusChangeCallback = options.onStatusChange;
+    this.userDataDir = resolveUserDataDir(options.userDataDir);
+    this.singboxPath = resolveSingboxPath(options.singboxPath);
+    this.scriptsDir = resolveScriptsDir(options.scriptsDir);
+    this.tunStartTimeoutMs =
+      Number.isFinite(options.tunStartTimeoutMs) && (options.tunStartTimeoutMs as number) > 0
+        ? (options.tunStartTimeoutMs as number)
+        : DEFAULT_TUN_START_TIMEOUT_MS;
+
+    this.browserConfigPath = path.join(this.userDataDir, BROWSER_CONFIG_NAME);
+    this.tunConfigPath = path.join(this.userDataDir, TUN_CONFIG_NAME);
+    this.sessionFile = path.join(this.userDataDir, TUN_SESSION_NAME);
+    this.statusFile = path.join(this.userDataDir, TUN_STATUS_NAME);
+    this.tunLogPath = path.join(this.userDataDir, TUN_LOG_NAME);
+    this.launcherPs1Path = path.join(this.userDataDir, TUN_LAUNCHER_PS1_NAME);
+    this.launcherBatPath = path.join(this.userDataDir, TUN_LAUNCHER_BAT_NAME);
+
+    this.status = {
+      singboxAvailable: false,
+      browserCoreRunning: false,
+      tunRunning: false,
+      tunElevated: false,
+      isProcessAdmin: false,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Introspection
+  // ---------------------------------------------------------------------------
+
+  getStatus(): CoreStatus {
+    return { ...this.status };
+  }
+
+  getLogs(): LogEntry[] {
+    return this.logs.slice();
+  }
+
+  clearLogs(): void {
+    this.logs.length = 0;
+  }
+
+  getSingboxPath(): string {
+    return this.singboxPath;
+  }
+
+  getTunConfigPreview(nodes: ProxyNode[], rules: AppRouteRule[], tunSettings: TunSettings): string {
+    return stringifySingboxConfig(buildTunConfig(nodes, rules, tunSettings));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle
+  // ---------------------------------------------------------------------------
+
+  async init(): Promise<void> {
+    fs.mkdirSync(this.userDataDir, { recursive: true });
+
+    // Drop artifacts from a previous (possibly crashed) session.
+    for (const stale of [this.statusFile, this.sessionFile]) {
+      try {
+        fs.rmSync(stale, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+
+    this.status.singboxAvailable = fs.existsSync(this.singboxPath);
+    this.status.browserCoreRunning = false;
+    this.status.tunRunning = false;
+    this.status.tunElevated = false;
+    this.tunMode = 'none';
+
+    if (this.status.singboxAvailable) {
+      try {
+        const { stdout, stderr } = await execFileAsync(this.singboxPath, ['version'], 10000);
+        const raw = `${stdout}\n${stderr}`.trim();
+        const match = raw.match(/sing-box version\s+(\S+)/i);
+        this.status.singboxVersion = match?.[1] ?? raw.split(/\r?\n/)[0]?.trim();
+        this.appendLog('app', 'info', `sing-box 已就绪: ${this.status.singboxVersion ?? 'unknown'}`);
+      } catch (error) {
+        this.status.singboxAvailable = false;
+        this.appendLog('app', 'error', `sing-box 无法运行 (${this.singboxPath}): ${errorMessage(error)}`);
+      }
+    } else {
+      this.appendLog(
+        'app',
+        'warn',
+        `未找到 sing-box: ${this.singboxPath}，请先执行 npm run download:singbox`
+      );
+    }
+
+    const isAdmin = await this.checkIsAdmin();
+    this.status.isProcessAdmin = isAdmin;
+    this.emitStatus();
+  }
+
+  async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    try {
+      await this.stopTun();
+    } catch (error) {
+      this.appendLog('app', 'warn', `关闭 TUN 时出错: ${errorMessage(error)}`);
+    }
+    try {
+      await this.stopBrowserCore();
+    } catch (error) {
+      this.appendLog('app', 'warn', `关闭浏览器内核时出错: ${errorMessage(error)}`);
+    }
+    this.stopLogTail();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Browser core (per-node mixed inbounds)
+  // ---------------------------------------------------------------------------
+
+  async startBrowserCore(nodes: ProxyNode[]): Promise<void> {
+    this.ensureSingbox();
+    await this.stopBrowserCore();
+
+    const config = buildBrowserConfig(nodes);
+    writeJsonAtomic(this.browserConfigPath, config);
+    await this.validateConfig(this.browserConfigPath);
+
+    const child = this.spawnCore(['run', '-c', this.browserConfigPath], 'browser-core');
+    this.browserChild = child;
+    this.status.browserCoreRunning = true;
+    this.status.browserCoreError = undefined;
+    this.emitStatus();
+
+    child.once('error', (error) => {
+      if (this.browserChild !== child) return;
+      this.status.browserCoreRunning = false;
+      this.status.browserCoreError = errorMessage(error);
+      this.appendLog('browser-core', 'error', `浏览器内核启动失败: ${errorMessage(error)}`);
+      this.emitStatus();
+    });
+
+    child.once('exit', (code, signal) => {
+      if (this.browserChild !== child) return;
+      this.browserChild = undefined;
+      this.status.browserCoreRunning = false;
+      if (!this.shuttingDown && code !== 0 && code !== null) {
+        this.status.browserCoreError = `浏览器内核退出 (code=${code}${signal ? `, signal=${signal}` : ''})`;
+        this.appendLog('browser-core', 'error', this.status.browserCoreError);
+      } else {
+        this.appendLog('browser-core', 'info', `浏览器内核已退出 (code=${code ?? 'null'})`);
+      }
+      this.emitStatus();
+    });
+
+    const ports = (Array.isArray(nodes) ? nodes : [])
+      .map((node) => node.localPort)
+      .filter((port) => Number.isInteger(port) && port > 0);
+
+    try {
+      await this.waitForPorts(ports, BROWSER_START_TIMEOUT_MS, child);
+    } catch (error) {
+      const detail = errorMessage(error);
+      this.status.browserCoreError = detail;
+      this.appendLog('browser-core', 'error', `浏览器内核未能就绪: ${detail}`);
+      if (this.browserChild === child) {
+        this.browserChild = undefined;
+        await terminateChild(child);
+      }
+      this.status.browserCoreRunning = false;
+      this.emitStatus();
+      throw new Error(`浏览器内核未能就绪: ${detail}`);
+    }
+
+    this.appendLog('browser-core', 'info', `浏览器内核已启动，共 ${ports.length} 个本地代理端口`);
+    this.emitStatus();
+  }
+
+  async stopBrowserCore(): Promise<void> {
+    const child = this.browserChild;
+    this.browserChild = undefined;
+    this.status.browserCoreRunning = false;
+    if (child) {
+      await terminateChild(child);
+      this.appendLog('browser-core', 'info', '浏览器内核已停止');
+    }
+    this.emitStatus();
+  }
+
+  // ---------------------------------------------------------------------------
+  // TUN core
+  // ---------------------------------------------------------------------------
+
+  async startTun(nodes: ProxyNode[], rules: AppRouteRule[], tunSettings: TunSettings): Promise<CoreStatus> {
+    this.ensureSingbox();
+    await this.stopTun();
+
+    const config = buildTunConfig(nodes, rules, tunSettings);
+    writeJsonAtomic(this.tunConfigPath, config);
+    await this.validateConfig(this.tunConfigPath);
+
+    const isAdmin = await this.checkIsAdmin();
+    this.status.isProcessAdmin = isAdmin;
+    this.status.tunError = undefined;
+
+    if (isAdmin) {
+      await this.startDirectTun();
+    } else {
+      await this.startElevatedTun();
+    }
+
+    this.appendLog('tun-core', 'info', 'TUN 内核已启动');
+    this.emitStatus();
+    return this.getStatus();
+  }
+
+  async reloadTun(nodes: ProxyNode[], rules: AppRouteRule[], tunSettings: TunSettings): Promise<CoreStatus> {
+    const config = buildTunConfig(nodes, rules, tunSettings);
+    writeFileAtomic(this.tunConfigPath, `${JSON.stringify(config, null, 2)}\n`);
+
+    if (this.tunMode === 'none') {
+      // Nothing running: only persist the preview-worthy config.
+      this.appendLog('app', 'warn', 'TUN 未运行，配置已更新但未生效');
+      return this.getStatus();
+    }
+
+    await this.validateConfig(this.tunConfigPath);
+
+    if (this.tunMode === 'helper') {
+      const auth = this.helperAuth;
+      if (!auth) throw new Error('TUN 助手连接信息丢失，请重新启动 TUN');
+      await this.requestTunHelper<{ ok?: boolean }>(auth, 'POST', '/reload', {});
+      this.appendLog('tun-core', 'info', 'TUN 配置已热重载');
+      this.emitStatus();
+      return this.getStatus();
+    }
+
+    // Direct mode: sing-box has no hot reload, restart the child process.
+    await this.stopTun();
+    return this.startTun(nodes, rules, tunSettings);
+  }
+
+  async stopTun(): Promise<CoreStatus> {
+    const mode = this.tunMode;
+    this.tunMode = 'none';
+
+    if (mode === 'helper' && this.helperAuth) {
+      const auth = this.helperAuth;
+      try {
+        await this.requestTunHelper(auth, 'POST', '/stop', {}, 6000);
+      } catch (error) {
+        this.appendLog('tun-core', 'warn', `通知 TUN 助手退出失败: ${errorMessage(error)}`);
+      }
+      await this.waitForHelperExit(auth, 6000);
+      this.appendLog('tun-core', 'info', 'TUN 助手已停止');
+    } else if (mode === 'direct' && this.directTunChild) {
+      const child = this.directTunChild;
+      this.directTunChild = undefined;
+      await terminateChild(child);
+      this.appendLog('tun-core', 'info', 'TUN 内核已停止');
+    }
+
+    this.helperAuth = undefined;
+    this.stopLogTail();
+    this.status.tunRunning = false;
+    this.status.tunElevated = false;
+
+    for (const stale of [this.statusFile, this.sessionFile]) {
+      try {
+        fs.rmSync(stale, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+
+    this.emitStatus();
+    return this.getStatus();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Elevation
+  // ---------------------------------------------------------------------------
+
+  async checkIsAdmin(): Promise<boolean> {
+    if (process.platform !== 'win32') {
+      const getuid = (process as unknown as { getuid?: () => number }).getuid;
+      const isRoot = typeof getuid === 'function' && getuid.call(process) === 0;
+      this.adminCache = isRoot;
+      return isRoot;
+    }
+
+    if (this.adminCache !== undefined) return this.adminCache;
+
+    const script =
+      '([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent())' +
+      '.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)';
+
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+        15000
+      );
+      const isAdmin = /true/i.test(stdout.trim());
+      this.adminCache = isAdmin;
+      this.status.isProcessAdmin = isAdmin;
+      return isAdmin;
+    } catch (error) {
+      this.appendLog('app', 'warn', `检测管理员权限失败: ${errorMessage(error)}`);
+      this.adminCache = false;
+      this.status.isProcessAdmin = false;
+      return false;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internals: TUN launch paths
+  // ---------------------------------------------------------------------------
+
+  private async startDirectTun(): Promise<void> {
+    const child = this.spawnCore(['run', '-c', this.tunConfigPath], 'tun-core');
+    this.directTunChild = child;
+    this.tunMode = 'direct';
+    this.status.tunRunning = true;
+    this.status.tunElevated = true;
+    this.emitStatus();
+
+    child.once('error', (error) => {
+      if (this.directTunChild !== child) return;
+      this.status.tunError = errorMessage(error);
+      this.appendLog('tun-core', 'error', `TUN 内核启动失败: ${errorMessage(error)}`);
+    });
+
+    child.once('exit', (code, signal) => {
+      if (this.directTunChild !== child) return;
+      this.directTunChild = undefined;
+      this.tunMode = 'none';
+      this.status.tunRunning = false;
+      this.status.tunElevated = false;
+      if (!this.shuttingDown && code !== 0 && code !== null) {
+        this.status.tunError = `TUN 内核退出 (code=${code}${signal ? `, signal=${signal}` : ''})`;
+        this.appendLog('tun-core', 'error', this.status.tunError);
+      } else {
+        this.appendLog('tun-core', 'info', `TUN 内核已退出 (code=${code ?? 'null'})`);
+      }
+      this.emitStatus();
+    });
+
+    await delay(1200);
+    if (child.exitCode !== null) {
+      this.status.tunRunning = false;
+      this.status.tunElevated = false;
+      this.tunMode = 'none';
+      const detail = this.status.tunError ?? `TUN 内核退出 (code=${child.exitCode})`;
+      this.status.tunError = detail;
+      this.emitStatus();
+      throw new Error(detail);
+    }
+  }
+
+  private async startElevatedTun(): Promise<void> {
+    const helperPath = path.join(this.scriptsDir, 'tun-helper.cjs');
+    if (!fs.existsSync(helperPath)) {
+      throw new Error(
+        `未找到 TUN 助手脚本 ${helperPath}；请确认 scripts/tun-helper.cjs 已随应用打包`
+      );
+    }
+
+    const token = crypto.randomBytes(32).toString('hex');
+    const session = {
+      token,
+      parentPid: process.pid,
+      singboxPath: this.singboxPath,
+      configPath: this.tunConfigPath,
+      logPath: this.tunLogPath,
+      statusFile: this.statusFile,
+    };
+
+    // Clear leftovers before the helper starts publishing.
+    for (const stale of [this.statusFile, this.tunLogPath]) {
+      try {
+        fs.rmSync(stale, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+    this.logTailOffset = 0;
+    writeJsonAtomic(this.sessionFile, session);
+
+    await this.launchElevatedHelper(helperPath, this.sessionFile);
+
+    let payload: TunStatusFilePayload;
+    try {
+      payload = await this.waitForTunStatusFile(this.tunStartTimeoutMs);
+    } catch (error) {
+      try {
+        fs.rmSync(this.sessionFile, { force: true });
+      } catch {
+        // ignore
+      }
+      const detail = errorMessage(error);
+      this.status.tunError = detail;
+      this.status.tunRunning = false;
+      this.emitStatus();
+      throw new Error(`TUN 助手启动失败: ${detail}`);
+    }
+
+    const port = payload.port as number;
+    const auth: TunHelperAuth = { port, token };
+
+    try {
+      await this.requestTunHelper(auth, 'GET', '/status', undefined, 8000);
+    } catch (error) {
+      const detail = errorMessage(error);
+      try {
+        await this.requestTunHelper(auth, 'POST', '/stop', {}, 3000);
+      } catch {
+        // ignore
+      }
+      try {
+        fs.rmSync(this.sessionFile, { force: true });
+      } catch {
+        // ignore
+      }
+      this.status.tunError = detail;
+      this.status.tunRunning = false;
+      this.emitStatus();
+      throw new Error(`TUN 助手状态检查失败: ${detail}`);
+    }
+
+    this.helperAuth = auth;
+    this.tunMode = 'helper';
+    this.status.tunRunning = true;
+    this.status.tunElevated = true;
+    this.status.tunError = undefined;
+    this.appendLog('tun-core', 'info', `TUN 助手已接管 (pid=${payload.pid ?? 'unknown'}, port=${port})`);
+    this.startLogTail();
+    this.emitStatus();
+  }
+
+  private async launchElevatedHelper(helperPath: string, sessionPath: string): Promise<void> {
+    const nodeExe = await this.findNodeExe();
+    const script = nodeExe
+      ? this.buildNodeLauncherScript(nodeExe, helperPath, sessionPath)
+      : this.buildCmdLauncherScript(helperPath, sessionPath);
+
+    writeFileAtomic(this.launcherPs1Path, script);
+    try {
+      await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', this.launcherPs1Path],
+        120000
+      );
+    } catch (error) {
+      const enriched = error as Error & { stderr?: string };
+      const detail = (enriched.stderr && enriched.stderr.trim()) || errorMessage(error);
+      throw new Error(`无法启动提权进程（可能取消了 UAC 授权）: ${detail}`);
+    }
+  }
+
+  private async findNodeExe(): Promise<string | null> {
+    const candidates: string[] = [];
+
+    try {
+      const { stdout } = await execFileAsync('where.exe', ['node.exe'], 8000);
+      for (const line of stdout.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed && /node\.exe$/i.test(trimmed)) candidates.push(trimmed);
+      }
+    } catch {
+      // where.exe failed; fall back to well-known install locations
+    }
+
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    candidates.push(path.join(programFiles, 'nodejs', 'node.exe'));
+    candidates.push(path.join(programFilesX86, 'nodejs', 'node.exe'));
+    if (process.env.LOCALAPPDATA) {
+      candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'nodejs', 'node.exe'));
+    }
+
+    for (const candidate of candidates) {
+      try {
+        if (fs.statSync(candidate).isFile()) return candidate;
+      } catch {
+        // keep looking
+      }
+    }
+    return null;
+  }
+
+  private static psQuote(value: string): string {
+    return `'${value.replace(/'/g, "''")}'`;
+  }
+
+  /** Prefer a real node.exe so no env juggling is needed inside the elevated process. */
+  private buildNodeLauncherScript(nodeExe: string, helperPath: string, sessionPath: string): string {
+    const quote = SingboxManager.psQuote;
+    const argList = `${quote(`"${helperPath}"`)}, ${quote(`"${sessionPath}"`)}`;
+    return [
+      '$ErrorActionPreference = "Stop"',
+      `Start-Process -FilePath ${quote(nodeExe)} -ArgumentList ${argList} -Verb RunAs -WindowStyle Hidden`,
+      '',
+    ].join('\r\n');
+  }
+
+  /**
+   * Fallback when node.exe is missing: Start-Process cannot inject env vars, so a tiny
+   * .bat wrapper sets ELECTRON_RUN_AS_NODE=1 and re-executes the Electron binary as node.
+   */
+  private buildCmdLauncherScript(helperPath: string, sessionPath: string): string {
+    const quote = SingboxManager.psQuote;
+    const batLines = [
+      '@echo off',
+      'set ELECTRON_RUN_AS_NODE=1',
+      `"${process.execPath}" "${helperPath}" "${sessionPath}"`,
+      '',
+    ];
+    writeFileAtomic(this.launcherBatPath, batLines.join('\r\n'));
+
+    return [
+      '$ErrorActionPreference = "Stop"',
+      `Start-Process -FilePath $env:ComSpec -ArgumentList '/d', '/c', ${quote(`"${this.launcherBatPath}"`)} -Verb RunAs -WindowStyle Hidden`,
+      '',
+    ].join('\r\n');
+  }
+
+  private async waitForTunStatusFile(timeoutMs: number): Promise<TunStatusFilePayload> {
+    const deadline = Date.now() + timeoutMs;
+    let lastDetail = '';
+
+    while (Date.now() < deadline) {
+      if (fs.existsSync(this.statusFile)) {
+        const raw = fs.readFileSync(this.statusFile, 'utf8').trim();
+        if (raw) {
+          let parsed: TunStatusFilePayload;
+          try {
+            parsed = JSON.parse(raw) as TunStatusFilePayload;
+          } catch {
+            // The helper may be mid-write; retry on the next tick.
+            parsed = {};
+          }
+          if (typeof parsed.error === 'string' && parsed.error) {
+            lastDetail = parsed.error;
+            throw new Error(lastDetail);
+          }
+          if (typeof parsed.port === 'number' && parsed.port > 0) {
+            return parsed;
+          }
+        }
+      }
+      await delay(200);
+    }
+
+    const sessionExists = fs.existsSync(this.sessionFile);
+    throw new Error(
+      lastDetail ||
+        `等待 TUN 助手状态文件超时 (${timeoutMs}ms)` +
+          (sessionExists ? '，提权进程可能未能启动' : '')
+    );
+  }
+
+  private async waitForHelperExit(auth: TunHelperAuth, timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        await this.requestTunHelper(auth, 'GET', '/status', undefined, 1000);
+      } catch {
+        return; // connection refused -> helper is gone
+      }
+      await delay(200);
+    }
+  }
+
+  private requestTunHelper<T = unknown>(
+    auth: TunHelperAuth,
+    method: 'GET' | 'POST',
+    pathname: string,
+    body?: unknown,
+    timeoutMs = 8000
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), 'utf8');
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+
+      const finish = (run: () => void): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        run();
+      };
+
+      const headers: Record<string, string> = {
+        'X-Tun-Token': auth.token,
+        Accept: 'application/json',
+      };
+      if (payload) {
+        headers['Content-Type'] = 'application/json';
+        headers['Content-Length'] = String(payload.length);
+      }
+
+      const request = http.request(
+        {
+          host: '127.0.0.1',
+          port: auth.port,
+          path: pathname,
+          method,
+          timeout: timeoutMs,
+          headers,
+        },
+        (response) => {
+          const chunks: Buffer[] = [];
+          response.on('data', (chunk: Buffer) => chunks.push(chunk));
+          response.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8').trim();
+            const statusCode = response.statusCode ?? 0;
+            if (statusCode >= 400) {
+              finish(() =>
+                reject(new Error(`TUN 助手 ${pathname} 返回 HTTP ${statusCode}: ${text.slice(0, 200)}`))
+              );
+              return;
+            }
+            if (!text) {
+              finish(() => resolve(undefined as T));
+              return;
+            }
+            try {
+              finish(() => resolve(JSON.parse(text) as T));
+            } catch {
+              finish(() => resolve(text as unknown as T));
+            }
+          });
+          response.on('error', (error) => finish(() => reject(error)));
+        }
+      );
+
+      request.on('error', (error) => finish(() => reject(error)));
+      request.on('timeout', () => request.destroy(new Error(`TUN 助手请求超时 (${pathname})`)));
+
+      timer = setTimeout(() => {
+        request.destroy(new Error(`TUN 助手请求超时 (${pathname})`));
+      }, timeoutMs + 500);
+      timer.unref?.();
+
+      if (payload) request.write(payload);
+      request.end();
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internals: processes, configs, logs
+  // ---------------------------------------------------------------------------
+
+  private ensureSingbox(): void {
+    if (!fs.existsSync(this.singboxPath)) {
+      this.status.singboxAvailable = false;
+      this.emitStatus();
+      throw new Error(`sing-box 不存在: ${this.singboxPath}（请执行 npm run download:singbox）`);
+    }
+    this.status.singboxAvailable = true;
+  }
+
+  private async validateConfig(configPath: string): Promise<void> {
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        this.singboxPath,
+        ['check', '-c', configPath],
+        CONFIG_CHECK_TIMEOUT_MS
+      );
+      const output = `${stdout}\n${stderr}`.trim();
+      if (output) this.appendLog('app', 'info', `sing-box check: ${output.split(/\r?\n/)[0]}`);
+      this.appendLog('app', 'info', `配置校验通过: ${path.basename(configPath)}`);
+    } catch (error) {
+      const enriched = error as Error & { stdout?: string; stderr?: string };
+      const detail = [enriched.stderr, enriched.stdout, errorMessage(error)]
+        .filter((part): part is string => Boolean(part && String(part).trim()))
+        .map((part) => String(part).trim())
+        .join(' | ');
+      this.appendLog('app', 'error', `配置校验失败: ${detail}`);
+      throw new Error(`sing-box 配置校验失败: ${detail}`);
+    }
+  }
+
+  private spawnCore(args: string[], source: LogEntry['source']): ChildProcess {
+    this.appendLog(source, 'info', `启动: ${path.basename(this.singboxPath)} ${args.join(' ')}`);
+    const child = spawn(this.singboxPath, args, {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: process.env,
+    });
+
+    attachLineReader(child.stdout, (line) => {
+      this.appendLog(source, classifyLogLine(line), line);
+    });
+    attachLineReader(child.stderr, (line) => {
+      this.appendLog(source, classifyLogLine(line), line);
+    });
+
+    return child;
+  }
+
+  private async waitForPorts(ports: number[], timeoutMs: number, child?: ChildProcess): Promise<void> {
+    const unique = [...new Set(ports.filter((port) => Number.isInteger(port) && port > 0 && port < 65536))];
+    if (unique.length === 0) {
+      await delay(300);
+      return;
+    }
+
+    // For large subscriptions (e.g. 120+ nodes), probing every port sequentially can
+    // exceed the timeout. Check representative ports (first, middle, last) in parallel.
+    const sample = unique.length <= 8
+      ? unique
+      : [...new Set([unique[0], unique[1], unique[Math.floor(unique.length / 2)], unique[unique.length - 1]])];
+
+    const deadline = Date.now() + timeoutMs;
+    const pending = new Set(sample);
+
+    while (pending.size > 0) {
+      if (child && (this.browserChild !== child || child.exitCode !== null)) {
+        throw new Error('浏览器内核启动过程中意外退出');
+      }
+      const checking = [...pending];
+      const results = await Promise.all(checking.map((port) => isPortOpen(port)));
+      checking.forEach((port, idx) => {
+        if (results[idx]) pending.delete(port);
+      });
+      if (pending.size === 0) return;
+      if (Date.now() >= deadline) {
+        throw new Error(`本地代理端口未监听: ${[...pending].join(', ')}`);
+      }
+      await delay(120);
+    }
+  }
+
+  private startLogTail(): void {
+    this.stopLogTail();
+    this.drainTunLog();
+    const timer = setInterval(() => this.drainTunLog(), 500);
+    timer.unref?.();
+    this.logTailTimer = timer;
+  }
+
+  private stopLogTail(): void {
+    if (this.logTailTimer) {
+      clearInterval(this.logTailTimer);
+      this.logTailTimer = undefined;
+    }
+  }
+
+  /** The elevated helper owns the log file; mirror new lines into the app log ring buffer. */
+  private drainTunLog(): void {
+    try {
+      if (!fs.existsSync(this.tunLogPath)) return;
+      const stat = fs.statSync(this.tunLogPath);
+      if (stat.size < this.logTailOffset) this.logTailOffset = 0;
+      if (stat.size <= this.logTailOffset) return;
+
+      const length = stat.size - this.logTailOffset;
+      const buffer = Buffer.alloc(length);
+      const fd = fs.openSync(this.tunLogPath, 'r');
+      try {
+        fs.readSync(fd, buffer, 0, length, this.logTailOffset);
+      } finally {
+        fs.closeSync(fd);
+      }
+      this.logTailOffset = stat.size;
+
+      for (const line of buffer.toString('utf8').split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed) this.appendLog('tun-core', classifyLogLine(trimmed), trimmed);
+      }
+    } catch {
+      // log tailing is best effort
+    }
+  }
+
+  private appendLog(source: LogEntry['source'], level: LogEntry['level'], message: string): void {
+    const entry: LogEntry = {
+      id: this.nextLogId,
+      timestamp: new Date().toISOString(),
+      source,
+      level,
+      message,
+    };
+    this.nextLogId += 1;
+
+    this.logs.push(entry);
+    if (this.logs.length > MAX_LOG_ENTRIES) {
+      this.logs.splice(0, this.logs.length - MAX_LOG_ENTRIES);
+    }
+
+    try {
+      this.onLogCallback?.(entry);
+    } catch {
+      // a broken listener must never break core management
+    }
+  }
+
+  private emitStatus(): void {
+    try {
+      this.onStatusChangeCallback?.(this.getStatus());
+    } catch {
+      // a broken listener must never break core management
+    }
+  }
+}
+
+export default SingboxManager;

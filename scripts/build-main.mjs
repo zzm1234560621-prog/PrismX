@@ -1,0 +1,31 @@
+import * as esbuild from 'esbuild';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const root = process.cwd();
+fs.mkdirSync(path.join(root, 'dist/main'), { recursive: true });
+fs.mkdirSync(path.join(root, 'dist/preload'), { recursive: true });
+
+await esbuild.build({
+  entryPoints: [path.join(root, 'src/main/index.ts')],
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  target: 'node22',
+  outfile: path.join(root, 'dist/main/index.cjs'),
+  external: ['electron'],
+  sourcemap: false,
+});
+
+await esbuild.build({
+  entryPoints: [path.join(root, 'src/preload/index.ts')],
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  target: 'node22',
+  outfile: path.join(root, 'dist/preload/index.cjs'),
+  external: ['electron'],
+  sourcemap: false,
+});
+
+console.log('Built main and preload bundles.');
