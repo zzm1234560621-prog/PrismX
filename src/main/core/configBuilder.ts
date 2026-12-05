@@ -96,8 +96,8 @@ export interface SingboxConfig {
   [key: string]: unknown;
 }
 
-function buildLogConfig(): SingboxLogConfig {
-  return { level: 'info', timestamp: true };
+function buildLogConfig(level: SingboxLogLevel = 'info'): SingboxLogConfig {
+  return { level, timestamp: true };
 }
 
 /** Clone a parsed outbound/endpoint and force the deterministic per-node tag. */
@@ -130,6 +130,17 @@ function targetNodeIdOf(rule: AppRouteRule): string {
   return typeof rule.targetNodeId === 'string' ? rule.targetNodeId : '';
 }
 
+/**
+ * sing-box evaluates `route.rules` (and `dns.rules`) in order and stops at the
+ * first match. A broad `process_name` rule therefore has to come *after* the
+ * precise `process_path` rules, otherwise one "Antigravity.exe"-style rule
+ * swallows every instance of an executable that exists in several install
+ * locations (e.g. one copy per Windows user profile).
+ */
+function matchSpecificity(rule: AppRouteRule): number {
+  return rule.matchType === 'process_path' ? 0 : 1;
+}
+
 function ruleMatch(rule: AppRouteRule): RouteRuleConfig {
   const raw = (rule.matchValue ?? '').trim();
   if (rule.matchType === 'process_name') {
@@ -137,7 +148,14 @@ function ruleMatch(rule: AppRouteRule): RouteRuleConfig {
     const values = lower && lower !== raw ? [raw, lower] : [raw];
     return { process_name: values };
   }
-  return { [rule.matchType]: [raw] };
+  // Windows paths are case-insensitive for the OS, but sing-box compares the
+  // resolved image path literally (verified on 1.14.7: an upper-cased path never
+  // matches). Emit a lower-cased alias so hand-typed paths keep working.
+  const lowerPath = raw.toLowerCase();
+  const pathValues = process.platform === 'win32' && lowerPath && lowerPath !== raw
+    ? [raw, lowerPath]
+    : [raw];
+  return { [rule.matchType]: pathValues };
 }
 
 /**
@@ -193,7 +211,11 @@ export function buildTunConfig(
 ): SingboxConfig {
   const safeNodes = Array.isArray(nodes) ? nodes : [];
   const safeRules = Array.isArray(rules) ? rules : [];
-  const enabledRules = safeRules.filter((rule) => rule && rule.enabled);
+  // Precise per-install rules first (see `matchSpecificity`); Array#sort is stable,
+  // so rules of the same kind keep the order the user configured them in.
+  const enabledRules = safeRules
+    .filter((rule) => rule && rule.enabled)
+    .sort((a, b) => matchSpecificity(a) - matchSpecificity(b));
 
   const referenced: ProxyNode[] = [];
   const referencedIds = new Set<string>();
@@ -303,7 +325,10 @@ export function buildTunConfig(
   }
 
   return {
-    log: buildLogConfig(),
+    // The TUN log is written to disk by the elevated helper and every re-captured
+    // connection used to emit several lines at `info` (a busy browser core can
+    // produce tens of MB per hour), so keep the file at `warn`.
+    log: buildLogConfig('warn'),
     dns,
     inbounds,
     ...(endpoints.length > 0 ? { endpoints } : {}),
