@@ -1999,3 +1999,207 @@ describe('StateStore AI defaults, task session aggregation & debounced flush', (
     }
   });
 });
+
+async function getFreeTcpPort(): Promise<number> {
+  return await new Promise<number>((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address() as net.AddressInfo;
+      const port = addr.port;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+function runExeAsync(exePath: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(exePath, args, { windowsHide: true });
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', (d) => {
+      stdout += String(d);
+    });
+    child.stderr?.on('data', (d) => {
+      stderr += String(d);
+    });
+    child.once('error', reject);
+    child.once('exit', (code) => {
+      resolve({ code: code ?? -1, stdout: stdout.trim(), stderr: stderr.trim() });
+    });
+  });
+}
+
+describe(
+  'Per-application process routing & isolation (real sing-box run)',
+  {
+    skip:
+      SINGBOX_AVAILABLE && process.platform === 'win32'
+        ? false
+        : 'Requires Windows and sing-box.exe',
+  },
+  () => {
+    test(
+      'routes matched apps to distinct exits while keeping unmatched & other-path apps direct',
+      { timeout: TEST_TIMEOUT_MS },
+      async () => {
+        const workDir = tempDir('mrb-perapp-');
+        let proxyA: LocalProxy | undefined;
+        let proxyB: LocalProxy | undefined;
+        let echo: EchoServer | undefined;
+        let child: ChildProcess | undefined;
+
+        try {
+          proxyA = await startHeaderProxy('Exit-A');
+          proxyB = await startHeaderProxy('Exit-B');
+          echo = await startEchoServer();
+
+          const imported = parseProxyInput(
+            `http://127.0.0.1:${proxyA.port}#Node-A\nhttp://127.0.0.1:${proxyB.port}#Node-B`
+          );
+          assert.equal(imported.nodes.length, 2);
+          const [nodeA, nodeB] = imported.nodes;
+
+          const dirA = path.join(workDir, 'dir-a');
+          const dirB = path.join(workDir, 'dir-b');
+          const dirC = path.join(workDir, 'dir-c');
+          const dirD = path.join(workDir, 'dir-d');
+          for (const d of [dirA, dirB, dirC, dirD]) fs.mkdirSync(d, { recursive: true });
+
+          const exeA = path.join(dirA, 'prismx-app-a.exe');
+          const exeB = path.join(dirB, 'prismx-app-b.exe');
+          const exeOther = path.join(dirC, 'prismx-other.exe');
+          const exeAOtherFolder = path.join(dirD, 'prismx-app-a.exe');
+
+          const sysCurl = path.join(process.env['SystemRoot'] || 'C:\\Windows', 'System32', 'curl.exe');
+          const useCurl = fs.existsSync(sysCurl);
+          const sourceExe = useCurl ? sysCurl : process.execPath;
+          for (const target of [exeA, exeB, exeOther, exeAOtherFolder]) {
+            fs.copyFileSync(sourceExe, target);
+          }
+
+          const rules: AppRouteRule[] = [
+            {
+              id: 'rule-b-name',
+              enabled: true,
+              label: 'App-B by name',
+              matchType: 'process_name',
+              matchValue: 'prismx-app-b.exe',
+              targetNodeId: nodeB.id,
+            },
+            {
+              id: 'rule-a-path',
+              enabled: true,
+              label: 'App-A by exact path',
+              matchType: 'process_path',
+              matchValue: exeA,
+              targetNodeId: nodeA.id,
+            },
+          ];
+
+          const tunCfg = buildTunConfig(imported.nodes, rules, {
+            enabled: true,
+            defaultOutbound: 'direct',
+            strictRoute: false,
+            stack: 'gvisor',
+          });
+
+          // 1. Validate unmodified TUN config with real sing-box check
+          assertCheckOk(runSingboxCheck(tunCfg, 'per-app-tun'), 'per-app TUN config');
+          assert.equal(tunCfg.inbounds[0].type, 'tun');
+          assert.equal(tunCfg.inbounds[0].interface_name, 'PrismXTUN');
+          assert.equal(tunCfg.inbounds[0].stack, 'gvisor');
+          assert.equal(tunCfg.inbounds[0].mtu, 1500);
+          assert.equal(tunCfg.route.final, 'direct');
+          assert.equal(tunCfg.dns.final, 'local-dns');
+          assert.ok(tunCfg.dns.rules?.some((r) => Array.isArray((r as Record<string, unknown>)['process_name']) && ((r as Record<string, unknown>)['process_name'] as string[]).includes('sing-box.exe') && r.server === 'local-dns'));
+          assert.ok(tunCfg.route.rules.some((r) => r.ip_is_private === true && r.outbound === 'direct'));
+          assert.ok(tunCfg.route.rules.some((r) => Array.isArray((r as Record<string, unknown>)['process_name']) && ((r as Record<string, unknown>)['process_name'] as string[]).includes('sing-box.exe') && r.outbound === 'direct'));
+
+          const pathRuleIdx = tunCfg.route.rules.findIndex((r) => Array.isArray((r as Record<string, unknown>)['process_path']));
+          const nameRuleIdx = tunCfg.route.rules.findIndex(
+            (r) =>
+              Array.isArray((r as Record<string, unknown>)['process_name']) &&
+              ((r as Record<string, unknown>)['process_name'] as string[]).includes('prismx-app-b.exe')
+          );
+          assert.ok(pathRuleIdx >= 0 && nameRuleIdx > pathRuleIdx, 'process_path rule must precede process_name rule');
+
+          // 2. Run real sing-box.exe with the exact route.rules + outbounds from buildTunConfig
+          //    via a shared local mixed inbound (replacing only TUN inbound and ip_is_private so localhost echo works without UAC).
+          const sharedPort = await getFreeTcpPort();
+          const simCfg = {
+            ...tunCfg,
+            inbounds: [
+              {
+                type: 'mixed',
+                tag: 'shared-app-sim',
+                listen: '127.0.0.1',
+                listen_port: sharedPort,
+              },
+            ],
+            route: {
+              ...tunCfg.route,
+              rules: tunCfg.route.rules.filter((r) => r.ip_is_private !== true && r.protocol !== 'dns'),
+            },
+          };
+
+          const simConfigPath = path.join(workDir, 'perapp-sim.json');
+          fs.writeFileSync(simConfigPath, stringifySingboxConfig(simCfg), 'utf8');
+          assertCheckOk(runSingboxCheck(simCfg, 'per-app-sim'), 'per-app shared simulation config');
+
+          child = spawn(SINGBOX_BIN, ['run', '-c', simConfigPath], {
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          await Promise.race([
+            waitForPort(sharedPort),
+            new Promise<void>((_resolve, reject) => {
+              child?.once('error', reject);
+              child?.once('exit', (code, signal) => {
+                reject(new Error(`sing-box exited early (code=${code}, signal=${signal})`));
+              });
+            }),
+          ]);
+
+          const runArgs = useCurl
+            ? ['-s', '--noproxy', '', '-x', `http://127.0.0.1:${sharedPort}`, `http://127.0.0.1:${echo.port}/`]
+            : [
+                '-e',
+                `const http=require('http');http.get({host:'127.0.0.1',port:${sharedPort},path:'http://127.0.0.1:${echo.port}/',headers:{host:'127.0.0.1:${echo.port}',connection:'close'},agent:false},r=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>{process.stdout.write(b);})}).on('error',e=>{console.error(e);process.exit(1);});`,
+              ];
+
+          const [resA, resB, resOther, resAOtherFolder] = await Promise.all([
+            runExeAsync(exeA, runArgs),
+            runExeAsync(exeB, runArgs),
+            runExeAsync(exeOther, runArgs),
+            runExeAsync(exeAOtherFolder, runArgs),
+          ]);
+
+          assert.equal(resA.code, 0, `exeA failed: ${resA.stderr}`);
+          assert.equal(resB.code, 0, `exeB failed: ${resB.stderr}`);
+          assert.equal(resOther.code, 0, `exeOther failed: ${resOther.stderr}`);
+          assert.equal(resAOtherFolder.code, 0, `exeAOtherFolder failed: ${resAOtherFolder.stderr}`);
+
+          assert.equal(resA.stdout, 'Exit-A', 'App-A (matched by process_path) must exit via Node-A');
+          assert.equal(resB.stdout, 'Exit-B', 'App-B (matched by process_name) must exit via Node-B');
+          assert.equal(resOther.stdout, 'none', 'Unmatched app must stay direct without proxy header');
+          assert.equal(
+            resAOtherFolder.stdout,
+            'none',
+            'Same exe filename in another folder must NOT be hijacked by process_path rule'
+          );
+        } finally {
+          killChild(child);
+          await Promise.all([closeServer(proxyA?.server), closeServer(proxyB?.server), closeServer(echo?.server)]);
+          if (child && child.exitCode === null) {
+            await Promise.race([
+              once(child, 'exit').then(() => undefined),
+              new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
+            ]);
+          }
+          safeRemove(workDir);
+        }
+      }
+    );
+  }
+);
