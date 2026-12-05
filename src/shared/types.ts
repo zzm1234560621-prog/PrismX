@@ -310,10 +310,19 @@ export interface FindResultPayload {
   finalUpdate: boolean;
 }
 
+export type TunStack = 'gvisor' | 'mixed' | 'system';
+
 export interface TunSettings {
   enabled: boolean;
   defaultOutbound: string; // 'direct' | nodeId
   strictRoute: boolean;
+  stack?: TunStack;
+}
+
+export interface SystemProxyStatus {
+  enabled: boolean;
+  server: string;
+  disabledByApp: boolean;
 }
 
 export interface CoreStatus {
@@ -484,6 +493,9 @@ export interface ElectronAPI {
   startTun: () => Promise<CoreStatus>;
   stopTun: () => Promise<CoreStatus>;
   reloadTun: () => Promise<CoreStatus>;
+  getSystemProxyStatus: () => Promise<SystemProxyStatus>;
+  disableSystemProxy: () => Promise<SystemProxyStatus>;
+  restoreSystemProxy: () => Promise<SystemProxyStatus>;
 
   // Window controls (frameless Edge/Chrome title bar)
   createNewWindow: (options?: { url?: string; nodeId?: string; incognito?: boolean }) => Promise<void>;

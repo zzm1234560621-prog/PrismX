@@ -137,6 +137,9 @@ const api: ElectronAPI = {
   startTun: () => ipcRenderer.invoke('tun:start'),
   stopTun: () => ipcRenderer.invoke('tun:stop'),
   reloadTun: () => ipcRenderer.invoke('tun:reload'),
+  getSystemProxyStatus: () => ipcRenderer.invoke('systemProxy:status'),
+  disableSystemProxy: () => ipcRenderer.invoke('systemProxy:disable'),
+  restoreSystemProxy: () => ipcRenderer.invoke('systemProxy:restore'),
 
   // Window controls
   createNewWindow: (options?: { url?: string; nodeId?: string; incognito?: boolean }) =>

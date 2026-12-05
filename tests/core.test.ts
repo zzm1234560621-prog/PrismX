@@ -770,9 +770,14 @@ describe(
       assert.equal(tunInbound.interface_name, TUN_INTERFACE_NAME);
       assert.deepEqual(tunInbound.address, [TUN_GATEWAY_ADDRESS]);
       assert.equal(tunInbound.mtu, TUN_MTU);
+      assert.equal(TUN_MTU, 1500);
       assert.equal(tunInbound.auto_route, true);
       assert.equal(tunInbound.strict_route, true);
-      assert.equal(tunInbound.stack, 'system');
+      assert.equal(tunInbound.stack, 'gvisor');
+
+      const mixedConfig = buildTunConfig(nodes, rules, { ...tunSettings, stack: 'mixed' });
+      const mixedInbound = mixedConfig.inbounds.find((entry) => entry.tag === TUN_INBOUND_TAG);
+      assert.equal(mixedInbound?.stack, 'mixed');
 
       // Referenced nodes only: vmess (default + rule), vless (rule) and the extra
       // node (enabled rule). Trojan is referenced solely by the *disabled* rule,
@@ -798,7 +803,11 @@ describe(
       assert.ok(config.dns.rules);
       assert.deepEqual(
         config.dns.rules.map((rule) => rule.server),
-        [`dns-${vmess.id}`, `dns-${vless.id}`, 'local-dns', `dns-${unused.id}`]
+        ['local-dns', `dns-${vmess.id}`, `dns-${vless.id}`, 'local-dns', `dns-${unused.id}`]
+      );
+      assert.ok(
+        Array.isArray(config.dns.rules[0]?.process_name) &&
+          (config.dns.rules[0].process_name as string[]).includes('sing-box.exe')
       );
       assert.equal(config.dns.final, `dns-${vmess.id}`);
 

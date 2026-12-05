@@ -51,6 +51,11 @@ import { HOME_URL, TabManager } from './browser/tabManager';
 import type { DetachedTab } from './browser/tabManager';
 import { lookupNodeExitIp, testProxyNode, testProxyNodes } from './core/nodeTester';
 import { SingboxManager } from './core/singboxManager';
+import {
+  disableSystemProxy,
+  getSystemProxyStatus,
+  restoreSystemProxy,
+} from './core/systemProxy';
 import { parseProxyInput } from './parsers/proxyParser';
 import { createDefaultAiSettings, StateStore } from './storage/store';
 import { listRunningProcesses, scanInstalledApps } from './system/processScanner';
@@ -1973,6 +1978,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('tun:stop', async () => {
     store.setTunSettings({ enabled: false });
     const status = await singbox.stopTun();
+    await restoreSystemProxy().catch(() => {});
     broadcastState();
     return status;
   });
@@ -1986,6 +1992,10 @@ function registerIpcHandlers(): void {
     broadcastState();
     return status;
   });
+
+  ipcMain.handle('systemProxy:status', () => getSystemProxyStatus());
+  ipcMain.handle('systemProxy:disable', () => disableSystemProxy());
+  ipcMain.handle('systemProxy:restore', () => restoreSystemProxy());
 
   // Frameless Edge/Chrome window controls (scoped per window + new window)
   ipcMain.handle(
@@ -2527,6 +2537,7 @@ app.on('before-quit', (event) => {
       windows.clear();
       await agentServer?.stop();
       await singbox?.shutdown();
+      await restoreSystemProxy().catch(() => {});
     } catch {
       // ignore
     } finally {

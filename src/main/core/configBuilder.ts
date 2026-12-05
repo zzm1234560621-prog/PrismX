@@ -17,7 +17,8 @@ export const DIRECT_OUTBOUND_TAG = 'direct';
 export const TUN_INBOUND_TAG = 'tun-in';
 export const TUN_INTERFACE_NAME = 'PrismXTUN';
 export const TUN_GATEWAY_ADDRESS = '172.19.0.1/30';
-export const TUN_MTU = 9000;
+export const TUN_MTU = 1500;
+export const DEFAULT_TUN_STACK = 'gvisor' as const;
 
 export type SingboxLogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'fatal';
 
@@ -223,6 +224,10 @@ export function buildTunConfig(
     ? referenced.find((node) => node.id === defaultResolvedId) ?? null
     : null;
   const strictRoute = Boolean(tunSettings?.strictRoute);
+  const stack =
+    tunSettings?.stack === 'system' || tunSettings?.stack === 'mixed' || tunSettings?.stack === 'gvisor'
+      ? tunSettings.stack
+      : DEFAULT_TUN_STACK;
 
   // --- inbounds --------------------------------------------------------------
   const inbounds: InboundConfig[] = [
@@ -234,7 +239,7 @@ export function buildTunConfig(
       mtu: TUN_MTU,
       auto_route: true,
       strict_route: strictRoute,
-      stack: 'system',
+      stack,
     },
   ];
 
@@ -252,7 +257,10 @@ export function buildTunConfig(
     });
   }
 
-  const dnsRules: DnsRuleConfig[] = [];
+  const dnsRules: DnsRuleConfig[] = [
+    // Prevent browser-core sing-box.exe DNS queries from looping back through a proxy outbound
+    { process_name: ['sing-box.exe'], server: LOCAL_DNS_TAG },
+  ];
   for (const rule of enabledRules) {
     const targetId = targetNodeIdOf(rule);
     if (targetId === DIRECT_OUTBOUND_TAG) {

@@ -43,6 +43,7 @@ export function createDefaultTunSettings(): TunSettings {
     enabled: false,
     defaultOutbound: 'direct',
     strictRoute: false,
+    stack: 'gvisor',
   };
 }
 
@@ -178,11 +179,18 @@ function sanitizeTunSettings(value: unknown): TunSettings {
       ? value['defaultOutbound']
       : defaults.defaultOutbound;
 
+  const rawStack = value['stack'];
+  const stack: TunSettings['stack'] =
+    rawStack === 'system' || rawStack === 'mixed' || rawStack === 'gvisor'
+      ? rawStack
+      : defaults.stack;
+
   return {
     enabled: typeof value['enabled'] === 'boolean' ? value['enabled'] : defaults.enabled,
     defaultOutbound,
     strictRoute:
       typeof value['strictRoute'] === 'boolean' ? value['strictRoute'] : defaults.strictRoute,
+    stack,
   };
 }
 

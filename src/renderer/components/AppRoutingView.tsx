@@ -2,7 +2,13 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 
 import { groupNodesByCountry, makeCountryTargetId } from '../../shared/countryGroups';
-import type { AppRouteRule, AppStateSnapshot, InstalledAppInfo } from '../../shared/types';
+import type {
+  AppRouteRule,
+  AppStateSnapshot,
+  InstalledAppInfo,
+  SystemProxyStatus,
+  TunStack,
+} from '../../shared/types';
 import { api, BLOCK_NODE_ID, DIRECT_NODE_ID, MATCH_TYPE_LABELS } from '../lib/api';
 import { copyText } from '../lib/clipboard';
 import { errorMessage, outboundLabel } from '../lib/format';
@@ -56,6 +62,19 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewJson, setPreviewJson] = useState('');
 
+  // Windows system proxy conflict detection
+  const [sysProxy, setSysProxy] = useState<SystemProxyStatus | null>(null);
+  const [proxyBusy, setProxyBusy] = useState(false);
+
+  const refreshSystemProxy = useCallback(async () => {
+    try {
+      const next = await api.getSystemProxyStatus();
+      setSysProxy(next);
+    } catch {
+      // ignore on unsupported platforms
+    }
+  }, []);
+
   const loadScannedApps = useCallback(async (forceRefresh = false) => {
     setAppsLoading(true);
     setAppsError(null);
@@ -71,7 +90,8 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
 
   useEffect(() => {
     void loadScannedApps(false);
-  }, [loadScannedApps]);
+    void refreshSystemProxy();
+  }, [loadScannedApps, refreshSystemProxy]);
 
   const findRuleForApp = useCallback(
     (appItem: InstalledAppInfo): AppRouteRule | undefined => {
@@ -114,6 +134,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
             ? await api.stopTun()
             : await api.reloadTun();
       await onRefresh();
+      await refreshSystemProxy();
       if (status.tunError) {
         ui.notify(status.tunError, 'error');
       } else {
@@ -126,6 +147,34 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
       ui.notify(`TUN 操作失败：${errorMessage(err)}`, 'error');
     } finally {
       setTunBusy(false);
+    }
+  };
+
+  const handleDisableSystemProxy = async () => {
+    if (proxyBusy) return;
+    setProxyBusy(true);
+    try {
+      const next = await api.disableSystemProxy();
+      setSysProxy(next);
+      ui.notify('已临时关闭 Windows 系统代理，关闭 TUN 或退出应用时将自动恢复', 'success');
+    } catch (err) {
+      ui.notify(`关闭系统代理失败：${errorMessage(err)}`, 'error');
+    } finally {
+      setProxyBusy(false);
+    }
+  };
+
+  const handleRestoreSystemProxy = async () => {
+    if (proxyBusy) return;
+    setProxyBusy(true);
+    try {
+      const next = await api.restoreSystemProxy();
+      setSysProxy(next);
+      ui.notify('已恢复原 Windows 系统代理设置', 'info');
+    } catch (err) {
+      ui.notify(`恢复系统代理失败：${errorMessage(err)}`, 'error');
+    } finally {
+      setProxyBusy(false);
     }
   };
 
@@ -328,7 +377,57 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               />
               <span>严格路由 (Strict Route，防止少数软件绕过 TUN)</span>
             </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>TUN 协议栈：</span>
+              <select
+                className="select"
+                value={tunSettings.stack ?? 'gvisor'}
+                onChange={(e) =>
+                  void api
+                    .updateTunSettings({ stack: e.target.value as TunStack })
+                    .then(onRefresh)
+                }
+              >
+                <option value="gvisor">gVisor（推荐 · 解决 Win11 卡顿/超时）</option>
+                <option value="mixed">Mixed（混合）</option>
+                <option value="system">System（系统栈）</option>
+              </select>
+            </label>
           </div>
+
+          {sysProxy?.enabled ? (
+            <div className="inline-alert warn" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <AlertIcon size={14} />
+                检测到 Windows 系统代理已开启（{sysProxy.server || '已启用'}），这会导致遵循系统代理的软件优先走第三方代理、无法按进程分流。
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={proxyBusy}
+                onClick={() => void handleDisableSystemProxy()}
+              >
+                {proxyBusy ? <span className="spinner spinner-xs" /> : null}
+                一键临时关闭系统代理
+              </button>
+            </div>
+          ) : sysProxy?.disabledByApp ? (
+            <div className="inline-alert" style={{ justifyContent: 'space-between', flexWrap: 'wrap', background: 'var(--bg-subtle)', border: '1px solid var(--border)' }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <ShieldIcon size={14} />
+                已为你临时关闭原 Windows 系统代理，关闭 TUN 或退出 PrismX 时将自动恢复。
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={proxyBusy}
+                onClick={() => void handleRestoreSystemProxy()}
+              >
+                恢复原系统代理
+              </button>
+            </div>
+          ) : null}
 
           {coreStatus.tunError ? (
             <div className="inline-alert error">
