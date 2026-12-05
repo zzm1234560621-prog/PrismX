@@ -199,7 +199,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'browser_type',
     description:
-      'Type text into an input, textarea or contenteditable element resolved by ref, selector or visible text, optionally clearing it first and pressing Enter afterwards.',
+      'Type text into an input, textarea or contenteditable element resolved by ref or CSS selector (or the currently focused element when omitted), optionally clearing it first and pressing Enter afterwards.',
     inputSchema: objectSchema({
       tabId: tabIdProperty(false),
       ref: property('string', 'Element ref from browser_snapshot.'),

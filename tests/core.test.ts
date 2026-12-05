@@ -1900,3 +1900,102 @@ describe('CountryHealthMonitor (auto-refresh & failover)', () => {
     assert.equal(reloadSignals, 1);
   });
 });
+
+describe('StateStore AI defaults, task session aggregation & debounced flush', () => {
+  test('enables Bearer auth with generated token by default and aggregates sequential tasks', async () => {
+    const { StateStore, createDefaultAiSettings } = await import('../src/main/storage/store');
+
+    const defaults = createDefaultAiSettings();
+    assert.equal(defaults.requireAuth, true);
+    assert.match(defaults.authToken, /^[0-9a-f]{32}$/);
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-store-ai-'));
+    try {
+      const store = new StateStore(dir);
+      store.load();
+
+      const t0 = 1_700_000_000_000;
+      const first = store.upsertAiTaskSession(
+        {
+          title: '导航到示例页',
+          clientName: 'MCP-Test',
+          tabId: 'tab_a',
+          url: 'https://example.com',
+          nodeId: 'direct',
+          targets: ['direct'],
+          status: 'done',
+          startedAt: t0,
+          durationMs: 100,
+          tokensSaved: 0,
+          tokensUsed: 40,
+          steps: [{ type: 'navigate', url: 'https://example.com' }],
+          summary: '打开页面',
+        },
+        60_000,
+        'none'
+      );
+      assert.equal(first.merged, false);
+
+      const second = store.upsertAiTaskSession(
+        {
+          title: '点击按钮',
+          clientName: 'MCP-Test',
+          tabId: 'tab_a',
+          url: 'https://example.com',
+          nodeId: 'direct',
+          targets: ['direct'],
+          status: 'done',
+          startedAt: t0 + 5_000,
+          durationMs: 50,
+          tokensSaved: 300,
+          tokensUsed: 60,
+          steps: [{ type: 'click', ref: 'e1' }],
+          summary: '点击登录',
+        },
+        60_000,
+        'none'
+      );
+      assert.equal(second.merged, true);
+      assert.equal(second.task.id, first.task.id);
+      assert.equal(second.task.steps.length, 2);
+      assert.equal(second.task.tokensSaved, 300);
+      assert.equal(second.task.tokensUsed, 100);
+      assert.equal(second.task.durationMs, 5_050);
+
+      // Different tab starts a separate task record
+      const third = store.upsertAiTaskSession(
+        {
+          title: '另一标签操作',
+          clientName: 'MCP-Test',
+          tabId: 'tab_b',
+          url: 'https://example.org',
+          nodeId: 'direct',
+          targets: ['direct'],
+          status: 'done',
+          startedAt: t0 + 6_000,
+          durationMs: 40,
+          tokensSaved: 0,
+          tokensUsed: 30,
+          steps: [{ type: 'snapshot' }],
+          summary: '读取页面',
+        },
+        60_000,
+        'debounced'
+      );
+      assert.equal(third.merged, false);
+      assert.equal(store.getAiTasks().length, 2);
+
+      // schedulePersist + flush writes cleanly to disk
+      assert.equal(fs.existsSync(store.getStatePath()), false);
+      store.flush();
+      assert.equal(fs.existsSync(store.getStatePath()), true);
+
+      const reloaded = new StateStore(dir);
+      reloaded.load();
+      assert.equal(reloaded.getAiTasks().length, 2);
+      assert.equal(reloaded.getAiTasks()[1].steps.length, 2);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

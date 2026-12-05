@@ -29,6 +29,7 @@ export interface CreateTabOptions {
   nodeId?: string;
   incognito?: boolean;
   partition?: string;
+  background?: boolean;
 }
 
 export interface TabManagerCallbacks {
@@ -211,9 +212,18 @@ export class TabManager {
 
     view.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
 
-    this.activeTabId = id;
-    if (this.splitTabId === id) {
-      this.splitTabId = null;
+    // Give every WebContentsView logical viewport bounds immediately so background
+    // or parallel multi-IP tabs never stay at 0x0 before their first attachment.
+    const initialBounds = this.viewportBounds ?? { x: 0, y: 80, width: 1280, height: 800 };
+    try {
+      view.setBounds(initialBounds);
+    } catch {}
+
+    if (!options.background || !this.activeTabId) {
+      this.activeTabId = id;
+      if (this.splitTabId === id) {
+        this.splitTabId = null;
+      }
     }
     this.syncViewAttachment();
     this.emitTabs();
@@ -518,6 +528,35 @@ export class TabManager {
   getTabConsoleLogs(tabId: string): TabConsoleEntry[] {
     const found = this.tabs.get(tabId);
     return found ? [...found.consoleLogs] : [];
+  }
+
+  isTabAttachedAndVisible(tabId: string): boolean {
+    return this.browserVisible && this.attachedTabIds.has(tabId);
+  }
+
+  async withTabVisibleForCapture<T>(tabId: string, fn: () => Promise<T>): Promise<T> {
+    if (this.isTabAttachedAndVisible(tabId) || this.win.isDestroyed()) {
+      return await fn();
+    }
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.view.webContents.isDestroyed()) {
+      return await fn();
+    }
+
+    const bounds = this.viewportBounds ?? { x: 0, y: 80, width: 1280, height: 800 };
+    try {
+      this.win.contentView.addChildView(tab.view);
+      tab.view.setBounds(bounds);
+      tab.view.setVisible(true);
+      await new Promise((r) => setTimeout(r, 40));
+      return await fn();
+    } finally {
+      try {
+        tab.view.setVisible(false);
+        this.detachView(tab.view);
+      } catch {}
+      this.syncViewAttachment();
+    }
   }
 
   async waitForTabLoad(tabId: string, timeoutMs = 15000): Promise<boolean> {

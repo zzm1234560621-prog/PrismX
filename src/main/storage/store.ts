@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -53,8 +54,8 @@ export function createDefaultAiSettings(): AiAgentSettings {
   return {
     apiEnabled: true,
     apiPort: 19222,
-    requireAuth: false,
-    authToken: '',
+    requireAuth: true,
+    authToken: crypto.randomBytes(16).toString('hex'),
     cdpEnabled: true,
     cdpPort: 9222,
     highlightActions: true,
@@ -215,12 +216,16 @@ function sanitizeAiSettings(value: unknown): AiAgentSettings {
   const defaults = createDefaultAiSettings();
   if (!isRecord(value)) return defaults;
 
+  const requireAuth =
+    typeof value['requireAuth'] === 'boolean' ? value['requireAuth'] : defaults.requireAuth;
+  const rawToken = typeof value['authToken'] === 'string' ? value['authToken'].trim() : '';
+  const authToken = rawToken || (requireAuth ? crypto.randomBytes(16).toString('hex') : '');
+
   return {
     apiEnabled: typeof value['apiEnabled'] === 'boolean' ? value['apiEnabled'] : defaults.apiEnabled,
     apiPort: sanitizePort(value['apiPort'], defaults.apiPort),
-    requireAuth:
-      typeof value['requireAuth'] === 'boolean' ? value['requireAuth'] : defaults.requireAuth,
-    authToken: typeof value['authToken'] === 'string' ? value['authToken'].trim() : defaults.authToken,
+    requireAuth,
+    authToken,
     cdpEnabled: typeof value['cdpEnabled'] === 'boolean' ? value['cdpEnabled'] : defaults.cdpEnabled,
     cdpPort: sanitizePort(value['cdpPort'], defaults.cdpPort),
     highlightActions:
@@ -262,6 +267,7 @@ export class StateStore {
 
   private state: PersistedState = createDefaultState();
   private loaded = false;
+  private persistTimer: NodeJS.Timeout | null = null;
 
   constructor(userDataDir: string, options: StateStoreOptions = {}) {
     const fileName = options.fileName ?? DEFAULT_FILE_NAME;
@@ -522,6 +528,57 @@ export class StateStore {
     return this.state.aiTasks;
   }
 
+  upsertAiTaskSession(
+    task: Omit<AiTaskRecord, 'id'>,
+    sessionWindowMs = 60_000,
+    persist: 'immediate' | 'debounced' | 'none' = 'debounced'
+  ): { task: AiTaskRecord; merged: boolean } {
+    const matchIdx =
+      task.tabId && task.status === 'done'
+        ? this.state.aiTasks.findIndex((existing) => {
+            if (existing.status !== 'done') return false;
+            if (existing.clientName !== task.clientName || existing.tabId !== task.tabId) return false;
+            const lastActivityAt = existing.startedAt + existing.durationMs;
+            return task.startedAt - lastActivityAt <= sessionWindowMs && task.startedAt >= existing.startedAt;
+          })
+        : -1;
+
+    let resultTask: AiTaskRecord;
+    let merged = false;
+
+    if (matchIdx >= 0) {
+      const existing = this.state.aiTasks[matchIdx];
+      const nextSteps = [...existing.steps, ...task.steps].slice(0, 100);
+      const endAt = Math.max(existing.startedAt + existing.durationMs, task.startedAt + task.durationMs);
+      resultTask = {
+        ...existing,
+        title: `${nextSteps.length} 步操作 (${existing.clientName})`,
+        url: task.url ?? existing.url,
+        nodeId: task.nodeId ?? existing.nodeId,
+        exitIp: task.exitIp ?? existing.exitIp,
+        targets: task.targets ?? existing.targets,
+        durationMs: Math.max(0, endAt - existing.startedAt),
+        tokensSaved: existing.tokensSaved + task.tokensSaved,
+        tokensUsed: existing.tokensUsed + task.tokensUsed,
+        steps: nextSteps,
+        summary: task.summary || existing.summary,
+      };
+      const rest = this.state.aiTasks.filter((_t, i) => i !== matchIdx);
+      this.state.aiTasks = [resultTask, ...rest].slice(0, 100);
+      merged = true;
+    } else {
+      resultTask = {
+        ...task,
+        id: `task_${crypto.randomBytes(5).toString('hex')}`,
+      };
+      this.state.aiTasks = [resultTask, ...this.state.aiTasks].slice(0, 100);
+    }
+
+    if (persist === 'immediate') this.persist();
+    else if (persist === 'debounced') this.schedulePersist();
+    return { task: resultTask, merged };
+  }
+
   clearAiTasks(persist = true): void {
     this.state.aiTasks = [];
     if (persist) this.persist();
@@ -546,8 +603,34 @@ export class StateStore {
     return this.state.aiStats;
   }
 
+  schedulePersist(delayMs = 500): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+    }
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      try {
+        this.persist();
+      } catch (err) {
+        this.warn(errorMessage(err));
+      }
+    }, Math.max(50, delayMs));
+  }
+
+  flush(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+      this.persist();
+    }
+  }
+
   /** Atomically write the current in-memory state to `state.json`. */
   private persist(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
     const tmpPath = `${this.statePath}.tmp`;
     const payload = JSON.stringify(this.state, null, 2);
 

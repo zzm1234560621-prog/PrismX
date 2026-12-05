@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, screen, session, shell } from 'electron';
@@ -430,7 +431,11 @@ async function runSkillAcrossTargets(
       let summary = '';
 
       try {
-        const created = await ctx.tabManager.createTab({ nodeId: targetNodeId, url: HOME_URL });
+        const created = await ctx.tabManager.createTab({
+          nodeId: targetNodeId,
+          url: HOME_URL,
+          background: true,
+        });
         tabId = created.id;
 
         for (const step of skill.steps) {
@@ -452,6 +457,7 @@ async function runSkillAcrossTargets(
                 selector: applyTemplateVars(step.selector, mergedVars) || undefined,
                 text: applyTemplateVars(step.text, mergedVars) || undefined,
                 highlight: store.getAiSettings().highlightActions,
+                preferDomClick: !ctx.tabManager.isTabAttachedAndVisible(tabId),
               });
             } else if (step.type === 'type') {
               await performType(wc, {
@@ -755,16 +761,21 @@ function buildAgentHostAdapter(): AgentHostAdapter {
           height: size.height,
         };
       }
-      return await captureTabScreenshotBase64(wc, { ...opts, tabId });
+      return await ctx.tabManager.withTabVisibleForCapture(tabId, async () =>
+        await captureTabScreenshotBase64(wc, { ...opts, tabId })
+      );
     },
     getConsoleLogs: (tabId: string) => {
       const located = findTabContext(tabId);
       return located ? located.ctx.tabManager.getTabConsoleLogs(tabId) : [];
     },
     click: async (tabId: string, params) => {
-      const { wc, isHome } = requireTabWebContents(tabId);
+      const { ctx, wc, isHome } = requireTabWebContents(tabId);
       if (isHome) throw new Error('新标签页不支持 DOM 点击，请先导航到网页');
-      return await performClick(wc, params);
+      return await performClick(wc, {
+        ...params,
+        preferDomClick: !ctx.tabManager.isTabAttachedAndVisible(tabId),
+      });
     },
     type: async (tabId: string, params) => {
       const { wc, isHome } = requireTabWebContents(tabId);
@@ -834,27 +845,31 @@ function buildAgentHostAdapter(): AgentHostAdapter {
     getStats: () => store.getAiStats(),
     recordSnapshotUsage: (rawHtmlChars, markdownChars) => {
       const m = computeSnapshotTokenMetrics(rawHtmlChars, markdownChars);
-      store.addAiUsage({
-        totalActions: 1,
-        tokensSaved: m.tokensSaved,
-        tokensUsed: m.tokensUsed,
-        secondsSaved: 6,
-      });
+      store.addAiUsage(
+        {
+          totalActions: 1,
+          tokensSaved: m.tokensSaved,
+          tokensUsed: m.tokensUsed,
+          secondsSaved: 6,
+        },
+        false
+      );
+      store.schedulePersist(600);
       broadcastState();
     },
     recordAgentTask: (task) => {
-      const saved: AiTaskRecord = {
-        ...task,
-        id: `task_${crypto.randomBytes(5).toString('hex')}`,
-      };
-      store.addAiTask(saved);
-      store.addAiUsage({
-        totalTasks: 1,
-        totalActions: Math.max(1, saved.steps.length),
-        tokensSaved: saved.tokensSaved,
-        tokensUsed: saved.tokensUsed,
-        secondsSaved: Math.max(5, saved.steps.length * 10),
-      });
+      const { task: saved, merged } = store.upsertAiTaskSession(task, 60_000, 'none');
+      store.addAiUsage(
+        {
+          totalTasks: merged ? 0 : 1,
+          totalActions: Math.max(1, task.steps.length),
+          tokensSaved: task.tokensSaved,
+          tokensUsed: task.tokensUsed,
+          secondsSaved: Math.max(5, task.steps.length * 10),
+        },
+        false
+      );
+      store.schedulePersist(600);
       broadcastState();
       return saved;
     },
@@ -2249,10 +2264,11 @@ async function runSmokeTest(): Promise<void> {
     win2.close();
     await closedPromise;
 
-    // Verify AgentControlServer starts on ephemeral port and responds to HTTP
+    // Verify AgentControlServer starts with default Bearer auth + ephemeral port
+    const smokeAiSettings = { ...createDefaultAiSettings(), apiPort: 0 };
     const smokeAgent = new AgentControlServer({
       userDataDir: tempUserData,
-      settings: { ...createDefaultAiSettings(), apiPort: 0 },
+      settings: smokeAiSettings,
       adapter: {
         getWindows: () => [],
         listTabs: () => [],
@@ -2288,9 +2304,66 @@ async function runSmokeTest(): Promise<void> {
     });
     const agentSt = await smokeAgent.start();
     assert.equal(agentSt.running, true);
-    const healthRes = await fetch(`${agentSt.url}/api/v1/health`);
+    assert.equal(agentSt.requireAuth, true);
+    const unauthRes = await fetch(`${agentSt.url}/api/v1/health`);
+    assert.equal(unauthRes.status, 401);
+    const healthRes = await fetch(`${agentSt.url}/api/v1/health`, {
+      headers: { Authorization: `Bearer ${smokeAiSettings.authToken}` },
+    });
     assert.equal(healthRes.status, 200);
     await smokeAgent.stop();
+
+    // Verify Shadow DOM + same-origin iframe snapshot, background DOM click, and iframe typing
+    const bridgeSrv = http.createServer((req, res) => {
+      if (req.url === '/frame.html') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end('<html><body><input id="frame-input" placeholder="Frame Input" /></body></html>');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><body>
+        <div id="shadow-host"></div>
+        <iframe id="subframe" src="/frame.html" style="width:320px;height:120px;border:0"></iframe>
+        <script>
+          const root = document.getElementById('shadow-host').attachShadow({ mode: 'open' });
+          const btn = document.createElement('button');
+          btn.textContent = 'Shadow Action';
+          btn.onclick = () => { window.__shadowClicked = true; btn.textContent = 'Shadow Clicked'; };
+          root.appendChild(btn);
+        </script>
+      </body></html>`);
+    });
+    await new Promise<void>((resolve) => bridgeSrv.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const srvAddr = bridgeSrv.address() as { port: number };
+      const domTab = await smokeTabs.createTab({
+        url: `http://127.0.0.1:${srvAddr.port}/`,
+        nodeId: 'direct',
+        background: true,
+      });
+      await smokeTabs.waitForTabLoad(domTab.id, 10_000);
+      const wc = smokeTabs.getTabWebContents(domTab.id);
+      assert.ok(wc, 'domTab webContents must exist');
+      const snap = await extractPageSnapshot(wc, domTab.id, { maxElements: 40 });
+      const shadowBtn = snap.elements.find((e) => e.text === 'Shadow Action');
+      const frameInput = snap.elements.find((e) => e.placeholder === 'Frame Input');
+      assert.ok(shadowBtn, 'Snapshot must discover button inside open Shadow DOM');
+      assert.ok(frameInput, 'Snapshot must discover input inside same-origin iframe');
+
+      await performClick(wc, { ref: shadowBtn.ref, preferDomClick: true });
+      const clickedFlag = await performEval(wc, 'return Boolean(window.__shadowClicked);');
+      assert.equal(clickedFlag, true, 'Background DOM click must trigger Shadow DOM button onclick');
+
+      await performType(wc, { ref: frameInput.ref, text: 'hello-iframe' });
+      const typedVal = await performEval(
+        wc,
+        'return document.getElementById("subframe").contentDocument.getElementById("frame-input").value;'
+      );
+      assert.equal(typedVal, 'hello-iframe', 'performType must update input inside same-origin iframe');
+    } finally {
+      bridgeSrv.closeAllConnections?.();
+      await new Promise<void>((resolve) => bridgeSrv.close(() => resolve()));
+    }
 
     smokeTabs.destroy();
     win.destroy();
@@ -2422,6 +2495,12 @@ async function initApp(): Promise<void> {
     onWarn: (msg) => appendAppLog('warn', msg),
   });
   store.load();
+  const loadedAi = store.getAiSettings();
+  if (loadedAi.requireAuth && !loadedAi.authToken) {
+    store.setAiSettings({ authToken: crypto.randomBytes(16).toString('hex') });
+  } else if (!fs.existsSync(store.getStatePath())) {
+    store.save();
+  }
 
   extensionManager = new ExtensionManager(userDataDir);
 
@@ -2630,6 +2709,7 @@ app.on('before-quit', (event) => {
         startupHealthTimer = null;
       }
       healthMonitor?.stop();
+      store?.flush();
       for (const ctx of windows.values()) {
         ctx.tabManager.destroy();
       }

@@ -9,6 +9,125 @@ function escapeJsString(value: unknown): string {
   return JSON.stringify(value);
 }
 
+function buildDeepDomHelpersSnippet(): string {
+  return `
+    const getWin = (doc) => (doc && doc.defaultView) || window;
+    const computeDocOffset = (doc) => {
+      let ox = 0;
+      let oy = 0;
+      let curWin = getWin(doc);
+      let guard = 0;
+      while (curWin && curWin !== window && guard++ < 8) {
+        try {
+          const fe = curWin.frameElement;
+          if (!fe) break;
+          const fr = fe.getBoundingClientRect();
+          ox += fr.left;
+          oy += fr.top;
+          curWin = getWin(fe.ownerDocument);
+        } catch {
+          break;
+        }
+      }
+      return { offsetX: ox, offsetY: oy };
+    };
+    const collectFrames = (rootDoc = document, offsetX = 0, offsetY = 0, depth = 0, out = []) => {
+      if (!rootDoc) return out;
+      out.push({ doc: rootDoc, offsetX, offsetY });
+      if (depth >= 3) return out;
+      const seenFrames = new Set();
+      const scanRootForFrames = (root) => {
+        if (!root) return;
+        let nodes;
+        try { nodes = root.querySelectorAll('*'); } catch { return; }
+        for (const node of nodes) {
+          const tag = node.tagName ? node.tagName.toLowerCase() : '';
+          if ((tag === 'iframe' || tag === 'frame') && !seenFrames.has(node)) {
+            seenFrames.add(node);
+            try {
+              const childDoc = node.contentDocument;
+              if (childDoc && childDoc.documentElement) {
+                const fr = node.getBoundingClientRect();
+                collectFrames(childDoc, offsetX + fr.left, offsetY + fr.top, depth + 1, out);
+              }
+            } catch {}
+          }
+          if (node.shadowRoot) {
+            scanRootForFrames(node.shadowRoot);
+          }
+        }
+      };
+      scanRootForFrames(rootDoc);
+      return out;
+    };
+    const collectDeepMatches = (selectorText, maxCount = 0) => {
+      const results = [];
+      const seen = new Set();
+      const frames = collectFrames();
+      const walkRoot = (root, doc, ox, oy) => {
+        if (!root) return;
+        if (maxCount > 0 && results.length >= maxCount) return;
+        let nodes;
+        try { nodes = root.querySelectorAll('*'); } catch { return; }
+        for (const node of nodes) {
+          if (maxCount > 0 && results.length >= maxCount) return;
+          try {
+            if (typeof node.matches === 'function' && node.matches(selectorText) && !seen.has(node)) {
+              seen.add(node);
+              results.push({ el: node, doc, offsetX: ox, offsetY: oy });
+            }
+          } catch {}
+          if (node.shadowRoot) {
+            walkRoot(node.shadowRoot, doc, ox, oy);
+          }
+        }
+      };
+      for (const f of frames) {
+        walkRoot(f.doc, f.doc, f.offsetX, f.offsetY);
+        if (maxCount > 0 && results.length >= maxCount) break;
+      }
+      return results;
+    };
+    const getDeepVisibleText = (limit) => {
+      if (!limit || limit <= 0) return '';
+      const chunks = [];
+      const frames = collectFrames();
+      const appendUniqueText = (raw) => {
+        const clean = (raw || '').replace(/\\n{3,}/g, '\\n\\n').trim();
+        if (!clean) return;
+        chunks.push(clean);
+      };
+      for (const f of frames) {
+        const body = f.doc.body || f.doc.documentElement;
+        const baseText = body ? (body.innerText || body.textContent || '') : '';
+        appendUniqueText(baseText);
+        const shadowParts = [];
+        const scanShadows = (root) => {
+          if (!root) return;
+          let nodes;
+          try { nodes = root.querySelectorAll('*'); } catch { return; }
+          for (const node of nodes) {
+            if (node.shadowRoot) {
+              try {
+                const st = (node.shadowRoot.textContent || '').replace(/\\s+/g, ' ').trim();
+                if (st && !baseText.includes(st.slice(0, Math.min(40, st.length)))) {
+                  shadowParts.push(st);
+                }
+              } catch {}
+              scanShadows(node.shadowRoot);
+            }
+          }
+        };
+        scanShadows(f.doc);
+        if (shadowParts.length > 0) {
+          appendUniqueText(shadowParts.join('\\n'));
+        }
+      }
+      return chunks.join('\\n\\n').slice(0, limit);
+    };
+  `;
+}
+
 export function formatSnapshotAsMarkdown(snapshot: AgentPageSnapshot): string {
   const lines: string[] = [];
   lines.push(`# ${snapshot.title || '(untitled)'}`);
@@ -86,6 +205,7 @@ export async function extractPageSnapshot(
 
   const raw = (await wc.executeJavaScript(
     `(() => {
+      ${buildDeepDomHelpersSnippet()}
       const maxEl = ${maxElements};
       const maxChars = ${maxTextChars};
       const annotate = ${annotate ? 'true' : 'false'};
@@ -103,9 +223,11 @@ export async function extractPageSnapshot(
         document.documentElement ? document.documentElement.scrollHeight : 0
       );
 
-      const isVisible = (el) => {
-        if (!el || !(el instanceof Element)) return false;
-        const style = window.getComputedStyle(el);
+      const isVisible = (el, doc) => {
+        if (!el) return false;
+        const win = getWin(doc || el.ownerDocument);
+        if (!(el instanceof win.Element)) return false;
+        const style = win.getComputedStyle(el);
         if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
           return false;
         }
@@ -137,8 +259,7 @@ export async function extractPageSnapshot(
       const refs = Object.create(null);
       window.__mrAgentRefs = refs;
 
-      const candidates = Array.from(document.querySelectorAll(selector));
-      const seen = new Set();
+      const candidates = collectDeepMatches(selector);
       const elements = [];
 
       let overlay = null;
@@ -149,16 +270,22 @@ export async function extractPageSnapshot(
         document.documentElement.appendChild(overlay);
       }
 
-      for (const el of candidates) {
-        if (seen.has(el)) continue;
-        seen.add(el);
-        if (!isVisible(el)) continue;
+      for (const entry of candidates) {
+        const el = entry.el;
+        const doc = entry.doc;
+        const offsetX = entry.offsetX;
+        const offsetY = entry.offsetY;
+        if (!isVisible(el, doc)) continue;
         const r = el.getBoundingClientRect();
-        const inViewport = r.bottom >= 0 && r.right >= 0 && r.top <= vh && r.left <= vw;
+        const topLeft = r.left + offsetX;
+        const topTop = r.top + offsetY;
+        const topRight = r.right + offsetX;
+        const topBottom = r.bottom + offsetY;
+        const inViewport = topBottom >= 0 && topRight >= 0 && topTop <= vh && topLeft <= vw;
         if (onlyVisible && !inViewport) continue;
 
         const ref = 'e' + (elements.length + 1);
-        refs[ref] = el;
+        refs[ref] = { el, doc, offsetX, offsetY };
         try {
           el.setAttribute('data-mr-ref', ref);
         } catch {}
@@ -207,8 +334,8 @@ export async function extractPageSnapshot(
           disabled,
           inViewport,
           rect: {
-            x: Math.round(r.left),
-            y: Math.round(r.top),
+            x: Math.round(topLeft),
+            y: Math.round(topTop),
             width: Math.round(r.width),
             height: Math.round(r.height),
           },
@@ -217,8 +344,8 @@ export async function extractPageSnapshot(
         if (overlay && inViewport) {
           const box = document.createElement('div');
           box.style.cssText =
-            'position:fixed;left:' + Math.max(0, Math.round(r.left)) + 'px;' +
-            'top:' + Math.max(0, Math.round(r.top)) + 'px;' +
+            'position:fixed;left:' + Math.max(0, Math.round(topLeft)) + 'px;' +
+            'top:' + Math.max(0, Math.round(topTop)) + 'px;' +
             'width:' + Math.round(r.width) + 'px;' +
             'height:' + Math.round(r.height) + 'px;' +
             'border:1.5px solid #0b57d0;border-radius:3px;box-sizing:border-box;';
@@ -234,22 +361,16 @@ export async function extractPageSnapshot(
         if (elements.length >= maxEl) break;
       }
 
-      const headings = Array.from(document.querySelectorAll('h1,h2,h3'))
-        .filter((h) => isVisible(h))
+      const headings = collectDeepMatches('h1,h2,h3')
+        .filter((item) => isVisible(item.el, item.doc))
         .slice(0, 30)
-        .map((h) => ({
-          level: Number(h.tagName.slice(1)) || 2,
-          text: (h.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 160),
+        .map((item) => ({
+          level: Number(item.el.tagName.slice(1)) || 2,
+          text: (item.el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 160),
         }))
         .filter((h) => h.text.length > 0);
 
-      let readableText = '';
-      if (maxChars > 0 && document.body) {
-        readableText = (document.body.innerText || '')
-          .replace(/\\n{3,}/g, '\\n\\n')
-          .trim()
-          .slice(0, maxChars);
-      }
+      const readableText = getDeepVisibleText(maxChars);
 
       return {
         url: window.location.href,
@@ -287,8 +408,8 @@ export async function extractPageText(wc: WebContents, maxChars = 20000): Promis
   const limit = Math.max(0, Math.min(200000, maxChars));
   const text = await wc.executeJavaScript(
     `(() => {
-      if (!document.body) return '';
-      return (document.body.innerText || '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, ${limit});
+      ${buildDeepDomHelpersSnippet()}
+      return getDeepVisibleText(${limit});
     })();`,
     true
   );
@@ -301,29 +422,40 @@ function buildElementResolverSnippet(params: {
   text?: string;
 }): string {
   return `
+    ${buildDeepDomHelpersSnippet()}
+    const unwrapRefEntry = (entry) => {
+      if (!entry) return null;
+      const el = entry.el || entry;
+      if (!el || !el.isConnected) return null;
+      const doc = entry.doc || el.ownerDocument || document;
+      const off = computeDocOffset(doc);
+      return { el, doc, offsetX: off.offsetX, offsetY: off.offsetY };
+    };
     const findTarget = () => {
       const ref = ${escapeJsString(params.ref ?? '')};
       const selector = ${escapeJsString(params.selector ?? '')};
       const textQuery = ${escapeJsString((params.text ?? '').trim().toLowerCase())};
       if (ref) {
-        if (window.__mrAgentRefs && window.__mrAgentRefs[ref] && window.__mrAgentRefs[ref].isConnected) {
-          return window.__mrAgentRefs[ref];
+        if (window.__mrAgentRefs && window.__mrAgentRefs[ref]) {
+          const hit = unwrapRefEntry(window.__mrAgentRefs[ref]);
+          if (hit) return hit;
         }
-        const byAttr = document.querySelector('[data-mr-ref="' + CSS.escape(ref) + '"]');
+        const byAttr = collectDeepMatches('[data-mr-ref="' + CSS.escape(ref) + '"]', 1)[0];
         if (byAttr) return byAttr;
       }
       if (selector) {
-        const bySel = document.querySelector(selector);
+        const bySel = collectDeepMatches(selector, 1)[0];
         if (bySel) return bySel;
       }
       if (textQuery) {
-        const els = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],label,summary'));
+        const els = collectDeepMatches('a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],label,summary');
         let partial = null;
-        for (const el of els) {
+        for (const item of els) {
+          const el = item.el;
           const t = (el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('value') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
           if (!t) continue;
-          if (t === textQuery) return el;
-          if (!partial && t.includes(textQuery)) partial = el;
+          if (t === textQuery) return item;
+          if (!partial && t.includes(textQuery)) partial = item;
         }
         if (partial) return partial;
       }
@@ -356,8 +488,9 @@ export async function performClick(
     button?: 'left' | 'right';
     doubleClick?: boolean;
     highlight?: boolean;
+    preferDomClick?: boolean;
   }
-): Promise<{ ok: boolean; target?: string; x: number; y: number }> {
+): Promise<{ ok: boolean; target?: string; x: number; y: number; domClicked?: boolean }> {
   if (wc.isDestroyed()) throw new Error('Target tab webContents is destroyed');
 
   let clickX = typeof params.x === 'number' ? Math.round(params.x) : NaN;
@@ -368,23 +501,52 @@ export async function performClick(
     const resolved = (await wc.executeJavaScript(
       `(() => {
         ${buildElementResolverSnippet(params)}
-        const el = findTarget();
-        if (!el) return { found: false };
+        const foundEntry = findTarget();
+        if (!foundEntry || !foundEntry.el) return { found: false };
+        const el = foundEntry.el;
+        const win = getWin(foundEntry.doc);
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         ${params.highlight !== false ? 'highlightEl(el);' : ''}
+        const off = computeDocOffset(foundEntry.doc);
         const rect = el.getBoundingClientRect();
-        return {
-          found: true,
-          x: Math.round(rect.left + rect.width / 2),
-          y: Math.round(rect.top + rect.height / 2),
-          target: el.tagName.toLowerCase() + (el.getAttribute('data-mr-ref') ? '[' + el.getAttribute('data-mr-ref') + ']' : '')
-        };
+        const cx = Math.round(rect.left + off.offsetX + rect.width / 2);
+        const cy = Math.round(rect.top + off.offsetY + rect.height / 2);
+        const target = el.tagName.toLowerCase() + (el.getAttribute('data-mr-ref') ? '[' + el.getAttribute('data-mr-ref') + ']' : '');
+        const preferDom = ${params.preferDomClick ? 'true' : 'false'};
+        if (preferDom) {
+          if (typeof el.focus === 'function') el.focus();
+          const btn = ${params.button === 'right' ? 2 : 0};
+          const evBase = { bubbles: true, cancelable: true, composed: true, view: win, clientX: Math.round(rect.left + rect.width / 2), clientY: Math.round(rect.top + rect.height / 2), button: btn };
+          try { el.dispatchEvent(new win.PointerEvent('pointerdown', evBase)); } catch {}
+          try { el.dispatchEvent(new win.MouseEvent('mousedown', evBase)); } catch {}
+          try { el.dispatchEvent(new win.PointerEvent('pointerup', evBase)); } catch {}
+          try { el.dispatchEvent(new win.MouseEvent('mouseup', evBase)); } catch {}
+          if (btn === 2) {
+            try { el.dispatchEvent(new win.MouseEvent('contextmenu', evBase)); } catch {}
+          } else {
+            try { el.dispatchEvent(new win.MouseEvent('click', evBase)); } catch {}
+            if (${params.doubleClick ? 'true' : 'false'}) {
+              try { el.dispatchEvent(new win.MouseEvent('dblclick', { ...evBase, detail: 2 })); } catch {}
+            }
+          }
+          return { found: true, domClicked: true, x: cx, y: cy, target };
+        }
+        return { found: true, domClicked: false, x: cx, y: cy, target };
       })();`,
       true
-    )) as { found: boolean; x?: number; y?: number; target?: string };
+    )) as { found: boolean; domClicked?: boolean; x?: number; y?: number; target?: string };
 
     if (!resolved?.found || typeof resolved.x !== 'number' || typeof resolved.y !== 'number') {
       throw new Error('Could not find target element to click');
+    }
+    if (resolved.domClicked) {
+      return {
+        ok: true,
+        target: resolved.target,
+        x: resolved.x,
+        y: resolved.y,
+        domClicked: true,
+      };
     }
     clickX = resolved.x;
     clickY = resolved.y;
@@ -425,23 +587,25 @@ export async function performType(
   const prep = (await wc.executeJavaScript(
     `(() => {
       ${buildElementResolverSnippet(params)}
-      const el = ( ${escapeJsString(params.ref ?? '')} || ${escapeJsString(params.selector ?? '')} )
+      const foundEntry = ( ${escapeJsString(params.ref ?? '')} || ${escapeJsString(params.selector ?? '')} )
         ? findTarget()
-        : document.activeElement;
+        : null;
+      const el = foundEntry ? foundEntry.el : document.activeElement;
       if (!el) return { found: false };
+      const win = getWin(foundEntry ? foundEntry.doc : el.ownerDocument);
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       ${params.highlight !== false ? 'highlightEl(el);' : ''}
       if (typeof el.focus === 'function') el.focus();
       const tag = el.tagName ? el.tagName.toLowerCase() : '';
       const isControl = tag === 'input' || tag === 'textarea';
       if (isControl) {
-        const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const proto = tag === 'textarea' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
         const nextVal = ${clear ? '""' : 'String(el.value ?? "")'} + ${escapeJsString(params.text)};
         if (setter) setter.call(el, nextVal);
         else el.value = nextVal;
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new win.Event('input', { bubbles: true }));
+        el.dispatchEvent(new win.Event('change', { bubbles: true }));
         return { found: true, mode: 'control', target: tag };
       }
       if (el.isContentEditable) {
@@ -514,10 +678,12 @@ export async function performSelect(
   const res = (await wc.executeJavaScript(
     `(() => {
       ${buildElementResolverSnippet(params)}
-      const el = findTarget();
+      const foundEntry = findTarget();
+      const el = foundEntry ? foundEntry.el : null;
       if (!el || el.tagName.toLowerCase() !== 'select') {
         return { found: false };
       }
+      const win = getWin(foundEntry.doc);
       const wantedVal = ${escapeJsString(params.value ?? '')};
       const wantedLabel = ${escapeJsString((params.label ?? '').trim())};
       let matched = null;
@@ -533,8 +699,8 @@ export async function performSelect(
       }
       if (!matched) return { found: true, matched: false };
       el.value = matched.value;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
+      el.dispatchEvent(new win.Event('input', { bubbles: true }));
+      el.dispatchEvent(new win.Event('change', { bubbles: true }));
       return { found: true, matched: true, value: matched.value };
     })();`,
     true
@@ -565,9 +731,10 @@ export async function performScroll(
       const amount = ${Math.round(params.amount ?? 600)};
       const explicitX = ${typeof params.x === 'number' ? Math.round(params.x) : 'null'};
       const explicitY = ${typeof params.y === 'number' ? Math.round(params.y) : 'null'};
-      const targetEl = (${escapeJsString(params.ref ?? '')} || ${escapeJsString(params.selector ?? '')})
+      const foundTarget = (${escapeJsString(params.ref ?? '')} || ${escapeJsString(params.selector ?? '')})
         ? findTarget()
         : null;
+      const targetEl = foundTarget ? foundTarget.el : null;
 
       if (targetEl) {
         if (dir === 'top') targetEl.scrollTop = 0;
@@ -627,14 +794,17 @@ export async function performWait(
     }
     if (ready && params.selector) {
       const found = await wc
-        .executeJavaScript(`Boolean(document.querySelector(${escapeJsString(params.selector)}))`, true)
+        .executeJavaScript(
+          `(() => { ${buildDeepDomHelpersSnippet()} return collectDeepMatches(${escapeJsString(params.selector)}, 1).length > 0; })();`,
+          true
+        )
         .catch(() => false);
       if (!found) ready = false;
     }
     if (ready && params.text) {
       const hasText = await wc
         .executeJavaScript(
-          `Boolean(document.body && (document.body.innerText || '').includes(${escapeJsString(params.text)}))`,
+          `(() => { ${buildDeepDomHelpersSnippet()} return getDeepVisibleText(200000).includes(${escapeJsString(params.text)}); })();`,
           true
         )
         .catch(() => false);

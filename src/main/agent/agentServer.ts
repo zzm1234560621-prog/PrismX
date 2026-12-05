@@ -539,6 +539,10 @@ export class AgentControlServer {
         const tab = this.adapter.getTab(targetTabId);
         const nodes = this.adapter.listNodes();
         const resolved = tab ? nodes.find((n) => n.id === tab.nodeId) : undefined;
+        const estimatedTokensUsed = Math.max(
+          25,
+          Math.ceil((summary.length + JSON.stringify(recordedSteps).length) / 4)
+        );
         this.adapter.recordAgentTask({
           title: summary.slice(0, 80),
           clientName: client.name,
@@ -551,7 +555,7 @@ export class AgentControlServer {
           startedAt: started,
           durationMs: Date.now() - started,
           tokensSaved: 0,
-          tokensUsed: 120,
+          tokensUsed: estimatedTokensUsed,
           steps: recordedSteps,
           summary,
         });
