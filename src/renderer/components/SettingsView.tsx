@@ -180,11 +180,11 @@ export default function SettingsView({
           <section className="card">
             <div className="card-head">
               <div>
-                <h2>{t('浏览器与默认搜索引擎', 'Browser & Default Search Engine')}</h2>
+                <h2>{t('通用偏好、语言与搜索引擎', 'General, Language & Search Engine')}</h2>
                 <p className="card-sub">
                   {t(
-                    '设置地址栏与新标签页搜索框的默认搜索引擎，切换后立即生效。',
-                    'Choose the default search engine for the address bar and new-tab search box. Changes take effect immediately.',
+                    '配置界面语言、默认搜索引擎、隐私指纹与开机自启偏好，切换后立即生效。',
+                    'Configure interface language, default search engine, privacy fingerprint and startup preferences. Changes take effect immediately.',
                   )}
                 </p>
               </div>

@@ -1105,195 +1105,207 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 </button>
               </div>
             </div>
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th style={{ width: 60 }}>{t('启用', 'On')}</th>
-                  <th>{t('软件名称', 'App Name')}</th>
-                  <th>{t('匹配方式', 'Match Type')}</th>
-                  <th>{t('匹配值', 'Match Value')}</th>
-                  <th>{t('目标出口', 'Target Outbound')}</th>
-                  <th>{t('延迟 / 出口状态', 'Latency / Exit Status')}</th>
-                  <th style={{ textAlign: 'right' }}>{t('操作', 'Actions')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {appRules.map((rule) => {
-                  const isDirectOrBlock =
-                    rule.targetNodeId === DIRECT_NODE_ID || rule.targetNodeId === BLOCK_NODE_ID;
-                  const resolved = isDirectOrBlock ? undefined : resolveTargetNode(nodes, rule.targetNodeId);
-                  const tone = latencyTone(resolved?.latencyMs);
-                  const ruleTraffic = traffic?.byRuleId[rule.id];
-                  const toneClass =
-                    tone === 'fast' || tone === 'ok'
-                      ? 'chip-ok'
-                      : tone === 'slow'
-                        ? 'chip-warn'
-                        : '';
-                  return (
-                  <tr key={rule.id}>
-                    <td>
-                      <input
-                        type="checkbox"
-                        checked={rule.enabled}
-                        onChange={(e) =>
-                          void handleUpdateRule({ ...rule, enabled: e.target.checked })
-                        }
-                      />
-                    </td>
-                    <td><strong>{rule.label}</strong></td>
-                    <td>
-                      <span className="chip chip-tiny">{matchTypeLabel(rule.matchType, lang)}</span>
-                    </td>
-                    <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-soft)' }}>
-                      {rule.matchValue}
-                    </td>
-                    <td>
-                      <select
-                        className="select"
-                        style={{ height: 28, minWidth: 165 }}
-                        value={rule.targetNodeId}
-                        onChange={(e) =>
-                          void handleUpdateRule({ ...rule, targetNodeId: e.target.value })
-                        }
-                      >
-                        <option value={DIRECT_NODE_ID}>{t('直连 (Direct)', 'Direct')}</option>
-                        <option value={BLOCK_NODE_ID}>{t('拦截 (Block)', 'Block')}</option>
-                        {countryGroups.length > 0 ? (
-                          <optgroup label={t('按国家自动最快', 'Fastest by country')}>
-                            {countryGroups.map((g) => (
-                              <option key={g.code} value={makeCountryTargetId(g.code)}>
-                                {formatCountryOption(g)}
-                              </option>
-                            ))}
-                          </optgroup>
-                        ) : null}
-                        {nodes.length > 0 ? (
-                          <optgroup label={t('指定单个节点', 'Specific node')}>
-                            {nodes.map((n) => (
-                              <option key={n.id} value={n.id}>
-                                {formatNodeOption(n)}
-                              </option>
-                            ))}
-                          </optgroup>
-                        ) : null}
-                        {rule.targetNodeId !== DIRECT_NODE_ID &&
-                        rule.targetNodeId !== BLOCK_NODE_ID &&
-                        !nodes.some((n) => n.id === rule.targetNodeId) ? (
-                          <option value={rule.targetNodeId}>
-                            {outboundLabel(nodes, rule.targetNodeId, lang)}
-                          </option>
-                        ) : null}
-                      </select>
-                    </td>
-                    <td>
-                      {rule.targetNodeId === DIRECT_NODE_ID ? (
-                        <span className="chip chip-tiny">{t('直连 · 本机 IP', 'Direct · local IP')}</span>
-                      ) : rule.targetNodeId === BLOCK_NODE_ID ? (
-                        <span className="chip chip-tiny chip-bad">{t('已拦截', 'Blocked')}</span>
-                      ) : !resolved ? (
-                        <span className="chip chip-tiny chip-bad">{t('节点不存在', 'Node missing')}</span>
-                      ) : (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                            {resolved.testError ? (
-                              <span className="chip chip-tiny chip-bad" title={resolved.testError}>
-                                {t('不可用 / 超时', 'Unavailable / timeout')}
-                              </span>
-                            ) : resolved.latencyMs ? (
-                              <span className={`chip chip-tiny ${toneClass}`}>
-                                {formatLatency(resolved.latencyMs, lang)}
-                              </span>
-                            ) : (
-                              <span className="chip chip-tiny">{t('未测速', 'Untested')}</span>
-                            )}
-                            {resolved.exitIp ? (
-                              <span className="mono" style={{ fontSize: 11, color: 'var(--text-soft)' }}>
-                                {resolved.exitIp}
+            <div className="table-scroll">
+              <table className="data-table rules-table">
+                <colgroup>
+                  <col style={{ width: 52 }} />
+                  <col style={{ width: 132 }} />
+                  <col style={{ width: 86 }} />
+                  <col />
+                  <col style={{ width: 195 }} />
+                  <col style={{ width: 245 }} />
+                  <col style={{ width: 104 }} />
+                </colgroup>
+                <thead>
+                  <tr>
+                    <th style={{ textAlign: 'center' }}>{t('启用', 'On')}</th>
+                    <th>{t('软件名称', 'App Name')}</th>
+                    <th>{t('匹配方式', 'Match Type')}</th>
+                    <th>{t('匹配值', 'Match Value')}</th>
+                    <th>{t('目标出口', 'Target Outbound')}</th>
+                    <th>{t('延迟 / 出口状态', 'Latency / Exit Status')}</th>
+                    <th style={{ textAlign: 'right' }}>{t('操作', 'Actions')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {appRules.map((rule) => {
+                    const isDirectOrBlock =
+                      rule.targetNodeId === DIRECT_NODE_ID || rule.targetNodeId === BLOCK_NODE_ID;
+                    const resolved = isDirectOrBlock ? undefined : resolveTargetNode(nodes, rule.targetNodeId);
+                    const tone = latencyTone(resolved?.latencyMs);
+                    const ruleTraffic = traffic?.byRuleId[rule.id];
+                    const toneClass =
+                      tone === 'fast' || tone === 'ok'
+                        ? 'chip-ok'
+                        : tone === 'slow'
+                          ? 'chip-warn'
+                          : '';
+                    const selectedSubText = !resolved
+                      ? ''
+                      : extractCountryCode(rule.targetNodeId)
+                        ? `${t('当前选用：', 'Selected: ')}${resolved.name}${
+                            resolved.lastTestedAt
+                              ? t(
+                                  ` · 更新于 ${formatRelative(resolved.lastTestedAt, lang)}`,
+                                  ` · updated ${formatRelative(resolved.lastTestedAt, lang)}`,
+                                )
+                              : ''
+                          }`
+                        : resolved.lastTestedAt
+                          ? `${t('更新于', 'Updated')} ${formatRelative(resolved.lastTestedAt, lang)}`
+                          : '';
+                    return (
+                    <tr key={rule.id}>
+                      <td style={{ textAlign: 'center' }}>
+                        <input
+                          type="checkbox"
+                          checked={rule.enabled}
+                          onChange={(e) =>
+                            void handleUpdateRule({ ...rule, enabled: e.target.checked })
+                          }
+                        />
+                      </td>
+                      <td>
+                        <strong className="rule-app-name" title={rule.label}>
+                          {rule.label}
+                        </strong>
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <span className="chip chip-tiny">{matchTypeLabel(rule.matchType, lang)}</span>
+                      </td>
+                      <td>
+                        <span className="rule-match-value mono" title={rule.matchValue}>
+                          {rule.matchValue}
+                        </span>
+                      </td>
+                      <td>
+                        <select
+                          className="select"
+                          style={{ height: 28, width: '100%' }}
+                          value={rule.targetNodeId}
+                          onChange={(e) =>
+                            void handleUpdateRule({ ...rule, targetNodeId: e.target.value })
+                          }
+                        >
+                          <option value={DIRECT_NODE_ID}>{t('直连 (Direct)', 'Direct')}</option>
+                          <option value={BLOCK_NODE_ID}>{t('拦截 (Block)', 'Block')}</option>
+                          {countryGroups.length > 0 ? (
+                            <optgroup label={t('按国家自动最快', 'Fastest by country')}>
+                              {countryGroups.map((g) => (
+                                <option key={g.code} value={makeCountryTargetId(g.code)}>
+                                  {formatCountryOption(g)}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ) : null}
+                          {nodes.length > 0 ? (
+                            <optgroup label={t('指定单个节点', 'Specific node')}>
+                              {nodes.map((n) => (
+                                <option key={n.id} value={n.id}>
+                                  {formatNodeOption(n)}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ) : null}
+                          {rule.targetNodeId !== DIRECT_NODE_ID &&
+                          rule.targetNodeId !== BLOCK_NODE_ID &&
+                          !nodes.some((n) => n.id === rule.targetNodeId) ? (
+                            <option value={rule.targetNodeId}>
+                              {outboundLabel(nodes, rule.targetNodeId, lang)}
+                            </option>
+                          ) : null}
+                        </select>
+                      </td>
+                      <td>
+                        {rule.targetNodeId === DIRECT_NODE_ID ? (
+                          <span className="chip chip-tiny">{t('直连 · 本机 IP', 'Direct · local IP')}</span>
+                        ) : rule.targetNodeId === BLOCK_NODE_ID ? (
+                          <span className="chip chip-tiny chip-bad">{t('已拦截', 'Blocked')}</span>
+                        ) : !resolved ? (
+                          <span className="chip chip-tiny chip-bad">{t('节点不存在', 'Node missing')}</span>
+                        ) : (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              {resolved.testError ? (
+                                <span className="chip chip-tiny chip-bad" title={resolved.testError}>
+                                  {t('不可用 / 超时', 'Unavailable / timeout')}
+                                </span>
+                              ) : resolved.latencyMs ? (
+                                <span className={`chip chip-tiny ${toneClass}`}>
+                                  {formatLatency(resolved.latencyMs, lang)}
+                                </span>
+                              ) : (
+                                <span className="chip chip-tiny">{t('未测速', 'Untested')}</span>
+                              )}
+                              {resolved.exitIp ? (
+                                <span className="mono" style={{ fontSize: 11, color: 'var(--text-soft)' }}>
+                                  {resolved.exitIp}
+                                </span>
+                              ) : null}
+                            </div>
+                            {selectedSubText ? (
+                              <span className="rule-status-sub" title={selectedSubText}>
+                                {selectedSubText}
                               </span>
                             ) : null}
                           </div>
-                          {extractCountryCode(rule.targetNodeId) ? (
-                            <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>
-                              {t('当前选用：', 'Selected: ')}
-                              {resolved.name}
-                              {resolved.lastTestedAt
-                                ? t(
-                                    ` · 更新于 ${formatRelative(resolved.lastTestedAt, lang)}`,
-                                    ` · updated ${formatRelative(resolved.lastTestedAt, lang)}`,
-                                  )
-                                : ''}
+                        )}
+                        {ruleTraffic &&
+                        (ruleTraffic.activeCount > 0 ||
+                          ruleTraffic.uploadTotal > 0 ||
+                          ruleTraffic.downloadTotal > 0) ? (
+                          <div className="rule-traffic-line">
+                            <span className="speed-up">↑ {formatSpeed(ruleTraffic.upSpeedBps)}</span>
+                            <span className="speed-down">↓ {formatSpeed(ruleTraffic.downSpeedBps)}</span>
+                            <span style={{ color: 'var(--text-dim)' }}>
+                              {t('活跃', 'Active')} {ruleTraffic.activeCount}
                             </span>
-                          ) : resolved.lastTestedAt ? (
-                            <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>
-                              {t('更新于', 'Updated')} {formatRelative(resolved.lastTestedAt, lang)}
-                            </span>
+                            {ruleTraffic.actualOutbounds.map((out) => (
+                              <span key={out} className="chip chip-tiny">
+                                {outboundLabel(nodes, out.replace(/^out-/, ''), lang)}
+                              </span>
+                            ))}
+                            {rule.targetNodeId !== DIRECT_NODE_ID &&
+                            rule.targetNodeId !== BLOCK_NODE_ID &&
+                            ruleTraffic.actualOutbounds.includes('direct') ? (
+                              <span className="chip chip-tiny chip-warn">{t('发现直连流量', 'Direct traffic detected')}</span>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        <div className="rule-actions">
+                          {!isDirectOrBlock ? (
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              disabled={Boolean(testingRuleId) || testingAll}
+                              title={t('测试当前规则目标节点的延迟与出口 IP', 'Test latency and exit IP of the target node for this rule')}
+                              onClick={() => void handleTestRule(rule)}
+                            >
+                              {testingRuleId === rule.id ? (
+                                <span className="spinner spinner-xs" />
+                              ) : (
+                                <ZapIcon size={12} />
+                              )}
+                              {t('测速', 'Test')}
+                            </button>
                           ) : null}
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-danger-ghost"
+                            onClick={() => void handleDeleteRule(rule.id)}
+                          >
+                            <TrashIcon size={12} />
+                          </button>
                         </div>
-                      )}
-                      {ruleTraffic &&
-                      (ruleTraffic.activeCount > 0 ||
-                        ruleTraffic.uploadTotal > 0 ||
-                        ruleTraffic.downloadTotal > 0) ? (
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 8,
-                            flexWrap: 'wrap',
-                            marginTop: 5,
-                            fontSize: 11,
-                          }}
-                        >
-                          <span className="speed-up">↑ {formatSpeed(ruleTraffic.upSpeedBps)}</span>
-                          <span className="speed-down">↓ {formatSpeed(ruleTraffic.downSpeedBps)}</span>
-                          <span style={{ color: 'var(--text-dim)' }}>
-                            {t('活跃', 'Active')} {ruleTraffic.activeCount}
-                          </span>
-                          {ruleTraffic.actualOutbounds.map((out) => (
-                            <span key={out} className="chip chip-tiny">
-                              {outboundLabel(nodes, out.replace(/^out-/, ''), lang)}
-                            </span>
-                          ))}
-                          {rule.targetNodeId !== DIRECT_NODE_ID &&
-                          rule.targetNodeId !== BLOCK_NODE_ID &&
-                          ruleTraffic.actualOutbounds.includes('direct') ? (
-                            <span className="chip chip-tiny chip-warn">{t('发现直连流量', 'Direct traffic detected')}</span>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </td>
-                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                      {!isDirectOrBlock ? (
-                        <button
-                          type="button"
-                          className="btn btn-xs"
-                          style={{ marginRight: 6 }}
-                          disabled={Boolean(testingRuleId) || testingAll}
-                          title={t('测试当前规则目标节点的延迟与出口 IP', 'Test latency and exit IP of the target node for this rule')}
-                          onClick={() => void handleTestRule(rule)}
-                        >
-                          {testingRuleId === rule.id ? (
-                            <span className="spinner spinner-xs" />
-                          ) : (
-                            <ZapIcon size={12} />
-                          )}
-                          {t('测速', 'Test')}
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-danger-ghost"
-                        onClick={() => void handleDeleteRule(rule.id)}
-                      >
-                        <TrashIcon size={12} />
-                      </button>
-                    </td>
-                  </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                      </td>
+                    </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </section>
         ) : null}
 
@@ -1419,77 +1431,79 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
           </div>
 
           {filteredConnections.length > 0 ? (
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th style={{ width: 64 }}>{t('来源', 'Source')}</th>
-                  <th>{t('进程', 'Process')}</th>
-                  <th>{t('目标地址', 'Destination')}</th>
-                  <th>{t('实际命中出站', 'Actual Outbound')}</th>
-                  <th>{t('命中规则', 'Matched Rule')}</th>
-                  <th>{t('实时速率', 'Live Speed')}</th>
-                  <th>{t('累计', 'Total')}</th>
-                  <th style={{ textAlign: 'right' }}>{t('操作', 'Actions')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredConnections.slice(0, 40).map((conn) => (
-                  <tr key={`${conn.source}-${conn.id}`}>
-                    <td>
-                      <span className={`chip chip-tiny ${conn.source === 'tun' ? 'chip-accent' : ''}`}>
-                        {conn.source === 'tun' ? 'TUN' : t('浏览器', 'Browser')}
-                      </span>
-                    </td>
-                    <td style={{ maxWidth: 180 }}>
-                      <span
-                        className="mono"
-                        style={{ fontSize: 11.5 }}
-                        title={conn.processPath || conn.processName}
-                      >
-                        {conn.processName ? truncate(conn.processName, 26) : '—'}
-                      </span>
-                    </td>
-                    <td style={{ maxWidth: 240 }}>
-                      <span title={conn.destination || conn.host}>{truncate(conn.host || '—', 38)}</span>
-                    </td>
-                    <td>
-                      <span
-                        className={`outbound-pill ${
-                          conn.outbound === 'direct'
-                            ? ''
-                            : conn.outbound === 'block' || conn.outbound === 'reject'
-                              ? 'is-block'
-                              : 'is-proxy'
-                        }`}
-                      >
-                        {connectionOutboundLabel(conn.outbound, conn.outboundLabel)}
-                      </span>
-                    </td>
-                    <td style={{ maxWidth: 160, color: 'var(--text-soft)' }}>
-                      {conn.rule ? truncate(conn.rule, 22) : '—'}
-                    </td>
-                    <td style={{ whiteSpace: 'nowrap' }}>
-                      <span className="speed-up">↑ {formatSpeed(conn.upSpeedBps)}</span>{' '}
-                      <span className="speed-down">↓ {formatSpeed(conn.downSpeedBps)}</span>
-                    </td>
-                    <td className="mono" style={{ whiteSpace: 'nowrap' }}>
-                      {formatBytes(conn.upload + conn.download)}
-                    </td>
-                    <td style={{ textAlign: 'right' }}>
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-danger-ghost"
-                        onClick={() =>
-                          void api.closeTrafficConnection(conn.source, conn.id).then(refreshTrafficNow)
-                        }
-                      >
-                        {t('断开', 'Close')}
-                      </button>
-                    </td>
+            <div className="table-scroll">
+              <table className="data-table connections-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 64 }}>{t('来源', 'Source')}</th>
+                    <th>{t('进程', 'Process')}</th>
+                    <th>{t('目标地址', 'Destination')}</th>
+                    <th>{t('实际命中出站', 'Actual Outbound')}</th>
+                    <th>{t('命中规则', 'Matched Rule')}</th>
+                    <th>{t('实时速率', 'Live Speed')}</th>
+                    <th>{t('累计', 'Total')}</th>
+                    <th style={{ textAlign: 'right' }}>{t('操作', 'Actions')}</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {filteredConnections.slice(0, 40).map((conn) => (
+                    <tr key={`${conn.source}-${conn.id}`}>
+                      <td>
+                        <span className={`chip chip-tiny ${conn.source === 'tun' ? 'chip-accent' : ''}`}>
+                          {conn.source === 'tun' ? 'TUN' : t('浏览器', 'Browser')}
+                        </span>
+                      </td>
+                      <td style={{ maxWidth: 180 }}>
+                        <span
+                          className="mono"
+                          style={{ fontSize: 11.5 }}
+                          title={conn.processPath || conn.processName}
+                        >
+                          {conn.processName ? truncate(conn.processName, 26) : '—'}
+                        </span>
+                      </td>
+                      <td style={{ maxWidth: 240 }}>
+                        <span title={conn.destination || conn.host}>{truncate(conn.host || '—', 38)}</span>
+                      </td>
+                      <td>
+                        <span
+                          className={`outbound-pill ${
+                            conn.outbound === 'direct'
+                              ? ''
+                              : conn.outbound === 'block' || conn.outbound === 'reject'
+                                ? 'is-block'
+                                : 'is-proxy'
+                          }`}
+                        >
+                          {connectionOutboundLabel(conn.outbound, conn.outboundLabel)}
+                        </span>
+                      </td>
+                      <td style={{ maxWidth: 160, color: 'var(--text-soft)' }}>
+                        {conn.rule ? truncate(conn.rule, 22) : '—'}
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <span className="speed-up">↑ {formatSpeed(conn.upSpeedBps)}</span>{' '}
+                        <span className="speed-down">↓ {formatSpeed(conn.downSpeedBps)}</span>
+                      </td>
+                      <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                        {formatBytes(conn.upload + conn.download)}
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-danger-ghost"
+                          onClick={() =>
+                            void api.closeTrafficConnection(conn.source, conn.id).then(refreshTrafficNow)
+                          }
+                        >
+                          {t('断开', 'Close')}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           ) : (
             <div className="empty-state">
               {coreStatus.tunRunning || coreStatus.browserCoreRunning

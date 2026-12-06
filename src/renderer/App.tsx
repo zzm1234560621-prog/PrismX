@@ -859,18 +859,6 @@ export default function App() {
   const core = snapshot.coreStatus;
   const agentStatus = snapshot.agentStatus;
 
-  const handleToggleLanguage = async () => {
-    const next = lang === 'zh-CN' ? 'en-US' : 'zh-CN';
-    setLang(next);
-    try {
-      await api.updateBrowserSettings({ uiLanguage: next });
-      await refreshState();
-      notify(next === 'en-US' ? 'Switched UI language to English' : '已切换为简体中文界面', 'success');
-    } catch (err) {
-      notify(errorMessage(err), 'error');
-    }
-  };
-
   return (
     <UiContext.Provider value={uiApi}>
       <div className={`app-shell${isMac ? ' is-darwin' : ''}${dropHighlight ? ' is-drop-target' : ''}`}>
@@ -1185,15 +1173,6 @@ export default function App() {
             >
               <SettingsIcon size={15} />
               <span>{t('设置', 'Settings')} ({nodes.length})</span>
-            </button>
-
-            <button
-              type="button"
-              className="tool-pill-btn"
-              title={t('切换语言 (中文 / English)', 'Switch Language (中文 / English)')}
-              onClick={() => void handleToggleLanguage()}
-            >
-              <span>{lang === 'zh-CN' ? 'EN' : '中'}</span>
             </button>
 
             <button
