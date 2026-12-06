@@ -1390,22 +1390,35 @@ describe('Country auto-fastest grouping', () => {
     assert.equal(resolveTargetNode(parsed, 'country:JP')?.id, parsed[1].id);
     assert.equal(resolveTargetNode(parsed, 'country:US')?.id, parsed[3].id);
 
+    const tunCfg = buildTunConfig(
+      parsed,
+      [
+        {
+          id: 'r_jp',
+          enabled: true,
+          label: 'Telegram',
+          matchType: 'process_name',
+          matchValue: 'Telegram.exe',
+          targetNodeId: 'country:JP',
+        },
+      ],
+      { enabled: true, defaultOutbound: 'country:US', strictRoute: false }
+    );
+    // JP has only 1 healthy node -> direct single outbound; US has 2 healthy nodes -> kernel urltest group.
+    assert.ok(
+      tunCfg.route.rules.some(
+        (r) =>
+          Array.isArray(r.process_name) &&
+          (r.process_name as string[]).includes('Telegram.exe') &&
+          r.outbound === `out-${parsed[1].id}`
+      )
+    );
+    assert.equal(tunCfg.route.final, 'auto-US');
+    const autoUs = tunCfg.outbounds.find((o) => o.tag === 'auto-US');
+    assert.ok(autoUs && autoUs.type === 'urltest');
+    assert.deepEqual(autoUs.outbounds, [`out-${parsed[3].id}`, `out-${parsed[2].id}`]);
+
     if (SINGBOX_AVAILABLE) {
-      const tunCfg = buildTunConfig(
-        parsed,
-        [
-          {
-            id: 'r_jp',
-            enabled: true,
-            label: 'Telegram',
-            matchType: 'process_name',
-            matchValue: 'Telegram.exe',
-            targetNodeId: 'country:JP',
-          },
-        ],
-        { enabled: true, defaultOutbound: 'country:US', strictRoute: false }
-      );
-      assert.equal(tunCfg.route.final, `out-${parsed[3].id}`);
       const check = runSingboxCheck(tunCfg, 'tun-country');
       assertCheckOk(check, 'tun country config');
     }
