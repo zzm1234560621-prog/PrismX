@@ -1,69 +1,161 @@
-# PrismX (棱镜工作台)
+<div align="center">
 
-> **Multi-IP per-tab Chromium browser, Chrome extension workbench, AI Agent / MCP control hub, and Windows per-application TUN router — powered by Electron + React + TypeScript + `sing-box` (v1.14).**
->
-> **基于 Electron + React + TypeScript + `sing-box` (v1.14) 构建的多 IP 标签页隔离浏览器、Chrome 扩展工作台、AI Agent / MCP 控制中枢与 Windows 本机应用分流套件。**
+<img src="docs/assets/prismx-logo.svg" width="92" height="92" alt="PrismX Logo" />
 
-[English](#english) · [简体中文](#简体中文)
+# PrismX · 棱镜工作台
+
+**One workspace. Every browser tab, desktop app, and AI agent on its own exit IP.**
+
+*Local-first multi-IP Chromium browser, surgical Windows per-app TUN router, Chrome `.zip`/`.crx` extension host, and MCP/CDP AI agent workbench — powered by Electron + React + `sing-box` v1.14.*
+
+[English](README.md) · [简体中文](README.zh-CN.md)
+
+<p>
+  <img src="https://img.shields.io/badge/Electron-35-47848F?style=flat-square&logo=electron&logoColor=white" alt="Electron 35" />
+  <img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=111" alt="React 19" />
+  <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 5.7" />
+  <img src="https://img.shields.io/badge/Core-sing--box%20v1.14-6366F1?style=flat-square" alt="sing-box v1.14" />
+  <img src="https://img.shields.io/badge/MCP-21%20Tools-10B981?style=flat-square" alt="MCP 21 Tools" />
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows11&logoColor=white" alt="Windows x64" />
+  <a href="https://github.com/zzm1234560621-prog/multiroute-browser/stargazers">
+    <img src="https://img.shields.io/github/stars/zzm1234560621-prog/multiroute-browser?style=flat-square" alt="GitHub Stars" />
+  </a>
+  <a href="https://github.com/zzm1234560621-prog/multiroute-browser/commits/main">
+    <img src="https://img.shields.io/github/last-commit/zzm1234560621-prog/multiroute-browser?style=flat-square" alt="Last Commit" />
+  </a>
+</p>
+
+[Why PrismX?](#-why-prismx) · [Features](#-core-capabilities) · [Architecture](#-architecture) · [Quick Start](#-quick-start) · [MCP & AI API](#-ai-agent-mcp--cdp-integration) · [Security](#-security--privacy-by-default)
+
+</div>
 
 ---
 
-## English
+## ✨ Why PrismX?
 
-### Overview
+Traditional proxy clients force your entire operating system—or every browser tab—through one shared exit at a time. Commercial anti-detect browsers lock automation behind closed subscriptions. Single-IP AI browsers expose only one network identity.
 
-**PrismX** lets every browser tab and every desktop application speak through its own independent proxy exit IP — without affecting unrelated software on your machine — while giving AI agents (Claude Desktop, Cursor, Antigravity, MCP clients, or HTTP scripts) deterministic, token-efficient control over tabs, DOM elements, screenshots, and multi-IP parallel skills.
+**PrismX** refracts traffic like a prism: open a Tokyo tab, a Los Angeles tab, and a direct local tab side by side; route two desktop apps (even two separate installs of the exact same `.exe`) through different countries while leaving every other program untouched on direct internet; and let AI agents drive all of them concurrently over native MCP, HTTP, or CDP.
 
-### Key Features
+| Capability | Traditional VPN / Proxy Clients | Commercial Anti-Detect Browsers | Single-IP AI Browsers | **PrismX (棱镜工作台)** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Per-Tab Exit IP + Storage Isolation** | ❌ Shared system exit | ⚠️ Whole-profile window only | ❌ Single IP | ✅ **Per-tab `Session` + dedicated proxy port** |
+| **Chrome-Style Tab Tear-Off & Split View** | ❌ Not a browser | ⚠️ Window-bound | ⚠️ Basic | ✅ **Cross-window tear-off/merge & split view** |
+| **Surgical Per-App TUN (`process_path` first)** | ⚠️ Global TUN / manual rules | ❌ None | ❌ None | ✅ **Default `direct`; unmatched apps untouched** |
+| **Auto Country-Fastest + Live Failover** | ⚠️ Manual switching | ❌ Static per profile | ❌ N/A | ✅ **24-way speedtest + scheduled failover** |
+| **Native MCP + Multi-IP Parallel AI Skills** | ❌ None | ⚠️ Paid Puppeteer APIs | ⚠️ Single IP | ✅ **Built-in 21-tool MCP + 6-way skill runner** |
+| **Local-First & Zero Telemetry** | ✅ Local | ❌ Cloud sync / SaaS fee | ⚠️ Often cloud-gated | ✅ **100% local state + portable `.exe`** |
 
-- **Edge / Chrome-Style Frameless Browser**
-  - Launches straight into a familiar tabbed browser (`about:home` new tab + Bing/URL omnibox, dark/light theme, split view, in-page find `Ctrl+F`, zoom `50%–200%` / fullscreen `F11`, bookmarks `Ctrl+Shift+O`, history `Ctrl+H`, downloads `Ctrl+J`, page capture `Ctrl+Shift+S`, print `Ctrl+P`, and selective clear-browsing-data `Ctrl+Shift+Delete`).
-  - Drag any tab out to detach into a new window, drag across top tab strips to merge back into another window, reorder tabs smoothly, or right-click tabs for quick window/split actions.
-- **Strict Per-Tab IP & Storage Isolation**
-  - Each tab runs in an isolated Chromium `Session` (`persist:tab-*` or `incognito-*`) pinned to its own local `127.0.0.1:<localPort>` `sing-box` `mixed` inbound, with `disable_non_proxied_udp` enforced for WebRTC and remote DNS resolution through the proxy.
-- **Country Auto-Fastest Grouping, 24-Way Parallel Speed Test & Auto Failover**
-  - Toggle between **Country Grouping** (`country:<CODE>` automatically routes to the lowest-latency healthy node in that country) and **All Nodes** list with search.
-  - Built-in **24-way concurrent latency + exit-IP probing** (`ip-api.com` / `ipwho.is` / `ipify` / `checkip` fallback chain) plus automatic background health monitoring & failover (`CountryHealthMonitor`).
-- **Universal Proxy Import**
-  - Quick-add single **SOCKS5 / HTTP / HTTPS**, bulk `ip:port` / `ip:port:user:pass`, **Clash / Mihomo YAML** (`proxies:`), **WireGuard `.conf`**, **V2Ray / Xray / sing-box** URIs (`vmess://`, `vless://`, `trojan://`, `ss://`, `socks5://`, `http://`, `https://`, `hysteria2://`), Base64 subscriptions, and JSON configs.
-- **Chrome Extensions Support (`.zip` / `.crx` / Unpacked Folder)**
-  - Drag and drop `.zip` or `.crx` (CRX2/CRX3) packages or unpacked folders into the Extensions panel with built-in zip-slip path validation and `_locales` (`__MSG_*__`) metadata parsing.
-  - Enabled extensions sync across persistent sessions with toolbar quick buttons, floating popup windows, and options pages (`chrome-extension://...`).
-- **Windows Per-Application TUN Routing (`PrismXTUN`)**
-  - Routes specific desktop software through distinct exit IPs or country groups via `sing-box` Windows TUN (`PrismXTUN`, `gvisor` stack, MTU `1500`), matching either **exact executable path (`process_path`)** (prioritized first so multiple installs of the same binary remain independent) or **process name (`process_name`)**.
-  - Unmatched applications stay completely unaffected (`route.final: direct`, `dns.final: local-dns`), and Windows Internet Settings system proxy conflicts are automatically disabled during TUN sessions and restored on stop/exit.
-- **AI Agent / MCP / CDP Control Hub**
-  - **Local HTTP Control API** (`http://127.0.0.1:19222/api/v1`): localhost-bound only, blocks cross-origin requests carrying an `Origin` header, enables **Bearer Token authentication by default** (auto-generated token persisted to `state.json` & `agent-endpoint.json`), and includes a one-click Pause/Resume AI kill-switch.
-  - **Zero-Dependency MCP Stdio Server** (`dist/mcp/server.cjs`, also bundled at `resources/scripts/mcp-server.cjs`): auto-discovers URL and Bearer token from `agent-endpoint.json`, exposing 20+ tools (`browser_snapshot`, `browser_screenshot`, `browser_click`, `browser_type`, `browser_set_tab_proxy`, `browser_install_extension_zip`, `browser_run_skill`, etc.).
-  - **DOM & Background Multi-IP Intelligence**: traverses **open Shadow DOM** and **same-origin `iframe`s**, assigns compact `[eN]` element refs and Markdown snapshots, supports Set-of-Marks annotated screenshots, executes multi-IP skills across up to 6 background tabs simultaneously, and aggregates consecutive agent actions into replayable session tasks.
-  - **Standard CDP Endpoint** (`http://127.0.0.1:9222`) for Playwright / Puppeteer / Chrome DevTools integrations.
+---
 
-### Quick Start
+## 🚀 Core Capabilities
+
+### 1. Multi-IP Isolated Chromium Browser
+- **Strict Per-Tab Isolation**: Every tab runs in its own Chromium `Session` (`persist:tab-*` or `incognito-*`) pinned to a dedicated `127.0.0.1:<localPort>` `sing-box` `mixed` inbound (`21001+`). Cookies, cache, localStorage, and IP identities never leak across tabs.
+- **WebRTC & DNS Leak Hardening**: Enforces `disable_non_proxied_udp` at the Chromium CLI level and routes tab DNS resolution through each tab's assigned proxy outbound.
+- **Familiar Edge / Chrome Workflow**: Frameless window, `about:home` hub with quick-route cards, dark/light themes, split view, bookmarks (`Ctrl+D` / `Ctrl+Shift+O`), history (`Ctrl+H`), downloads (`Ctrl+J`), find-in-page (`Ctrl+F`), zoom (`50%–200%`), fullscreen (`F11`), screenshot capture (`Ctrl+Shift+S`), print (`Ctrl+P`), and selective data clearing (`Ctrl+Shift+Delete`).
+- **Natural Tab Tear-Off & Merging**: Drag any tab out past the strip to spawn an independent window, or drag a tab back onto another window's tab bar to merge it seamlessly.
+
+### 2. Surgical Windows Per-App TUN Router (`PrismXTUN`)
+- **`gvisor` Stack + Auto System-Proxy Guard**: Runs an elevated Windows helper (`scripts/tun-helper.cjs`) spawning `sing-box` TUN (`PrismXTUN`, `gvisor` stack, MTU `1500`). Automatically detects active Windows Internet Settings proxies (e.g., third-party `127.0.0.1:10808`), lets you temporarily disable them in one click to avoid TUN bypass, and restores them automatically on stop or app exit.
+- **Zero Collateral Routing**: `route.final` is `direct` (unless customized) and `dns.final` is `local-dns` — applications without a matching rule continue using your normal local connection unaffected.
+- **Multi-Install Safe (`process_path` Priority)**: Rules created from the auto-scanned app list match by full executable path (`process_path`) before `process_name`, keeping two installations of the same binary (e.g., two Slack/Discord/Python builds) on independent routes, while built-in loop prevention keeps `sing-box.exe` (`browser-core`) traffic direct.
+- **Live Rule Speed Testing**: Test individual rules or all configured app rules directly inside the Software Routing view with real-time latency chips, exit IPs, and freshness timestamps.
+
+### 3. Country Auto-Fastest Grouping & Self-Healing Failover
+- **Country Buckets (`country:<CODE>`)**: Nodes are automatically grouped by country/region (`JP`, `US`, `SG`, `HK`, `MY`, `DE`, etc.). Assigning `country:JP` to a tab or app automatically resolves to the lowest-latency healthy node in Japan.
+- **24-Way Concurrent Speedtest & Exit IP Chain**: Probes up to 24 nodes in parallel and verifies real exit IPs via a multi-provider fallback chain (`ip-api.com` → `ipwho.is` → `api.ipify.org` → `checkip.amazonaws.com`).
+- **Background `CountryHealthMonitor`**: Runs on startup (`3s`), on stale selection (`> 5 min` or error), and on a configurable interval (`2 / 5 / 10 / 30 min` or off). If an active country winner times out or slows above `1500 ms`, it immediately probes backup nodes in that country, fails over, refreshes affected browser sessions, and hot-reloads `PrismXTUN` only when resolved targets actually change.
+
+### 4. AI Agent Hub, Zero-Dependency MCP Server & CDP
+- **Built-In `PrismX AI Hub`**: Dashboard displaying connected MCP/HTTP/CDP clients, token-savings telemetry (structured `[eN]` snapshots vs raw HTML characters), live action logs, one-click **Pause / Resume AI** kill-switch, and a Skill Workbench.
+- **Background Multi-IP Skill Fan-Out**: Run reusable skills concurrently across up to **6** selected nodes or country groups in background tabs (e.g., compare search results, geo-IP outputs, or regional page content simultaneously without stealing window focus).
+- **Deep DOM & Session Task Aggregation**: `pageBridge` traverses **open Shadow DOM** roots and **same-origin `iframe`s**, assigns compact `[e1..eN]` element refs, supports **Set-of-Marks** annotated screenshots, and groups consecutive agent actions into replayable session tasks ("Save as Skill").
+
+### 5. Chrome Extensions & Universal Node Importer
+- **`.zip` / `.crx` / Unpacked Extensions**: Drag-and-drop `.zip`, `.crx` (CRX2/CRX3), or unpacked extension folders with Zip-Slip path sanitization, `_locales` (`__MSG_*__`) manifest localization, toolbar action badges, floating popup windows, and options pages.
+- **Universal Parser**: Import single `SOCKS5 / HTTP / HTTPS`, bulk `ip:port` / `ip:port:user:pass`, **Clash / Mihomo YAML**, **WireGuard `.conf`**, `vmess://`, `vless://` (including Reality), `trojan://`, `ss://`, `hysteria2://`, Base64 subscriptions, and JSON configs.
+
+---
+
+## 🏗 Architecture
+
+```mermaid
+flowchart LR
+  subgraph UI["Renderer UI (React 19 + Vite)"]
+    Browser["Tab Strip & Split View"]
+    Routing["Software Routing & Rule Speedtest"]
+    AiHub["PrismX AI Hub & Skills"]
+  end
+
+  subgraph Main["Electron 35 Main Process"]
+    TM["TabManager (Per-Tab Session)"]
+    HM["CountryHealthMonitor (Auto Failover)"]
+    EM["ExtensionManager (.zip / .crx)"]
+    AgentAPI["AgentControlServer (127.0.0.1:19222 + Bearer)"]
+    CDP["Chromium CDP (127.0.0.1:9222)"]
+  end
+
+  subgraph Core["sing-box v1.14 Dual-Core"]
+    BC["browser-core (mixed 127.0.0.1:21001+)"]
+    TH["UAC Helper -> tun-core (PrismXTUN / gvisor / MTU 1500)"]
+  end
+
+  Clients["AI Clients (Claude / Cursor / Antigravity / Scripts)"] -->|stdio MCP| MCP["prismx-mcp (dist/mcp/server.cjs)"]
+  MCP -->|HTTP + Bearer| AgentAPI
+  Clients -->|Playwright / Puppeteer| CDP
+  AgentAPI --> TM
+  Browser --> TM
+  Routing --> TH
+  HM -->|Probe & Failover| BC
+  HM -->|Hot Reload on Change| TH
+  TM -->|Per-Tab Proxy| BC
+  Apps["Selected Windows Apps (process_path / process_name)"] -->|Wintun Packets| TH
+  BC -->|Direct / Proxy Outbound| Net(("Multi-Region Internet Exits"))
+  TH -->|Matched Apps -> Proxy / Unmatched -> Direct| Net
+```
+
+---
+
+## ⚡ Quick Start
+
+### Prerequisites
+
+- **OS**: Windows 10 / 11 (x64)
+- **Runtime**: Node.js 22+ (Node 24 LTS recommended) & npm (`npm.cmd` in PowerShell)
+- **Privileges**: Standard user works for all browser, extension, AI/MCP, and speedtest features; starting **Software Routing (`PrismXTUN`)** prompts once for UAC Administrator elevation.
+
+### Run from Source
 
 ```powershell
-# 1. Install dependencies (PowerShell: use npm.cmd)
+# 1. Install dependencies (mirror optional in Mainland China)
 $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"
 npm.cmd install
 
-# 2. Download sing-box v1.14 kernel binary (bin/sing-box.exe)
+# 2. Download sing-box v1.14 kernel binary -> bin/sing-box.exe
 npm.cmd run download:singbox
 
-# 3. Build and launch PrismX
+# 3. Build all bundles and launch PrismX
 npm.cmd start
 ```
 
-### Build, Test & Package Standalone `.exe`
+### Development, Verification & Packaging Commands
 
-```powershell
-npm.cmd run typecheck     # TypeScript check (tsc --noEmit)
-npm.cmd run build         # Bundle main, preload, MCP server & renderer UI
-npm.cmd test              # Run parser, sing-box check/run, extension, MCP/HTTP & per-app isolation tests
-npm.cmd run package:win   # Package portable Windows app -> release/PrismX-win-x64/PrismX.exe
-```
+| Command | Description |
+| :--- | :--- |
+| `npm.cmd run typecheck` | Run TypeScript type check across main, preload, MCP, renderer, and shared modules (`tsc --noEmit`). |
+| `npm.cmd run build` | Bundle `dist/main/index.cjs`, `dist/preload/index.cjs`, `dist/mcp/server.cjs`, and `dist/renderer/`. |
+| `npm.cmd test` | Run all **7 test suites / 27 tests** (proxy parser, real `sing-box check/run`, country grouping, `.zip`/CRX3 extensions, HTTP/MCP server + skills, `CountryHealthMonitor` failover, and `process_path` priority). |
+| `electron . --smoke-test` | Boot Electron headlessly to verify IPC registration, `TabManager`, `ExtensionManager`, and `sing-box` lifecycle (`SMOKE_TEST_OK`). |
+| `npm.cmd run package:win` | Package standalone portable Windows build into `release/PrismX-win-x64/PrismX.exe`. |
 
-### Connecting MCP Clients (e.g. Claude Desktop / Cursor / Antigravity)
+---
 
-> Tip: In the **PrismX AI Hub -> 接口设置**, click **Copy MCP JSON** to copy the exact pre-filled path and token.
+## 🤖 AI Agent, MCP & CDP Integration
+
+### 1. Connect via MCP (`stdio`)
+
+In **PrismX AI Mode -> Interface Settings**, click **Copy MCP JSON** to copy your exact local configuration, or add the snippet below to **Claude Desktop**, **Cursor**, **Windsurf**, or **Antigravity**:
 
 ```json
 {
@@ -76,71 +168,106 @@ npm.cmd run package:win   # Package portable Windows app -> release/PrismX-win-x
 }
 ```
 
-When `PrismX.exe` is running, the MCP server automatically reads the live URL and Bearer token from `%APPDATA%/prismx/agent-endpoint.json` (with fallback to `PRISMX_API_URL` / `PRISMX_API_TOKEN` environment variables).
+When PrismX is running, the zero-dependency MCP server automatically reads the live URL and Bearer token from `%APPDATA%/prismx/agent-endpoint.json` (with `PRISMX_API_URL` and `PRISMX_API_TOKEN` environment variable overrides supported).
+
+<details>
+<summary><strong>Inspect all 21 built-in MCP tools (click to expand)</strong></summary>
+
+| Category | Tools | Purpose |
+| :--- | :--- | :--- |
+| **Health & Discovery** | `browser_health`, `browser_list_nodes` | Verify API/CDP status and list proxy nodes, latencies, countries, and exit IPs. |
+| **Tab & Window Control** | `browser_list_tabs`, `browser_create_tab`, `browser_close_tab`, `browser_activate_tab`, `browser_detach_tab` | Open tabs on specific nodes or `country:<CODE>`, activate/close, or tear off into windows. |
+| **Navigation & Perception** | `browser_navigate`, `browser_snapshot`, `browser_screenshot` | Navigate URLs, extract token-efficient `[eN]` DOM + Markdown snapshots (Shadow DOM & same-origin iframes), capture Set-of-Marks screenshots. |
+| **Deterministic Actions** | `browser_click`, `browser_type`, `browser_press_key`, `browser_select`, `browser_scroll`, `browser_wait`, `browser_eval` | Interact with elements via `[eN]` refs or selectors, wait for text/network/state, run page JS. |
+| **Routing, Extensions & Skills** | `browser_set_tab_proxy`, `browser_install_extension_zip`, `browser_list_skills`, `browser_run_skill` | Hot-switch a tab's exit IP, install `.zip`/`.crx` extensions, list skills, and fan out multi-IP skills concurrently. |
+
+</details>
+
+### 2. Local HTTP Control API (`127.0.0.1:19222`)
+
+Bearer authentication is enabled by default. Copy your token from **PrismX AI Hub** or `%APPDATA%/prismx/agent-endpoint.json`:
+
+```powershell
+# PowerShell example: create a Japanese tab and fetch its compact DOM snapshot
+$headers = @{ Authorization = "Bearer <YOUR_TOKEN>"; "X-Agent-Client" = "my-script" }
+$tab = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:19222/api/v1/tabs" `
+  -Headers $headers -ContentType "application/json" `
+  -Body '{"url":"https://api.ip.sb/geoip","nodeId":"country:JP"}'
+Invoke-RestMethod -Uri "http://127.0.0.1:19222/api/v1/tabs/$($tab.tab.id)/snapshot" -Headers $headers
+```
+
+### 3. Standard CDP (`127.0.0.1:9222`)
+
+Connect Playwright, Puppeteer, or Chrome DevTools directly to `http://127.0.0.1:9222` (enabled by default).
 
 ---
 
-## 简体中文
+## 🌐 Supported Proxy Protocols & Formats
 
-### 项目简介
+| Type | Supported Formats |
+| :--- | :--- |
+| **Share URIs** | `vmess://`, `vless://` (Reality / XTLS / WS / gRPC), `trojan://`, `ss://` (SIP002 & legacy Base64), `hysteria2://`, `socks://` / `socks5://`, `http://` / `https://` |
+| **Subscriptions & Configs** | Base64 multi-line subscriptions, Clash / Mihomo YAML (`proxies:`), V2Ray/Xray/sing-box JSON outbounds, WireGuard `.conf` (`[Interface]` + `[Peer]`) |
+| **Quick Batch Lines** | `ip:port`, `ip:port:user:pass` (with selectable default SOCKS5 or HTTP protocol) |
 
-**PrismX（棱镜工作台）** 是一款专为多账号环境、自动化 Agent 与本机软件独立网络出口打造的 Windows 桌面工作台：让浏览器**每个标签页**与本机**不同软件**各自走独立代理 IP，同时确保**未配置规则的其他本机软件完全不受影响，继续本机直连**；并内置面向大模型优化的 **HTTP API + MCP Server + CDP** 控制中枢。
+---
 
-### 核心特性
+## 🔐 Security & Privacy by Default
 
-- **Edge / Chrome 风格直达浏览器**
-  - 打开即进入浏览器，无边框窗口搭配原生窗口控制与浅色 / 深色主题切换；支持书签星标（`Ctrl+D` / `Ctrl+Shift+O`）、历史记录（`Ctrl+H`）、下载管理（`Ctrl+J`）、页内查找（`Ctrl+F`）、缩放（`50%–200%` / `F11` 全屏）、双标签并排分屏、网页截图（`Ctrl+Shift+S`）、打印（`Ctrl+P`）以及分类清理浏览数据（`Ctrl+Shift+Delete`）。
-  - 支持鼠标按住标签页向外拖出拆分为独立窗口、拖至其他窗口顶部标签栏合并、同窗口拖拽排序以及右键标签页快捷菜单。
-- **每标签页独立 IP + 独立 Cookie / 存储隔离**
-  - 每个标签页使用独立的 Chromium `Session`（`persist:tab-*` 或临时 `incognito-*`），绑定各自的 `127.0.0.1:<localPort>` `sing-box` 本地入口，并强制开启 WebRTC 防非代理 UDP 泄漏与远程 DNS 解析。
-- **按国家自动最快归类 + 24 路并发测速与断线自动切换**
-  - 新标签页与出口抽屉支持 **「按国家归类（自动选延迟最低健康节点）」** 与 **「显示全部节点」** 两种视图，悬停卡片自动探测并展示真实出口 IP 与地理位置。
-  - 支持 **24 路并发测速 + 真实出口 IP 检测**，以及后台 `CountryHealthMonitor` 定时巡检与失效节点自动切换。
-- **全能代理导入**
-  - 支持快速手动添加 **SOCKS5 / HTTP / HTTPS**、批量 `ip:port(:user:pass)`、**Clash / Mihomo YAML**（`proxies:`）、**WireGuard `.conf`**，以及 **V2Ray / Xray / sing-box** 分享链接（`vmess://`、`vless://`、`trojan://`、`ss://`、`socks5://`、`http://`、`https://`、`hysteria2://`）、Base64 订阅与 JSON 配置。
-- **Chrome 扩展插件支持（`.zip` / `.crx` / 解压目录）**
-  - 支持直接拖拽 `.zip` 或 `.crx`（含 CRX2 / CRX3）插件包或选择解压目录导入，内置 Zip-Slip 路径安全校验与 `_locales` 多语言清单解析，工具栏显示快捷扩展图标并支持独立弹窗与选项页。
-- **Windows 本机应用按进程 TUN 分流（未规则应用不受影响）**
-  - 通过 `sing-box` 原生 Windows TUN 虚拟网卡（`PrismXTUN`，默认 `gvisor` 协议栈、MTU `1500`），按 **完整可执行文件路径（`process_path`，优先匹配，确保多路径同名程序互不干扰）** 或 **进程名（`process_name`）** 为本机不同软件分配不同出口节点、直连或拦截。
-  - 未命中的其他本机软件默认直连（`route.final = direct`、`dns.final = local-dns`），不走代理；开启 TUN 时自动检测并临时关闭 Windows 系统代理以防分流冲突，停止或退出时自动还原并清理虚拟网卡与 helper 进程。
-- **AI Agent / MCP / CDP 控制中枢**
-  - **本地 HTTP Agent API**（`http://127.0.0.1:19222/api/v1`）：仅监听 `127.0.0.1`，拦截所有跨源 `Origin` 请求，**默认启用随机 32 位十六进制 Bearer Token 鉴权**，工作台侧边栏提供一键「暂停 / 恢复 AI 控制」急停开关。
-  - **零依赖内置 MCP Server**（`dist/mcp/server.cjs` / 打包后 `resources/scripts/mcp-server.cjs`）：自动读取 `agent-endpoint.json` 中的端口与 Token，提供 20+ 工具（导航、截图、点击、输入、按键、等待、脚本、代理切换、扩展安装、多 IP 并发技能）。
-  - **大模型友好的页面桥接**：结构化 Markdown 摘要 + `[eN]` 交互元素索引 + Set-of-Marks 标注截图，支持穿透 **开放 Shadow DOM** 与 **同源 `iframe`**；支持多路后台无焦点并发技能执行（最多 6 路 IP 并行对比）与 60 秒窗口内的连续操作任务聚合，可直接一键存为可复用技能。
-  - **标准 CDP 接口**（`http://127.0.0.1:9222`）：可直接对接 Playwright、Puppeteer 等常规自动化工具。
+- **Loopback-Only Control Plane**: `AgentControlServer` binds exclusively to `127.0.0.1` and rejects any browser cross-origin request carrying an `Origin` header (`403 Forbidden`).
+- **Auto-Generated Bearer Token**: Fresh installs automatically generate a 32-character random hex token (`requireAuth: true`) shared locally via `agent-endpoint.json`.
+- **One-Click AI Kill-Switch**: Immediately pause all external MCP/HTTP mutations (`423 Locked`) from the AI Hub header without closing your browser tabs.
+- **Zip-Slip Protection**: `.zip` and `.crx` extension extractors reject `..` traversal or absolute paths before writing any file to disk.
+- **Clean Network Teardown**: `tun-helper.cjs` watches parent PID liveness, terminates `sing-box` TUN cleanly when PrismX exits, and automatically restores any Windows system proxy disabled during TUN activation.
 
-### 快速开始
+---
 
-```powershell
-# 1. 安装依赖（Windows PowerShell 建议使用 npm.cmd）
-$env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"
-npm.cmd install
+## 📁 Project Structure
 
-# 2. 下载 sing-box v1.14 内核（bin/sing-box.exe）
-npm.cmd run download:singbox
-
-# 3. 编译并启动
-npm.cmd start
+```text
+multiroute-browser/
+├── docs/assets/
+│   └── prismx-logo.svg              # PrismX geometric SVG logo
+├── scripts/
+│   ├── build-main.mjs               # esbuild bundler for main, preload & MCP server
+│   ├── download-singbox.mjs         # Downloads official sing-box v1.14 Windows binary
+│   ├── package-win.mjs              # Packages standalone release/PrismX-win-x64/PrismX.exe
+│   ├── run-tests.mjs                # Runs tests/core.test.ts via Node test runner
+│   └── tun-helper.cjs               # Elevated UAC Windows TUN lifecycle & IPC daemon
+├── src/
+│   ├── main/
+│   │   ├── agent/                   # HTTP API server (agentServer.ts) & DOM bridge (pageBridge.ts)
+│   │   ├── browser/                 # Tab/Session isolation (tabManager.ts) & .zip/.crx extensions (extensionManager.ts)
+│   │   ├── core/                    # sing-box config builder, manager, node tester, health monitor & system proxy helper
+│   │   ├── parsers/                 # Universal URI/YAML/WireGuard/JSON proxy parser
+│   │   ├── storage/                 # Atomic state persistence & legacy data migration (store.ts)
+│   │   ├── system/                  # Windows installed & running app scanner (processScanner.ts)
+│   │   └── index.ts                 # Electron main entrypoint, windows, IPC, CDP & skill runner
+│   ├── mcp/
+│   │   └── server.ts                # Zero-dependency stdio MCP server (21 tools)
+│   ├── preload/
+│   │   └── index.ts                 # Context-isolated IPC bridge
+│   ├── renderer/
+│   │   ├── components/              # BrowserWorkspace, AiHubView, AppRoutingView, NodesView, SettingsView, etc.
+│   │   └── lib/                     # Typed preload wrapper, icons, themes & formatters
+│   └── shared/
+│       ├── countryGroups.ts         # Country detection & fastest healthy node resolution
+│       └── types.ts                 # Shared TypeScript contracts
+└── tests/
+    └── core.test.ts                 # 7 suites / 27 automated tests (unit + real sing-box + MCP/HTTP)
 ```
 
-### 常用开发、测试与打包命令
+---
 
-- `npm.cmd run typecheck`：运行 TypeScript 类型检查（`tsc --noEmit`）
-- `npm.cmd run build`：编译主进程 (`dist/main/index.cjs`)、预加载脚本 (`dist/preload/index.cjs`)、MCP Server (`dist/mcp/server.cjs`) 与前端界面 (`dist/renderer`)
-- `npm.cmd test`：运行代理/订阅解析、`sing-box.exe check/run` 多 IP 端到端路由、扩展加载、Agent/MCP 服务及多软件进程分流隔离测试
-- `npm.cmd run package:win`：打包绿色免安装 Windows 独立程序到 `release/PrismX-win-x64/PrismX.exe`
+## 🗺 Roadmap
 
-### MCP 客户端接入示例（Claude Desktop / Cursor / Antigravity）
+- [ ] Pre-built GitHub Actions CI & signed Windows Releases
+- [ ] Optional per-tab Canvas / Timezone / Language fingerprint presets aligned to exit country
+- [ ] macOS & Linux TUN / helper parity
+- [ ] Built-in traffic & per-rule bandwidth metrics from `sing-box` Clash API
 
-> 提示：在桌面端 **「PrismX 棱镜 AI -> 接口设置」** 页面点击 **「复制 MCP JSON 配置」** 可一键复制当前环境的完整配置。
+---
 
-```json
-{
-  "mcpServers": {
-    "prismx": {
-      "command": "node",
-      "args": ["C:/path/to/multiroute-browser/dist/mcp/server.cjs"]
-    }
-  }
-}
-```
+## ⚠️ Disclaimer
+
+PrismX is built strictly for legitimate network engineering, multi-region QA testing, localization verification, isolated browser workspaces, and AI agent research. Users are solely responsible for complying with applicable local laws, network policies, and target service terms of use.
