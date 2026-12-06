@@ -1,73 +1,27 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="PrismX Logo">
   <defs>
-    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0F172A" />
-      <stop offset="55%" stop-color="#1E1B4B" />
-      <stop offset="100%" stop-color="#0F172A" />
+    <linearGradient id="px-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4F46E5" />
+      <stop offset="52%" stop-color="#0EA5E9" />
+      <stop offset="100%" stop-color="#10B981" />
     </linearGradient>
-    <linearGradient id="border-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.7" />
-      <stop offset="50%" stop-color="#818CF8" stop-opacity="0.6" />
-      <stop offset="100%" stop-color="#C084FC" stop-opacity="0.7" />
+    <linearGradient id="px-rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.38" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08" />
     </linearGradient>
-    <linearGradient id="prism-fill" x1="25%" y1="10%" x2="80%" y2="95%">
-      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.32" />
-      <stop offset="50%" stop-color="#818CF8" stop-opacity="0.18" />
-      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.28" />
-    </linearGradient>
-    <linearGradient id="prism-stroke" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#E0F2FE" />
-      <stop offset="55%" stop-color="#7DD3FC" />
-      <stop offset="100%" stop-color="#C084FC" />
-    </linearGradient>
-    <linearGradient id="ray-in" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#F8FAFC" stop-opacity="0.15" />
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.98" />
-    </linearGradient>
-    <linearGradient id="ray-cyan" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#38BDF8" />
-      <stop offset="100%" stop-color="#22D3EE" stop-opacity="0.95" />
-    </linearGradient>
-    <linearGradient id="ray-indigo" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#818CF8" />
-      <stop offset="100%" stop-color="#34D399" stop-opacity="0.95" />
-    </linearGradient>
-    <linearGradient id="ray-violet" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#C084FC" />
-      <stop offset="100%" stop-color="#F472B6" stop-opacity="0.95" />
-    </linearGradient>
-    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
-      <feGaussianBlur stdDeviation="2.5" result="blur" />
-      <feMerge>
-        <feMergeNode in="blur" />
-        <feMergeNode in="SourceGraphic" />
-      </feMerge>
-    </filter>
   </defs>
 
-  <!-- Rounded dark container with subtle spectral rim so it pops on both light and dark GitHub themes -->
-  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg-grad)" stroke="url(#border-grad)" stroke-width="2" />
+  <rect x="4" y="4" width="120" height="120" rx="34" fill="url(#px-bg)" stroke="url(#px-rim)" stroke-width="2" />
 
-  <!-- Soft ambient aura behind prism -->
-  <circle cx="64" cy="64" r="34" fill="#6366F1" fill-opacity="0.14" />
-
-  <!-- Incoming unified traffic beam -->
-  <line x1="16" y1="68" x2="46" y2="62" stroke="url(#ray-in)" stroke-width="4" stroke-linecap="round" filter="url(#glow)" />
-
-  <!-- Three refracted spectral exit routes (representing independent exit IPs) -->
-  <line x1="78" y1="54" x2="110" y2="38" stroke="url(#ray-cyan)" stroke-width="3.6" stroke-linecap="round" filter="url(#glow)" />
-  <line x1="82" y1="64" x2="112" y2="64" stroke="url(#ray-indigo)" stroke-width="3.6" stroke-linecap="round" filter="url(#glow)" />
-  <line x1="78" y1="74" x2="110" y2="90" stroke="url(#ray-violet)" stroke-width="3.6" stroke-linecap="round" filter="url(#glow)" />
-
-  <!-- Endpoint nodes on the three exit rays -->
-  <circle cx="110" cy="38" r="3.4" fill="#22D3EE" />
-  <circle cx="112" cy="64" r="3.4" fill="#34D399" />
-  <circle cx="110" cy="90" r="3.4" fill="#F472B6" />
-
-  <!-- Geometric glass prism -->
-  <polygon points="64,26 92,90 36,90" fill="url(#prism-fill)" stroke="url(#prism-stroke)" stroke-width="3" stroke-linejoin="round" />
-
-  <!-- Inner refraction facet highlight -->
-  <polyline points="64,26 64,90" stroke="#E0F2FE" stroke-opacity="0.24" stroke-width="1.5" />
-  <polygon points="46,62 80,54 83,74" fill="#FFFFFF" fill-opacity="0.14" />
+  <text
+    x="64"
+    y="66"
+    text-anchor="middle"
+    dominant-baseline="central"
+    fill="#FFFFFF"
+    font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Inter, Helvetica Neue, Arial, sans-serif"
+    font-size="48"
+    font-weight="800"
+    letter-spacing="-1.5"
+  >PX</text>
 </svg>
