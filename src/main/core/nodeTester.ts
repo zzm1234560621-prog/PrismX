@@ -267,6 +267,50 @@ async function probeProxyWarmLatency(
   }
 }
 
+const EWMA_ALPHA = 0.35;
+const PROBE_WINDOW_MAX = 20;
+
+export function updateNodeProbeTelemetry(
+  node: ProxyNode,
+  latencyMs: number | null
+): Pick<
+  ProxyNode,
+  'ewmaLatencyMs' | 'probeSuccessCount' | 'probeTotalCount' | 'consecutiveFailures'
+> {
+  let prevTotal = Math.max(0, node.probeTotalCount ?? 0);
+  let prevSuccess = Math.min(prevTotal, Math.max(0, node.probeSuccessCount ?? 0));
+  if (prevTotal >= PROBE_WINDOW_MAX) {
+    prevTotal = prevTotal * 0.85;
+    prevSuccess = prevSuccess * 0.85;
+  }
+
+  if (typeof latencyMs === 'number' && Number.isFinite(latencyMs) && latencyMs > 0) {
+    const prevEwma =
+      typeof node.ewmaLatencyMs === 'number' && node.ewmaLatencyMs > 0
+        ? node.ewmaLatencyMs
+        : typeof node.latencyMs === 'number' && node.latencyMs > 0
+          ? node.latencyMs
+          : null;
+    const ewmaLatencyMs =
+      prevEwma !== null
+        ? Math.round(EWMA_ALPHA * latencyMs + (1 - EWMA_ALPHA) * prevEwma)
+        : Math.round(latencyMs);
+    return {
+      ewmaLatencyMs,
+      probeSuccessCount: Number((prevSuccess + 1).toFixed(4)),
+      probeTotalCount: Number((prevTotal + 1).toFixed(4)),
+      consecutiveFailures: 0,
+    };
+  }
+
+  return {
+    ewmaLatencyMs: node.ewmaLatencyMs,
+    probeSuccessCount: Number(prevSuccess.toFixed(4)),
+    probeTotalCount: Number((prevTotal + 1).toFixed(4)),
+    consecutiveFailures: (node.consecutiveFailures ?? 0) + 1,
+  };
+}
+
 /**
  * Probe a single node: latency first, then optional exit IP / location lookup.
  * Never throws — failures are reported through `latencyMs: null` + `testError`.
@@ -310,6 +354,7 @@ export async function testProxyNode(
   if (latencyMs === null) {
     return {
       ...node,
+      ...updateNodeProbeTelemetry(node, null),
       latencyMs: null,
       lastTestedAt: testedAt,
       testError: lastError,
@@ -318,6 +363,7 @@ export async function testProxyNode(
 
   const result: ProxyNode = {
     ...node,
+    ...updateNodeProbeTelemetry(node, latencyMs),
     latencyMs,
     lastTestedAt: testedAt,
     testError: undefined,

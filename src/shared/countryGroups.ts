@@ -418,14 +418,90 @@ export function detectNodeCountry(node: Pick<ProxyNode, 'name' | 'exitLocation'>
   return OTHER_COUNTRY;
 }
 
+/**
+ * Composite node quality score (lower is better; Infinity = errored / untested).
+ * Uses EWMA latency when available, penalizes packet/probe failure rate, and
+ * heavily penalizes consecutive failures while keeping `score === latencyMs`
+ * for freshly-tested single-probe nodes.
+ */
+export function computeNodeQualityScore(node: ProxyNode): number {
+  if (node.testError) return Number.POSITIVE_INFINITY;
+  const base =
+    typeof node.ewmaLatencyMs === 'number' && node.ewmaLatencyMs > 0
+      ? node.ewmaLatencyMs
+      : typeof node.latencyMs === 'number' && node.latencyMs > 0
+        ? node.latencyMs
+        : Number.POSITIVE_INFINITY;
+  if (!Number.isFinite(base)) return Number.POSITIVE_INFINITY;
+
+  const total = node.probeTotalCount ?? 0;
+  const success = Math.min(total, node.probeSuccessCount ?? total);
+  const failRate = total >= 2 ? Math.max(0, (total - success) / total) : 0;
+  const failures = node.consecutiveFailures ?? 0;
+  return base * (1 + 2.5 * failRate) + failures * 500;
+}
+
+/**
+ * Sort nodes by composite quality first, then untested healthy nodes, then errored nodes.
+ */
+export function rankNodesByQuality(nodes: ProxyNode[]): ProxyNode[] {
+  return [...nodes].sort((a, b) => {
+    const sa = computeNodeQualityScore(a);
+    const sb = computeNodeQualityScore(b);
+    if (sa !== sb) return sa - sb;
+    const ea = a.testError ? 1 : 0;
+    const eb = b.testError ? 1 : 0;
+    return ea - eb;
+  });
+}
+
 export function pickFastestNode(nodes: ProxyNode[]): ProxyNode | null {
   if (nodes.length === 0) return null;
-  const tested = nodes
-    .filter((n) => !n.testError && typeof n.latencyMs === 'number' && n.latencyMs > 0)
-    .sort((a, b) => (a.latencyMs as number) - (b.latencyMs as number));
-  if (tested.length > 0) return tested[0];
+  const scored = nodes
+    .filter((n) => Number.isFinite(computeNodeQualityScore(n)))
+    .sort((a, b) => computeNodeQualityScore(a) - computeNodeQualityScore(b));
+  if (scored.length > 0) return scored[0];
   const healthy = nodes.find((n) => !n.testError);
   return healthy ?? nodes[0];
+}
+
+/**
+ * Hysteresis-guarded selection to avoid flapping between similarly fast nodes:
+ * keep the healthy incumbent unless a challenger beats it by >= 20% AND >= 50ms.
+ */
+export function pickBestNodeWithHysteresis(
+  nodes: ProxyNode[],
+  currentNodeId?: string | null,
+  failoverLatencyMs = 1500
+): ProxyNode | null {
+  const challenger = pickFastestNode(nodes);
+  if (!currentNodeId || !challenger || challenger.id === currentNodeId) {
+    return challenger;
+  }
+
+  const current = nodes.find((n) => n.id === currentNodeId);
+  if (!current || current.testError) return challenger;
+
+  const currentRtt =
+    typeof current.latencyMs === 'number' && current.latencyMs > 0
+      ? current.latencyMs
+      : typeof current.ewmaLatencyMs === 'number' && current.ewmaLatencyMs > 0
+        ? current.ewmaLatencyMs
+        : Number.POSITIVE_INFINITY;
+  if (!Number.isFinite(currentRtt) || currentRtt > failoverLatencyMs) {
+    return challenger;
+  }
+
+  const currentScore = computeNodeQualityScore(current);
+  const challengerScore = computeNodeQualityScore(challenger);
+  if (
+    Number.isFinite(currentScore) &&
+    !(challengerScore <= currentScore * 0.8 && currentScore - challengerScore >= 50)
+  ) {
+    return current;
+  }
+
+  return challenger;
 }
 
 export function groupNodesByCountry(nodes: ProxyNode[]): CountryGroup[] {
@@ -443,11 +519,7 @@ export function groupNodesByCountry(nodes: ProxyNode[]): CountryGroup[] {
 
   const groups: CountryGroup[] = [];
   for (const { info, nodes: list } of map.values()) {
-    const sortedNodes = [...list].sort((a, b) => {
-      const la = !a.testError && typeof a.latencyMs === 'number' && a.latencyMs > 0 ? a.latencyMs : Number.MAX_SAFE_INTEGER;
-      const lb = !b.testError && typeof b.latencyMs === 'number' && b.latencyMs > 0 ? b.latencyMs : Number.MAX_SAFE_INTEGER;
-      return la - lb;
-    });
+    const sortedNodes = rankNodesByQuality(list);
     const fastestNode = pickFastestNode(sortedNodes);
     const testedCount = sortedNodes.filter(
       (n) => !n.testError && typeof n.latencyMs === 'number' && n.latencyMs > 0,
@@ -467,8 +539,8 @@ export function groupNodesByCountry(nodes: ProxyNode[]): CountryGroup[] {
   }
 
   return groups.sort((a, b) => {
-    const la = a.bestLatencyMs ?? Number.MAX_SAFE_INTEGER;
-    const lb = b.bestLatencyMs ?? Number.MAX_SAFE_INTEGER;
+    const la = a.fastestNode ? computeNodeQualityScore(a.fastestNode) : Number.MAX_SAFE_INTEGER;
+    const lb = b.fastestNode ? computeNodeQualityScore(b.fastestNode) : Number.MAX_SAFE_INTEGER;
     if (la !== lb) return la - lb;
     return b.nodes.length - a.nodes.length;
   });

@@ -27,6 +27,8 @@ import { describe, test } from 'node:test';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { CountryHealthMonitor, collectActiveTargets, computeResolvedTunSignature } from '../src/main/core/countryHealthMonitor.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
+import { computeNodeQualityScore, pickBestNodeWithHysteresis, pickFastestNode } from '../src/shared/countryGroups.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
 import { getCountryLocale, resolveLocaleForTarget } from '../src/shared/countryLocale.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildSearchUrl, getSearchEngineDisplay } from '../src/shared/searchEngines.ts';
@@ -3519,6 +3521,167 @@ describe('v2rayN-inspired transport & TUN speed optimizations', () => {
     if (SINGBOX_AVAILABLE) {
       assertCheckOk(runSingboxCheck(browserCfg, 'speed-opt-browser'), 'speed-optimized browser config');
       assertCheckOk(runSingboxCheck(tunCfg, 'speed-opt-tun'), 'speed-optimized TUN config');
+    }
+  });
+});
+
+describe('Universal algorithmic speed optimizations (v1.2.0)', () => {
+  test('computeNodeQualityScore penalizes packet loss/failures and pickBestNodeWithHysteresis prevents jitter flapping', () => {
+    const flakyFast = parseClean('socks5://1.1.1.1:1080#SG-Flaky')[0];
+    flakyFast.latencyMs = 300;
+    flakyFast.ewmaLatencyMs = 300;
+    flakyFast.probeTotalCount = 10;
+    flakyFast.probeSuccessCount = 6; // 40% failures
+
+    const reliableFast = parseClean('socks5://1.1.1.2:1080#SG-Reliable')[0];
+    reliableFast.latencyMs = 330;
+    reliableFast.ewmaLatencyMs = 330;
+    reliableFast.probeTotalCount = 10;
+    reliableFast.probeSuccessCount = 10; // 100% healthy
+
+    assert.ok(computeNodeQualityScore(reliableFast) < computeNodeQualityScore(flakyFast));
+    assert.equal(pickFastestNode([flakyFast, reliableFast])?.id, reliableFast.id);
+
+    // Minor jitter (~10% / ~33ms): keep healthy incumbent
+    const slightlyFaster = parseClean('socks5://1.1.1.3:1080#SG-Slight')[0];
+    slightlyFaster.latencyMs = 297;
+    slightlyFaster.ewmaLatencyMs = 297;
+    slightlyFaster.probeTotalCount = 10;
+    slightlyFaster.probeSuccessCount = 10;
+    assert.equal(
+      pickBestNodeWithHysteresis([flakyFast, reliableFast, slightlyFaster], reliableFast.id)?.id,
+      reliableFast.id
+    );
+
+    // Clear win (>=20% AND >=50ms better): switch smoothly to challenger
+    const muchFaster = parseClean('socks5://1.1.1.4:1080#SG-Fast')[0];
+    muchFaster.latencyMs = 180;
+    muchFaster.ewmaLatencyMs = 180;
+    muchFaster.probeTotalCount = 10;
+    muchFaster.probeSuccessCount = 10;
+    assert.equal(
+      pickBestNodeWithHysteresis([reliableFast, muchFaster], reliableFast.id)?.id,
+      muchFaster.id
+    );
+  });
+
+  test('buildTunConfig emits urltest auto groups, smart UDP/443 QUIC fallback, and dial tuning (passes sing-box check)', () => {
+    const vless1 = parseClean(`vless://${VLESS_UUID}@sg1.example.com:443?security=tls&type=ws&path=/#SG-01`)[0];
+    vless1.latencyMs = 280;
+    const vless2 = parseClean(`vless://${VLESS_UUID}@sg2.example.com:443?security=tls&type=ws&path=/#SG-02`)[0];
+    vless2.latencyMs = 310;
+    const hy2 = parseClean('hysteria2://pw@hy2.example.com:443?sni=hy2.example.com#JP-HY2')[0];
+    hy2.latencyMs = 160;
+    const wgNodes = parseClean(
+      [
+        '[Interface]',
+        'PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+        'Address = 10.7.0.2/32',
+        '[Peer]',
+        'PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=',
+        'Endpoint = wg.example.com:51820',
+      ].join('\n')
+    );
+
+    const allNodes = [vless1, vless2, hy2, ...wgNodes];
+    const tunCfg = buildTunConfig(
+      allNodes,
+      [
+        {
+          id: 'rule-chrome',
+          enabled: true,
+          label: 'Chrome SG Auto',
+          matchType: 'process_name',
+          matchValue: 'chrome.exe',
+          targetNodeId: 'country:SG',
+        },
+        {
+          id: 'rule-hy2',
+          enabled: true,
+          label: 'Terminal HY2',
+          matchType: 'process_name',
+          matchValue: 'pwsh.exe',
+          targetNodeId: hy2.id,
+        },
+        {
+          id: 'rule-direct',
+          enabled: true,
+          label: 'Local App',
+          matchType: 'process_name',
+          matchValue: 'local.exe',
+          targetNodeId: 'direct',
+        },
+      ],
+      {
+        enabled: true,
+        defaultOutbound: 'country:SG',
+        strictRoute: false,
+        ipv4OnlyDns: true,
+        blockQuicOnProxy: true,
+      }
+    );
+
+    const autoSg = tunCfg.outbounds.find((o) => o.tag === 'auto-SG');
+    assert.ok(autoSg);
+    assert.equal(autoSg.type, 'urltest');
+    assert.deepEqual(autoSg.outbounds, [`out-${vless1.id}`, `out-${vless2.id}`]);
+    assert.equal(autoSg.tolerance, 50);
+    assert.equal(autoSg.interrupt_exist_connections, false);
+    assert.equal(tunCfg.route.final, 'auto-SG');
+    assert.equal(tunCfg.dns.final, 'dns-auto-SG');
+
+    const out1 = tunCfg.outbounds.find((o) => o.tag === `out-${vless1.id}`);
+    assert.equal(out1?.connect_timeout, '5s');
+    assert.equal(out1?.tcp_keep_alive, '60s');
+    assert.equal(out1?.udp_fragment, true);
+
+    const browserCfg = buildBrowserConfig(allNodes);
+    const wgEndpoint = browserCfg.endpoints?.[0];
+    assert.equal(wgEndpoint?.connect_timeout, undefined);
+
+    // Chrome (VLESS/WS) must have UDP/443 QUIC reject before outbound rule
+    const chromeQuicIdx = tunCfg.route.rules.findIndex(
+      (r) => Array.isArray(r.process_name) && (r.process_name as string[]).includes('chrome.exe') && r.network === 'udp' && r.action === 'reject'
+    );
+    const chromeProxyIdx = tunCfg.route.rules.findIndex(
+      (r) => Array.isArray(r.process_name) && (r.process_name as string[]).includes('chrome.exe') && r.outbound === 'auto-SG'
+    );
+    assert.ok(chromeQuicIdx >= 0 && chromeQuicIdx < chromeProxyIdx);
+
+    // Hysteria2 & Direct rules must NOT get UDP/443 rejected
+    assert.equal(
+      tunCfg.route.rules.some(
+        (r) => Array.isArray(r.process_name) && (r.process_name as string[]).includes('pwsh.exe') && r.action === 'reject'
+      ),
+      false
+    );
+    assert.equal(
+      tunCfg.route.rules.some(
+        (r) => Array.isArray(r.process_name) && (r.process_name as string[]).includes('local.exe') && r.action === 'reject'
+      ),
+      false
+    );
+
+    if (SINGBOX_AVAILABLE) {
+      assertCheckOk(runSingboxCheck(browserCfg, 'v12-browser-dial'), 'v1.2.0 browser dial config');
+      assertCheckOk(runSingboxCheck(tunCfg, 'v12-tun-urltest-quic'), 'v1.2.0 TUN urltest + QUIC config');
+    }
+  });
+
+  test('StateStore defaults blockQuicOnProxy to true and persists explicit disable', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-quic-store-'));
+    try {
+      const store = new StateStore(dir);
+      store.load();
+      assert.equal(store.getTunSettings().blockQuicOnProxy, true);
+
+      store.setTunSettings({ blockQuicOnProxy: false });
+      const reloaded = new StateStore(dir);
+      reloaded.load();
+      assert.equal(reloaded.getTunSettings().blockQuicOnProxy, false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

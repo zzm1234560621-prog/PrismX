@@ -51,6 +51,7 @@ export function createDefaultTunSettings(): TunSettings {
     stackMigrated: true,
     autoHealthCheckMinutes: 5,
     ipv4OnlyDns: true,
+    blockQuicOnProxy: true,
   };
 }
 
@@ -231,6 +232,10 @@ function sanitizeTunSettings(value: unknown): TunSettings {
     autoHealthCheckMinutes,
     ipv4OnlyDns:
       typeof value['ipv4OnlyDns'] === 'boolean' ? value['ipv4OnlyDns'] : defaults.ipv4OnlyDns,
+    blockQuicOnProxy:
+      typeof value['blockQuicOnProxy'] === 'boolean'
+        ? value['blockQuicOnProxy']
+        : defaults.blockQuicOnProxy,
   };
 }
 

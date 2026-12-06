@@ -1,5 +1,10 @@
 import type { AppRouteRule, ProxyNode, TunSettings } from '../../shared/types';
-import { resolveTargetNode } from '../../shared/countryGroups';
+import {
+  detectNodeCountry,
+  extractCountryCode,
+  rankNodesByQuality,
+  resolveTargetNode,
+} from '../../shared/countryGroups';
 import { normalizeWsPathAndEarlyData } from '../parsers/proxyParser';
 
 /**
@@ -27,6 +32,8 @@ export const TUN_GATEWAY_ADDRESS = '172.19.0.1/30';
 export const TUN_GATEWAY_ADDRESS_V6 = 'fdfe:dcba:9876::1/126';
 export const TUN_MTU = 9000;
 export const DEFAULT_TUN_STACK = 'gvisor' as const;
+export const URLTEST_GROUP_MAX_NODES = 6;
+export const URLTEST_TOLERANCE_MS = 50;
 
 export type SingboxLogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'fatal';
 
@@ -133,9 +140,29 @@ function buildLogConfig(level: SingboxLogLevel = 'info'): SingboxLogConfig {
   return { level, timestamp: true };
 }
 
-/** Clone a parsed outbound/endpoint and force the deterministic per-node tag. */
+function isEndpointNode(node: ProxyNode): boolean {
+  return String(node.singboxOutbound?.type || '').toLowerCase() === 'wireguard';
+}
+
+function isNativeUdpNode(node: ProxyNode): boolean {
+  return node.protocol === 'hysteria2' || node.protocol === 'wireguard';
+}
+
+/**
+ * Clone a parsed outbound/endpoint, force its deterministic per-node tag,
+ * normalize WebSocket `?ed=` early data, and attach safe universal dial tuning
+ * (`connect_timeout`, `tcp_keep_alive`, `udp_fragment`) for proxy outbounds.
+ */
 function toOutbound(node: ProxyNode): OutboundConfig {
   const outbound = (node.singboxOutbound ?? {}) as Record<string, unknown>;
+  const base: Record<string, unknown> = { ...outbound, tag: `out-${node.id}` };
+
+  if (!isEndpointNode(node)) {
+    if (base.connect_timeout === undefined) base.connect_timeout = '5s';
+    if (base.tcp_keep_alive === undefined) base.tcp_keep_alive = '60s';
+    if (base.udp_fragment === undefined) base.udp_fragment = true;
+  }
+
   const rawTransport = outbound.transport;
   if (
     rawTransport &&
@@ -151,24 +178,16 @@ function toOutbound(node: ProxyNode): OutboundConfig {
         typeof ws.early_data_header_name === 'string' ? ws.early_data_header_name : undefined
       );
       if (wsMeta.maxEarlyData !== undefined) {
-        return {
-          ...outbound,
-          transport: {
-            ...ws,
-            path: wsMeta.path,
-            max_early_data: wsMeta.maxEarlyData,
-            early_data_header_name: wsMeta.earlyDataHeaderName || 'Sec-WebSocket-Protocol',
-          },
-          tag: `out-${node.id}`,
-        } as unknown as OutboundConfig;
+        base.transport = {
+          ...ws,
+          path: wsMeta.path,
+          max_early_data: wsMeta.maxEarlyData,
+          early_data_header_name: wsMeta.earlyDataHeaderName || 'Sec-WebSocket-Protocol',
+        };
       }
     }
   }
-  return { ...outbound, tag: `out-${node.id}` } as OutboundConfig;
-}
-
-function isEndpointNode(node: ProxyNode): boolean {
-  return String(node.singboxOutbound?.type || '').toLowerCase() === 'wireguard';
+  return base as unknown as OutboundConfig;
 }
 
 function splitEndpointsAndOutbounds(nodes: ProxyNode[]): {
@@ -480,17 +499,60 @@ export function buildTunConfig(
 
   const referenced: ProxyNode[] = [];
   const referencedIds = new Set<string>();
-  const resolvedTargetIdMap = new Map<string, string>();
-  const addReference = (targetId: string): void => {
-    if (!targetId || targetId === DIRECT_OUTBOUND_TAG || targetId === 'block') return;
-    if (resolvedTargetIdMap.has(targetId)) return;
-    const node = resolveTargetNode(safeNodes, targetId);
-    if (!node) return;
-    resolvedTargetIdMap.set(targetId, node.id);
+  const resolvedOutboundTagMap = new Map<string, string>();
+  const resolvedDnsTagMap = new Map<string, string>();
+  const targetAllowsQuicMap = new Map<string, boolean>();
+  const urltestOutbounds: OutboundConfig[] = [];
+  const urltestTagsAdded = new Set<string>();
+
+  const pushReferencedNode = (node: ProxyNode): void => {
     if (!referencedIds.has(node.id)) {
       referencedIds.add(node.id);
       referenced.push(node);
     }
+  };
+
+  const addReference = (targetId: string): void => {
+    if (!targetId || targetId === DIRECT_OUTBOUND_TAG || targetId === 'block') return;
+    if (resolvedOutboundTagMap.has(targetId)) return;
+
+    const countryCode = extractCountryCode(targetId);
+    if (countryCode) {
+      const healthy = rankNodesByQuality(
+        safeNodes.filter((n) => !n.testError && detectNodeCountry(n).code === countryCode)
+      );
+      if (healthy.length >= 2) {
+        const groupNodes = healthy.slice(0, URLTEST_GROUP_MAX_NODES);
+        for (const node of groupNodes) {
+          pushReferencedNode(node);
+        }
+        const groupTag = `auto-${countryCode}`;
+        if (!urltestTagsAdded.has(groupTag)) {
+          urltestTagsAdded.add(groupTag);
+          urltestOutbounds.push({
+            type: 'urltest',
+            tag: groupTag,
+            outbounds: groupNodes.map((n) => `out-${n.id}`),
+            url: 'http://cp.cloudflare.com/generate_204',
+            interval: '3m',
+            tolerance: URLTEST_TOLERANCE_MS,
+            idle_timeout: '30m',
+            interrupt_exist_connections: false,
+          });
+        }
+        resolvedOutboundTagMap.set(targetId, groupTag);
+        resolvedDnsTagMap.set(targetId, `dns-${groupTag}`);
+        targetAllowsQuicMap.set(targetId, groupNodes.some(isNativeUdpNode));
+        return;
+      }
+    }
+
+    const node = resolveTargetNode(safeNodes, targetId);
+    if (!node) return;
+    pushReferencedNode(node);
+    resolvedOutboundTagMap.set(targetId, `out-${node.id}`);
+    resolvedDnsTagMap.set(targetId, `dns-${node.id}`);
+    targetAllowsQuicMap.set(targetId, isNativeUdpNode(node));
   };
 
   for (const rule of enabledRules) {
@@ -502,10 +564,10 @@ export function buildTunConfig(
     : DIRECT_OUTBOUND_TAG;
   addReference(defaultOutbound);
 
-  const defaultResolvedId = resolvedTargetIdMap.get(defaultOutbound);
-  const defaultNode = defaultResolvedId
-    ? referenced.find((node) => node.id === defaultResolvedId) ?? null
-    : null;
+  const defaultOutboundTag = resolvedOutboundTagMap.get(defaultOutbound) ?? DIRECT_OUTBOUND_TAG;
+  const defaultDnsTag = resolvedDnsTagMap.get(defaultOutbound) ?? LOCAL_DNS_TAG;
+  const defaultAllowsQuic = targetAllowsQuicMap.get(defaultOutbound) ?? false;
+  const blockQuicOnProxy = Boolean(tunSettings?.blockQuicOnProxy);
   const strictRoute = Boolean(tunSettings?.strictRoute);
   const ipv4OnlyDns = Boolean(tunSettings?.ipv4OnlyDns);
   const stack =
@@ -537,6 +599,9 @@ export function buildTunConfig(
 
   // --- endpoints & outbounds -------------------------------------------------
   const { endpoints, outbounds } = splitEndpointsAndOutbounds(referenced);
+  if (urltestOutbounds.length > 0) {
+    outbounds.push(...urltestOutbounds);
+  }
 
   // Build ordered expanded rule entries across the 3 precedence tiers
   interface ExpandedRule {
@@ -545,16 +610,18 @@ export function buildTunConfig(
     seq: number;
     match: RouteRuleConfig;
     targetId: string;
-    resolvedId?: string;
+    outboundTag?: string;
+    dnsTag?: string;
+    allowQuicUdp443?: boolean;
   }
   const expandedRules: ExpandedRule[] = [];
   let seq = 0;
   for (const rule of enabledRules) {
     const targetId = targetNodeIdOf(rule);
-    const resolvedId =
-      targetId === 'block' || targetId === DIRECT_OUTBOUND_TAG
-        ? undefined
-        : resolvedTargetIdMap.get(targetId);
+    const isSpecial = targetId === 'block' || targetId === DIRECT_OUTBOUND_TAG;
+    const outboundTag = isSpecial ? undefined : resolvedOutboundTagMap.get(targetId);
+    const dnsTag = isSpecial ? undefined : resolvedDnsTagMap.get(targetId);
+    const allowQuicUdp443 = isSpecial ? true : Boolean(targetAllowsQuicMap.get(targetId));
     for (const item of buildRuleMatches(rule)) {
       expandedRules.push({
         tier: item.tier,
@@ -562,7 +629,9 @@ export function buildTunConfig(
         seq: seq++,
         match: item.match,
         targetId,
-        resolvedId,
+        outboundTag,
+        dnsTag,
+        allowQuicUdp443,
       });
     }
   }
@@ -580,6 +649,14 @@ export function buildTunConfig(
       type: 'https',
       server: '1.1.1.1',
       detour: `out-${node.id}`,
+    });
+  }
+  for (const group of urltestOutbounds) {
+    dnsServers.push({
+      tag: `dns-${group.tag}`,
+      type: 'https',
+      server: '1.1.1.1',
+      detour: group.tag,
     });
   }
   if (referenced.length > 0) {
@@ -610,12 +687,12 @@ export function buildTunConfig(
   for (const item of expandedRules) {
     if (item.targetId === DIRECT_OUTBOUND_TAG) {
       dnsRules.push({ ...item.match, server: LOCAL_DNS_TAG });
-    } else if (item.resolvedId) {
+    } else if (item.dnsTag) {
       // Return <1ms synthetic FakeIP for A/AAAA so the remote proxy node resolves the
       // domain locally without paying a per-domain DoH round-trip first.
       dnsRules.push({ ...item.match, query_type: fakeipQueryTypes, server: FAKEIP_DNS_TAG });
-      // Non-A/AAAA lookups (TXT/HTTPS/SVCB) still detour cleanly through the rule's node.
-      dnsRules.push({ ...item.match, server: `dns-${item.resolvedId}` });
+      // Non-A/AAAA lookups (TXT/HTTPS/SVCB) still detour cleanly through the rule's node/group.
+      dnsRules.push({ ...item.match, server: item.dnsTag });
     }
   }
   if (referenced.length > 0) {
@@ -632,7 +709,7 @@ export function buildTunConfig(
     rules: dnsRules,
     independent_cache: true,
     ...(ipv4OnlyDns ? { strategy: 'ipv4_only' } : {}),
-    final: defaultNode ? `dns-${defaultNode.id}` : LOCAL_DNS_TAG,
+    final: defaultDnsTag,
   };
 
   // --- route -----------------------------------------------------------------
@@ -668,9 +745,16 @@ export function buildTunConfig(
       routeRules.push({ ...item.match, action: 'reject' });
     } else if (item.targetId === DIRECT_OUTBOUND_TAG) {
       routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
-    } else if (item.resolvedId) {
-      routeRules.push({ ...item.match, outbound: `out-${item.resolvedId}` });
+    } else if (item.outboundTag) {
+      if (blockQuicOnProxy && !item.allowQuicUdp443) {
+        routeRules.push({ ...item.match, network: 'udp', port: [443], action: 'reject' });
+      }
+      routeRules.push({ ...item.match, outbound: item.outboundTag });
     }
+  }
+
+  if (blockQuicOnProxy && defaultOutboundTag !== DIRECT_OUTBOUND_TAG && !defaultAllowsQuic) {
+    routeRules.push({ network: 'udp', port: [443], action: 'reject' });
   }
 
   return {
@@ -691,7 +775,7 @@ export function buildTunConfig(
     route: {
       auto_detect_interface: true,
       default_domain_resolver: LOCAL_DNS_TAG,
-      final: defaultNode ? `out-${defaultNode.id}` : DIRECT_OUTBOUND_TAG,
+      final: defaultOutboundTag,
       rules: routeRules,
     },
   };

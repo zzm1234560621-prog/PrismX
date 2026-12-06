@@ -807,6 +807,22 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               </span>
             </label>
 
+            <label className="toggle-switch">
+              <input
+                type="checkbox"
+                checked={tunSettings.blockQuicOnProxy !== false}
+                onChange={(e) =>
+                  void api.updateTunSettings({ blockQuicOnProxy: e.target.checked }).then(onRefresh)
+                }
+              />
+              <span>
+                {t(
+                  '拦截代理 UDP/443（QUIC 立即回落 TCP，消除网页/AI 1~3 秒卡顿，Hysteria2 自动放行）',
+                  'Block proxied UDP/443 (instant TCP fallback, eliminates 1-3s QUIC stalls; Hysteria2 bypassed)',
+                )}
+              </span>
+            </label>
+
             <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>{t('TUN 协议栈：', 'TUN stack:')}</span>
               <select

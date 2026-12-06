@@ -27,6 +27,10 @@ export interface ProxyNode {
   singboxOutbound: SingboxOutbound;
   localPort: number;
   latencyMs?: number | null;
+  ewmaLatencyMs?: number | null;
+  probeSuccessCount?: number;
+  probeTotalCount?: number;
+  consecutiveFailures?: number;
   exitIp?: string;
   exitLocation?: string;
   lastTestedAt?: number;
@@ -329,6 +333,7 @@ export interface TunSettings {
   stackMigrated?: boolean;
   autoHealthCheckMinutes?: number;
   ipv4OnlyDns?: boolean;
+  blockQuicOnProxy?: boolean;
 }
 
 export interface SystemProxyStatus {

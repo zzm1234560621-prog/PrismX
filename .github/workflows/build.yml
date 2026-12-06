@@ -182,11 +182,11 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
-          - **Speed Optimizations / 代理与 TUN 速度优化**:
-            - Per-app FakeIP DNS fast-path (\`<1ms\` local answer without extra per-domain DoH round-trips) + \`dns.independent_cache\` + FakeIP \`cache_file\` persistence.
-            - TUN \`mtu: 9000\` with \`gvisor\` stack for higher throughput and lower CPU copy overhead.
-            - WebSocket \`?ed=2048\` 0-RTT early data (\`max_early_data\` + \`Sec-WebSocket-Protocol\`) and Hysteria2 \`up_mbps\` / \`down_mbps\` bandwidth parsing.
-            - Warm Keep-Alive RTT probing and tuned batch concurrency (\`8\`) for accurate latency measurements.
+          - **Universal Algorithmic Speed Optimizations (v1.2.0) / 全局算法与内核级提速**:
+            - **Smart QUIC Fallback (\`blockQuicOnProxy\`, default ON)**: Rejects UDP/443 for proxied TCP/WS apps so browsers & AI clients fall back to TCP/TLS in 0ms instead of waiting 1-3s for UDP timeouts (native UDP nodes like Hysteria2 bypass automatically).
+            - **Kernel-Native \`urltest\` Groups**: Country-auto rules with 2+ healthy nodes compile to native sing-box \`urltest\` groups (\`tolerance: 50\`, \`interrupt_exist_connections: false\`) for zero-drop kernel failover without restarting TUN.
+            - **EWMA + Reliability + Hysteresis Scoring**: Node auto-selection combines EWMA RTT (\`alpha = 0.35\`), rolling-window failure penalty, and 20%/50ms hysteresis to avoid flaky nodes and jitter flapping.
+            - **Universal Dial Tuning & Previous v1.1.0 Wins**: \`connect_timeout: 5s\`, \`tcp_keep_alive: 60s\`, \`udp_fragment: true\`, \`<1ms\` per-app FakeIP DNS fast-path, \`dns.independent_cache\`, FakeIP \`cache_file\`, TUN \`mtu: 9000\`, WS \`?ed=\` 0-RTT early data, and Hysteria2 bandwidth parsing.
           - **Cross-Platform Stability & Features / 三端稳定性与功能增强**:
             - Launch at startup (with minimized mode) on Windows, macOS, and Linux.
             - Fixed App Routing table alignment and consolidated language settings into Settings.

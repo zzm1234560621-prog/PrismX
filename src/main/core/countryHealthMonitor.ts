@@ -1,6 +1,8 @@
 import {
+  computeNodeQualityScore,
   detectNodeCountry,
   extractCountryCode,
+  pickBestNodeWithHysteresis,
   pickFastestNode,
   resolveTargetNode,
 } from '../../shared/countryGroups';
@@ -116,8 +118,26 @@ function selectBackupCandidates(
   excludeIds: Set<string>,
   limit: number,
 ): ProxyNode[] {
-  return matching
-    .filter((n) => !excludeIds.has(n.id))
+  const remaining = matching.filter((n) => !excludeIds.has(n.id));
+  if (remaining.length <= limit) return remaining;
+
+  const picked: ProxyNode[] = [];
+  const pickedIds = new Set<string>();
+
+  // Exploitation: keep top-2 quality backups fresh alongside the incumbent winner.
+  const topBudget = Math.min(2, limit);
+  const topBackups = [...remaining]
+    .filter((n) => Number.isFinite(computeNodeQualityScore(n)))
+    .sort((a, b) => computeNodeQualityScore(a) - computeNodeQualityScore(b))
+    .slice(0, topBudget);
+  for (const node of topBackups) {
+    picked.push(node);
+    pickedIds.add(node.id);
+  }
+
+  // Exploration: probe untested or stalest candidates with the remaining budget.
+  const explore = remaining
+    .filter((n) => !pickedIds.has(n.id))
     .sort((a, b) => {
       const rank = (n: ProxyNode): number => {
         if (!n.lastTestedAt) return 0; // untested first
@@ -128,9 +148,14 @@ function selectBackupCandidates(
       if (rDiff !== 0) return rDiff;
       const tDiff = (a.lastTestedAt ?? 0) - (b.lastTestedAt ?? 0);
       if (tDiff !== 0) return tDiff;
-      return (a.latencyMs ?? Number.MAX_SAFE_INTEGER) - (b.latencyMs ?? Number.MAX_SAFE_INTEGER);
-    })
-    .slice(0, limit);
+      return computeNodeQualityScore(a) - computeNodeQualityScore(b);
+    });
+
+  for (const node of explore) {
+    if (picked.length >= limit) break;
+    picked.push(node);
+  }
+  return picked;
 }
 
 /**
@@ -299,8 +324,12 @@ export class CountryHealthMonitor {
     const switchedCountries: string[] = [];
     for (const code of countryCodes) {
       const matching = mergedNodes.filter((n) => detectNodeCountry(n).code === code);
-      const newWinner = pickFastestNode(matching);
       const oldWinnerId = beforeWinnerByCountry.get(code);
+      const newWinner = pickBestNodeWithHysteresis(
+        matching,
+        oldWinnerId,
+        FAILOVER_LATENCY_THRESHOLD_MS,
+      );
       if (newWinner && newWinner.id !== oldWinnerId) {
         switchedCountries.push(code);
         this.options.onLog?.(
