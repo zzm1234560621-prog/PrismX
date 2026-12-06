@@ -2,7 +2,7 @@
 
 <img src="docs/assets/prismx-logo.svg" width="92" height="92" alt="PrismX Logo" />
 
-# PrismX · 棱镜工作台
+# PrismX
 
 **One workspace. Every browser tab, desktop app, and AI agent on its own exit IP.**
 
@@ -37,7 +37,7 @@ Traditional proxy clients force your entire operating system—or every browser 
 
 **PrismX** refracts traffic like a prism: open a Tokyo tab, a Los Angeles tab, and a direct local tab side by side; route two desktop apps (even two separate installs of the exact same `.exe`) through different countries while leaving every other program untouched on direct internet; and let AI agents drive all of them concurrently over native MCP, HTTP, or CDP.
 
-| Capability | Traditional VPN / Proxy Clients | Commercial Anti-Detect Browsers | Single-IP AI Browsers | **PrismX (棱镜工作台)** |
+| Capability | Traditional VPN / Proxy Clients | Commercial Anti-Detect Browsers | Single-IP AI Browsers | **PrismX** |
 | :--- | :---: | :---: | :---: | :---: |
 | **Per-Tab Exit IP + Storage Isolation** | ❌ Shared system exit | ⚠️ Whole-profile window only | ❌ Single IP | ✅ **Per-tab `Session` + dedicated proxy port** |
 | **Chrome-Style Tab Tear-Off & Split View** | ❌ Not a browser | ⚠️ Window-bound | ⚠️ Basic | ✅ **Cross-window tear-off/merge & split view** |

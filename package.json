@@ -1,7 +1,7 @@
 {
   "name": "prismx",
   "version": "1.0.0",
-  "description": "PrismX (棱镜工作台) — Local-first multi-IP Chromium browser, surgical Windows per-app TUN router & MCP/CDP AI agent workbench powered by sing-box.",
+  "description": "PrismX — Local-first multi-IP Chromium browser, surgical Windows per-app TUN router & MCP/CDP AI agent workbench powered by sing-box.",
   "main": "dist/main/index.cjs",
   "scripts": {
     "download:singbox": "node scripts/download-singbox.mjs",
