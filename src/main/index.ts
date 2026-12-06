@@ -83,6 +83,64 @@ const isSmokeTest =
 const captureArg = process.argv.find((a) => a.startsWith('--capture-preview='));
 const capturePreviewDir = captureArg ? captureArg.slice('--capture-preview='.length) : null;
 
+function formatErrorDetail(err: unknown): string {
+  if (err instanceof Error) return err.stack || `${err.name}: ${err.message}`;
+  return String(err);
+}
+
+function logStartupError(phase: string, err: unknown): string {
+  let logDir: string;
+  try {
+    logDir = app.getPath('userData');
+  } catch {
+    logDir = os.tmpdir();
+  }
+  const logPath = path.join(logDir, 'startup-error.log');
+  const line = `[${new Date().toISOString()}] [${phase}] ${formatErrorDetail(err)}\n`;
+  try {
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.appendFileSync(logPath, line, 'utf8');
+  } catch {
+    // Fallback to temp directory if userData is unavailable
+    try {
+      const fallback = path.join(os.tmpdir(), 'prismx-startup-error.log');
+      fs.appendFileSync(fallback, line, 'utf8');
+      return fallback;
+    } catch {
+      // Ignore logging failure
+    }
+  }
+  return logPath;
+}
+
+process.on('uncaughtException', (err) => {
+  logStartupError('uncaughtException', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  logStartupError('unhandledRejection', reason);
+});
+
+const hasSingleInstanceLock =
+  !isSmokeTest && !capturePreviewDir ? app.requestSingleInstanceLock() : true;
+
+if (!hasSingleInstanceLock) {
+  app.quit();
+} else if (!isSmokeTest && !capturePreviewDir) {
+  app.on('second-instance', () => {
+    const existing = [...windows.values()].find((ctx) => !ctx.win.isDestroyed());
+    if (existing) {
+      if (existing.win.isMinimized()) existing.win.restore();
+      existing.win.show();
+      existing.win.focus();
+      return;
+    }
+    if (windows.size === 0 && app.isReady() && store) {
+      void createBrowserWindow({ initialTab: { url: 'about:home', nodeId: 'direct' } });
+    }
+  });
+}
+
 function migrateLegacyUserData(userDataDir: string): void {
   try {
     const newStatePath = path.join(userDataDir, 'state.json');
@@ -2764,7 +2822,12 @@ async function initApp(): Promise<void> {
     onLog: (entry) => broadcastLog(entry),
     onStatusChange: () => broadcastState(),
   });
-  await singbox.init();
+  try {
+    await singbox.init();
+  } catch (err) {
+    logStartupError('singbox.init', err);
+    appendAppLog('error', `sing-box 初始化失败: ${err instanceof Error ? err.message : String(err)}`);
+  }
 
   agentServer = new AgentControlServer({
     userDataDir,
@@ -2779,7 +2842,12 @@ async function initApp(): Promise<void> {
     onStatusChange: () => broadcastState(),
   });
   if (store.getAiSettings().apiEnabled) {
-    await agentServer.start();
+    try {
+      await agentServer.start();
+    } catch (err) {
+      logStartupError('agentServer.start', err);
+      appendAppLog('error', `AI Agent HTTP 服务启动失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   clashApiClient = new ClashApiClient();
@@ -2787,7 +2855,11 @@ async function initApp(): Promise<void> {
   await createBrowserWindow({ initialTab: { url: 'about:home', nodeId: 'direct' } });
 
   if (store.getNodes().length > 0) {
-    await singbox.startBrowserCore(store.getNodes());
+    try {
+      await singbox.startBrowserCore(store.getNodes());
+    } catch (err) {
+      appendAppLog('error', `浏览器内核启动失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   initHealthMonitor();
@@ -2943,17 +3015,37 @@ async function runPreviewCapture(outDir: string): Promise<void> {
   }
 }
 
-app.whenReady().then(async () => {
-  if (isSmokeTest) {
-    await runSmokeTest();
-    return;
-  }
-  if (capturePreviewDir) {
-    await runPreviewCapture(capturePreviewDir);
-    return;
-  }
-  await initApp();
-});
+app
+  .whenReady()
+  .then(async () => {
+    if (!isSmokeTest && !capturePreviewDir && !hasSingleInstanceLock) {
+      return;
+    }
+    if (isSmokeTest) {
+      await runSmokeTest();
+      return;
+    }
+    if (capturePreviewDir) {
+      await runPreviewCapture(capturePreviewDir);
+      return;
+    }
+    await initApp();
+  })
+  .catch((err) => {
+    const logPath = logStartupError('startup', err);
+    if (!isSmokeTest && !capturePreviewDir) {
+      const msg = err instanceof Error ? err.message : String(err);
+      try {
+        dialog.showErrorBox(
+          'PrismX 启动失败',
+          `应用初始化时发生错误：\n${msg}\n\n详细日志已写入：\n${logPath}`
+        );
+      } catch {
+        // Ignore dialog failures during teardown
+      }
+    }
+    app.exit(1);
+  });
 
 app.on('before-quit', (event) => {
   if (isSmokeTest || isShuttingDown) return;
