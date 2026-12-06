@@ -31,7 +31,7 @@ import { getCountryLocale, resolveLocaleForTarget } from '../src/shared/countryL
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildSearchUrl, getSearchEngineDisplay } from '../src/shared/searchEngines.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, stringifySingboxConfig } from '../src/main/core/configBuilder.ts';
+import { LINUX_TUN_INTERFACE_NAME, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, stringifySingboxConfig } from '../src/main/core/configBuilder.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { allocateLocalPort, decodeBase64Flexible, parseProxyInput } from '../src/main/parsers/proxyParser.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -780,7 +780,13 @@ describe(
       const tunInbound = config.inbounds.find((entry) => entry.tag === TUN_INBOUND_TAG);
       assert.ok(tunInbound);
       assert.equal(tunInbound.type, 'tun');
-      assert.equal(tunInbound.interface_name, TUN_INTERFACE_NAME);
+      const expectedInterfaceName =
+        process.platform === 'win32'
+          ? TUN_INTERFACE_NAME
+          : process.platform === 'linux'
+            ? LINUX_TUN_INTERFACE_NAME
+            : undefined;
+      assert.equal(tunInbound.interface_name, expectedInterfaceName);
       assert.deepEqual(tunInbound.address, [TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6]);
       assert.equal(tunInbound.mtu, TUN_MTU);
       assert.equal(TUN_MTU, 1500);
