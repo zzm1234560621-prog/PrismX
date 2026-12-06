@@ -27,7 +27,7 @@ import { describe, test } from 'node:test';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { CountryHealthMonitor, collectActiveTargets, computeResolvedTunSignature } from '../src/main/core/countryHealthMonitor.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { TUN_GATEWAY_ADDRESS, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, stringifySingboxConfig } from '../src/main/core/configBuilder.ts';
+import { TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, stringifySingboxConfig } from '../src/main/core/configBuilder.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { allocateLocalPort, decodeBase64Flexible, parseProxyInput } from '../src/main/parsers/proxyParser.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -770,7 +770,7 @@ describe(
       assert.ok(tunInbound);
       assert.equal(tunInbound.type, 'tun');
       assert.equal(tunInbound.interface_name, TUN_INTERFACE_NAME);
-      assert.deepEqual(tunInbound.address, [TUN_GATEWAY_ADDRESS]);
+      assert.deepEqual(tunInbound.address, [TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6]);
       assert.equal(tunInbound.mtu, TUN_MTU);
       assert.equal(TUN_MTU, 1500);
       assert.equal(tunInbound.auto_route, true);
@@ -807,7 +807,23 @@ describe(
       // first, then precise `process_path` rules, then broad `process_name` ones.
       assert.deepEqual(
         config.dns.rules.map((rule) => rule.server),
-        ['local-dns', `dns-${vless.id}`, `dns-${vmess.id}`, 'local-dns', `dns-${unused.id}`]
+        ['local-dns', `dns-${vless.id}`, `dns-${vless.id}`, `dns-${vmess.id}`, 'local-dns', `dns-${unused.id}`]
+      );
+      assert.ok(
+        config.route.rules.some(
+          (rule) =>
+            Array.isArray(rule.process_name) &&
+            (rule.process_name as string[]).includes('steam.exe') &&
+            (rule.process_name as string[]).includes('steamwebhelper.exe') &&
+            rule.outbound === 'direct'
+        )
+      );
+      assert.ok(
+        config.route.rules.some(
+          (rule) =>
+            Array.isArray((rule as Record<string, unknown>).process_path_regex) &&
+            rule.outbound === `out-${vless.id}`
+        )
       );
       assert.ok(
         Array.isArray(config.dns.rules[0]?.process_name) &&
@@ -2070,11 +2086,17 @@ describe(
           const exeB = path.join(dirB, 'prismx-app-b.exe');
           const exeOther = path.join(dirC, 'prismx-other.exe');
           const exeAOtherFolder = path.join(dirD, 'prismx-app-a.exe');
+          const helperDirA = path.join(dirA, 'resources', 'bin');
+          const helperDirD = path.join(dirD, 'resources', 'bin');
+          fs.mkdirSync(helperDirA, { recursive: true });
+          fs.mkdirSync(helperDirD, { recursive: true });
+          const helperA = path.join(helperDirA, 'language_server.exe');
+          const helperD = path.join(helperDirD, 'language_server.exe');
 
           const sysCurl = path.join(process.env['SystemRoot'] || 'C:\\Windows', 'System32', 'curl.exe');
           const useCurl = fs.existsSync(sysCurl);
           const sourceExe = useCurl ? sysCurl : process.execPath;
-          for (const target of [exeA, exeB, exeOther, exeAOtherFolder]) {
+          for (const target of [exeA, exeB, exeOther, exeAOtherFolder, helperA, helperD]) {
             fs.copyFileSync(sourceExe, target);
           }
 
@@ -2168,17 +2190,21 @@ describe(
                 `const http=require('http');http.get({host:'127.0.0.1',port:${sharedPort},path:'http://127.0.0.1:${echo.port}/',headers:{host:'127.0.0.1:${echo.port}',connection:'close'},agent:false},r=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>{process.stdout.write(b);})}).on('error',e=>{console.error(e);process.exit(1);});`,
               ];
 
-          const [resA, resB, resOther, resAOtherFolder] = await Promise.all([
+          const [resA, resB, resOther, resAOtherFolder, resHelperA, resHelperD] = await Promise.all([
             runExeAsync(exeA, runArgs),
             runExeAsync(exeB, runArgs),
             runExeAsync(exeOther, runArgs),
             runExeAsync(exeAOtherFolder, runArgs),
+            runExeAsync(helperA, runArgs),
+            runExeAsync(helperD, runArgs),
           ]);
 
           assert.equal(resA.code, 0, `exeA failed: ${resA.stderr}`);
           assert.equal(resB.code, 0, `exeB failed: ${resB.stderr}`);
           assert.equal(resOther.code, 0, `exeOther failed: ${resOther.stderr}`);
           assert.equal(resAOtherFolder.code, 0, `exeAOtherFolder failed: ${resAOtherFolder.stderr}`);
+          assert.equal(resHelperA.code, 0, `helperA failed: ${resHelperA.stderr}`);
+          assert.equal(resHelperD.code, 0, `helperD failed: ${resHelperD.stderr}`);
 
           assert.equal(resA.stdout, 'Exit-A', 'App-A (matched by process_path) must exit via Node-A');
           assert.equal(resB.stdout, 'Exit-B', 'App-B (matched by process_name) must exit via Node-B');
@@ -2187,6 +2213,16 @@ describe(
             resAOtherFolder.stdout,
             'none',
             'Same exe filename in another folder must NOT be hijacked by process_path rule'
+          );
+          assert.equal(
+            resHelperA.stdout,
+            'Exit-A',
+            'Helper subprocess inside App-A install directory must follow App-A exit via process_path_regex'
+          );
+          assert.equal(
+            resHelperD.stdout,
+            'none',
+            'Helper subprocess inside other install directory must stay direct'
           );
         } finally {
           killChild(child);

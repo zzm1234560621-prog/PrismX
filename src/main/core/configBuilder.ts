@@ -17,6 +17,7 @@ export const DIRECT_OUTBOUND_TAG = 'direct';
 export const TUN_INBOUND_TAG = 'tun-in';
 export const TUN_INTERFACE_NAME = 'PrismXTUN';
 export const TUN_GATEWAY_ADDRESS = '172.19.0.1/30';
+export const TUN_GATEWAY_ADDRESS_V6 = 'fdfe:dcba:9876::1/126';
 export const TUN_MTU = 1500;
 export const DEFAULT_TUN_STACK = 'gvisor' as const;
 
@@ -141,12 +142,46 @@ function matchSpecificity(rule: AppRouteRule): number {
   return rule.matchType === 'process_path' ? 0 : 1;
 }
 
-function ruleMatch(rule: AppRouteRule): RouteRuleConfig {
+const COMPANION_PROCESS_NAMES: Record<string, string[]> = {
+  'antigravity.exe': ['language_server.exe', 'language_server_windows_x64.exe'],
+  'weixin.exe': ['WeChatAppEx.exe', 'wechatappex.exe'],
+  'wechat.exe': ['WeChatAppEx.exe', 'wechatappex.exe'],
+  'steam.exe': ['steamwebhelper.exe'],
+};
+
+const GENERIC_SHARED_DIRS_RE =
+  /^[a-z]:\\(?:|windows|windows\\system32|windows\\syswow64|program files|program files \(x86\)|programdata|temp|tmp|users\\[^\\]+|users\\[^\\]+\\(?:desktop|downloads|documents|appdata|appdata\\local|appdata\\local\\programs|appdata\\local\\temp|appdata\\roaming))$/i;
+
+/**
+ * When a rule pins an app by its full `process_path` inside a dedicated install
+ * folder, match helper subprocesses inside that folder too (e.g. Electron workers
+ * or `resources\bin\language_server.exe`), while refusing shared system/temp roots.
+ */
+function extractDedicatedAppDirRegex(exePath: string): string | null {
+  if (!/^[a-zA-Z]:[\\/]/.test(exePath)) return null;
+  const normalized = exePath.replace(/\//g, '\\');
+  const lastSep = normalized.lastIndexOf('\\');
+  if (lastSep <= 2) return null;
+  const dir = normalized.slice(0, lastSep).replace(/\\+$/, '');
+  if (!dir || GENERIC_SHARED_DIRS_RE.test(dir)) return null;
+  const escapedPrefix = `${dir}\\`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return `(?i)^${escapedPrefix}`;
+}
+
+function ruleMatches(rule: AppRouteRule): RouteRuleConfig[] {
   const raw = (rule.matchValue ?? '').trim();
   if (rule.matchType === 'process_name') {
     const lower = raw.toLowerCase();
-    const values = lower && lower !== raw ? [raw, lower] : [raw];
-    return { process_name: values };
+    const companions = COMPANION_PROCESS_NAMES[lower] ?? [];
+    const seen = new Set<string>();
+    const values: string[] = [];
+    for (const candidate of [raw, lower, ...companions]) {
+      if (candidate && !seen.has(candidate)) {
+        seen.add(candidate);
+        values.push(candidate);
+      }
+    }
+    return [{ process_name: values }];
   }
   // Windows paths are case-insensitive for the OS, but sing-box compares the
   // resolved image path literally (verified on 1.14.7: an upper-cased path never
@@ -155,7 +190,12 @@ function ruleMatch(rule: AppRouteRule): RouteRuleConfig {
   const pathValues = process.platform === 'win32' && lowerPath && lowerPath !== raw
     ? [raw, lowerPath]
     : [raw];
-  return { [rule.matchType]: pathValues };
+  const matches: RouteRuleConfig[] = [{ [rule.matchType]: pathValues }];
+  const dirRegex = extractDedicatedAppDirRegex(raw);
+  if (dirRegex) {
+    matches.push({ process_path_regex: [dirRegex] });
+  }
+  return matches;
 }
 
 /**
@@ -257,7 +297,7 @@ export function buildTunConfig(
       type: 'tun',
       tag: TUN_INBOUND_TAG,
       interface_name: TUN_INTERFACE_NAME,
-      address: [TUN_GATEWAY_ADDRESS],
+      address: [TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6],
       mtu: TUN_MTU,
       auto_route: true,
       strict_route: strictRoute,
@@ -286,12 +326,16 @@ export function buildTunConfig(
   for (const rule of enabledRules) {
     const targetId = targetNodeIdOf(rule);
     if (targetId === DIRECT_OUTBOUND_TAG) {
-      dnsRules.push({ ...ruleMatch(rule), server: LOCAL_DNS_TAG });
+      for (const match of ruleMatches(rule)) {
+        dnsRules.push({ ...match, server: LOCAL_DNS_TAG });
+      }
       continue;
     }
     const resolvedId = resolvedTargetIdMap.get(targetId);
     if (!resolvedId) continue;
-    dnsRules.push({ ...ruleMatch(rule), server: `dns-${resolvedId}` });
+    for (const match of ruleMatches(rule)) {
+      dnsRules.push({ ...match, server: `dns-${resolvedId}` });
+    }
   }
 
   const dns: DnsConfig = {
@@ -311,15 +355,17 @@ export function buildTunConfig(
 
   for (const rule of enabledRules) {
     const targetId = targetNodeIdOf(rule);
-    const match = ruleMatch(rule);
-    if (targetId === 'block') {
-      routeRules.push({ ...match, action: 'reject' });
-    } else if (targetId === DIRECT_OUTBOUND_TAG) {
-      routeRules.push({ ...match, outbound: DIRECT_OUTBOUND_TAG });
-    } else {
-      const resolvedId = resolvedTargetIdMap.get(targetId);
-      if (resolvedId) {
-        routeRules.push({ ...match, outbound: `out-${resolvedId}` });
+    const matches = ruleMatches(rule);
+    for (const match of matches) {
+      if (targetId === 'block') {
+        routeRules.push({ ...match, action: 'reject' });
+      } else if (targetId === DIRECT_OUTBOUND_TAG) {
+        routeRules.push({ ...match, outbound: DIRECT_OUTBOUND_TAG });
+      } else {
+        const resolvedId = resolvedTargetIdMap.get(targetId);
+        if (resolvedId) {
+          routeRules.push({ ...match, outbound: `out-${resolvedId}` });
+        }
       }
     }
   }
