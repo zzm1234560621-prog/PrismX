@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 
+import { useI18n } from '../lib/i18n';
+
 export interface ConfirmButtonProps {
   children: ReactNode;
   /** Label shown once the button is armed for the second click. */
@@ -17,12 +19,13 @@ export interface ConfirmButtonProps {
  */
 export function ConfirmButton({
   children,
-  confirmChildren = '确认?',
+  confirmChildren,
   className,
   title,
   disabled,
   onConfirm,
 }: ConfirmButtonProps) {
+  const { t } = useI18n();
   const [armed, setArmed] = useState(false);
 
   useEffect(() => {
@@ -35,7 +38,7 @@ export function ConfirmButton({
     <button
       type="button"
       className={`${className ?? 'btn btn-sm'}${armed ? ' is-armed' : ''}`}
-      title={armed ? '再次点击确认' : title}
+      title={armed ? t('再次点击确认', 'Click again to confirm') : title}
       disabled={disabled}
       onClick={(event) => {
         event.stopPropagation();
@@ -47,7 +50,7 @@ export function ConfirmButton({
         void onConfirm();
       }}
     >
-      {armed ? confirmChildren : children}
+      {armed ? (confirmChildren ?? t('确认?', 'Confirm?')) : children}
     </button>
   );
 }

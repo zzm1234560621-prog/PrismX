@@ -31,9 +31,17 @@ import { getCountryLocale, resolveLocaleForTarget } from '../src/shared/countryL
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildSearchUrl, getSearchEngineDisplay } from '../src/shared/searchEngines.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { LINUX_TUN_INTERFACE_NAME, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, stringifySingboxConfig } from '../src/main/core/configBuilder.ts';
+import { FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, stringifySingboxConfig } from '../src/main/core/configBuilder.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { allocateLocalPort, decodeBase64Flexible, parseProxyInput } from '../src/main/parsers/proxyParser.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { parseAndMergeAppRules, serializeAppRules } from '../src/shared/appRulesCodec.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { buildFingerprintInjectionScript, deriveFingerprintProfile } from '../src/shared/fingerprintProfile.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { aggregateTrafficSnapshot, createInitialTrafficRateState, matchConnectionToRule } from '../src/main/core/clashApiClient.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { SubscriptionAutoRefresher, computeSubscriptionNodeDiff } from '../src/main/core/subscriptionRefresher.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import type { AppRouteRule, ProxyNode, ProxyProtocol, TunSettings } from '../src/shared/types.ts';
 
@@ -809,22 +817,39 @@ describe(
       assert.equal(outboundTags.includes(`out-${trojan.id}`), false);
       assert.equal(config.route.final, `out-${vmess.id}`);
 
-      // Detoured DNS: one udp server per referenced node, plus per-app DNS rules.
+      // Detoured DNS: one DoH (`https`) server per referenced node + FakeIP for system resolvers.
       const dnsTags = config.dns.servers.map((entry) => entry.tag);
       assert.ok(dnsTags.includes(`dns-${vmess.id}`));
       assert.ok(dnsTags.includes(`dns-${vless.id}`));
       assert.ok(dnsTags.includes(`dns-${unused.id}`));
+      assert.ok(dnsTags.includes(FAKEIP_DNS_TAG));
       assert.equal(dnsTags.includes(`dns-${trojan.id}`), false);
       const detoured = config.dns.servers.find((entry) => entry.tag === `dns-${vmess.id}`);
       assert.ok(detoured);
-      assert.equal(detoured.type, 'udp');
+      assert.equal(detoured.type, 'https');
+      assert.equal(detoured.server, '1.1.1.1');
       assert.equal(detoured.detour, `out-${vmess.id}`);
+      const fakeipServer = config.dns.servers.find((entry) => entry.tag === FAKEIP_DNS_TAG);
+      assert.ok(fakeipServer);
+      assert.equal(fakeipServer.type, 'fakeip');
+      assert.equal(fakeipServer.inet4_range, FAKEIP_INET4_RANGE);
+      assert.equal(fakeipServer.inet6_range, FAKEIP_INET6_RANGE);
       assert.ok(config.dns.rules);
       // DNS rules follow the same precedence as route rules: the sing-box guard
-      // first, then precise `process_path` rules, then broad `process_name` ones.
+      // first, then precise `process_path` rules, then broad `process_name` ones,
+      // followed by local suffix bypass and FakeIP catch-all.
       assert.deepEqual(
         config.dns.rules.map((rule) => rule.server),
-        ['local-dns', `dns-${vless.id}`, `dns-${vless.id}`, `dns-${vmess.id}`, 'local-dns', `dns-${unused.id}`]
+        [
+          LOCAL_DNS_TAG,
+          `dns-${vless.id}`,
+          `dns-${vless.id}`,
+          `dns-${vmess.id}`,
+          LOCAL_DNS_TAG,
+          `dns-${unused.id}`,
+          LOCAL_DNS_TAG,
+          FAKEIP_DNS_TAG,
+        ]
       );
       assert.ok(
         config.route.rules.some(
@@ -960,6 +985,46 @@ describe(
       assert.equal(ruleFor('beta')?.outbound, `out-${first.id}`);
 
       assertCheckOk(runSingboxCheck(config, 'tun-same-exe-two-installs'), 'TUN config');
+    });
+
+    test('supports 6+ distinct apps routed to 6+ distinct proxy nodes simultaneously in TUN config', () => {
+      const multiUri = [1, 2, 3, 4, 5, 6]
+        .map((i) => `socks5://user${i}:pass${i}@10.0.0.${i}:108${i}#Node-${i}`)
+        .join('\n');
+      const nodes = parseClean(multiUri);
+      assert.equal(nodes.length, 6);
+
+      const rules: AppRouteRule[] = nodes.map((node, idx) => ({
+        id: `multi-rule-${idx + 1}`,
+        enabled: true,
+        label: `App ${idx + 1}`,
+        matchType: 'process_name',
+        matchValue: `app${idx + 1}.exe`,
+        targetNodeId: node.id,
+      }));
+
+      const config = buildTunConfig(nodes, rules, {
+        enabled: true,
+        defaultOutbound: 'direct',
+        strictRoute: false,
+        stack: 'gvisor',
+        ipv4OnlyDns: true,
+      });
+
+      for (const [idx, node] of nodes.entries()) {
+        assert.ok(config.outbounds.some((o) => o.tag === `out-${node.id}`));
+        assert.ok(config.dns.servers.some((s) => s.tag === `dns-${node.id}` && s.type === 'https'));
+        assert.ok(
+          config.route.rules.some(
+            (r) =>
+              Array.isArray(r.process_name) &&
+              (r.process_name as string[]).includes(`app${idx + 1}.exe`) &&
+              r.outbound === `out-${node.id}`
+          )
+        );
+      }
+      assert.ok(config.dns.servers.some((s) => s.tag === FAKEIP_DNS_TAG && s.type === 'fakeip'));
+      assertCheckOk(runSingboxCheck(config, 'tun-six-plus-apps'), 'TUN 6+ apps config');
     });
   }
 );
@@ -2134,15 +2199,17 @@ describe('BrowserSettings & Search Engine presets', () => {
       store.load();
       assert.equal(store.getBrowserSettings().searchEngine, 'bing');
       assert.equal(store.getBrowserSettings().alignLocaleWithExit, false);
-      assert.equal(store.getTunSettings().ipv4OnlyDns, false);
+      assert.equal(store.getTunSettings().ipv4OnlyDns, true);
+      assert.equal(store.getTunSettings().stack, 'gvisor');
+      assert.equal(store.getTunSettings().stackMigrated, true);
 
       store.setBrowserSettings({ searchEngine: 'google', alignLocaleWithExit: true });
-      store.setTunSettings({ ipv4OnlyDns: true });
+      store.setTunSettings({ ipv4OnlyDns: false });
       const reloaded = new StateStore(dir);
       reloaded.load();
       assert.equal(reloaded.getBrowserSettings().searchEngine, 'google');
       assert.equal(reloaded.getBrowserSettings().alignLocaleWithExit, true);
-      assert.equal(reloaded.getTunSettings().ipv4OnlyDns, true);
+      assert.equal(reloaded.getTunSettings().ipv4OnlyDns, false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -2504,8 +2571,669 @@ describe('Cross-platform TUN rule ordering, macOS/Linux builders & process parse
       { enabled: true, defaultOutbound: parsed.nodes[0].id, strictRoute: false, ipv4OnlyDns: true }
     );
     assert.equal(v4Tun.dns.strategy, 'ipv4_only');
+    assert.deepEqual(v4Tun.dns.rules?.[1], {
+      query_type: ['AAAA'],
+      action: 'predefined',
+      rcode: 'NOERROR',
+    });
+    const fakeip = v4Tun.dns.servers.find((s) => s.tag === FAKEIP_DNS_TAG);
+    assert.ok(fakeip);
+    assert.equal(fakeip.type, 'fakeip');
+    assert.equal(fakeip.inet4_range, FAKEIP_INET4_RANGE);
+    assert.equal(fakeip.inet6_range, undefined);
+    const catchAllFakeip = v4Tun.dns.rules?.find((r) => r.server === FAKEIP_DNS_TAG);
+    assert.ok(catchAllFakeip);
+    assert.deepEqual(catchAllFakeip['query_type'], ['A']);
     if (SINGBOX_AVAILABLE) {
       assertCheckOk(runSingboxCheck(v4Tun, 'ipv4-only-dns-tun'), 'IPv4-only DNS TUN config');
+    }
+
+    const directOnlyTun = buildTunConfig(parsed.nodes, [], {
+      enabled: true,
+      defaultOutbound: 'direct',
+      strictRoute: false,
+      ipv4OnlyDns: true,
+    });
+    assert.equal(
+      directOnlyTun.dns.servers.some((s) => s.tag === FAKEIP_DNS_TAG),
+      false,
+      'FakeIP must not be emitted when no proxy nodes are referenced'
+    );
+    if (SINGBOX_AVAILABLE) {
+      assertCheckOk(runSingboxCheck(directOnlyTun, 'direct-only-tun'), 'direct-only TUN config');
+    }
+  });
+
+  test('migrates legacy unmigrated stack: "system" to "gvisor" once while honoring explicit choices later', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-store-stack-'));
+    try {
+      fs.writeFileSync(
+        path.join(dir, 'state.json'),
+        JSON.stringify({
+          tunSettings: {
+            enabled: false,
+            defaultOutbound: 'direct',
+            strictRoute: false,
+            stack: 'system',
+          },
+        }),
+        'utf8'
+      );
+
+      const migrated = new StateStore(dir);
+      migrated.load();
+      assert.equal(migrated.getTunSettings().stack, 'gvisor');
+      assert.equal(migrated.getTunSettings().stackMigrated, true);
+
+      migrated.setTunSettings({ stack: 'system' });
+      const explicitReloaded = new StateStore(dir);
+      explicitReloaded.load();
+      assert.equal(explicitReloaded.getTunSettings().stack, 'system');
+      assert.equal(explicitReloaded.getTunSettings().stackMigrated, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Clash API traffic, subscription refresher, rule codec & fingerprint profile', () => {
+  test('buildBrowserConfig and buildTunConfig emit the Clash API controller and secret', () => {
+    const [nodeA] = parseProxyInput('socks5://1.1.1.1:1080#NodeA').nodes;
+    const clashApi = { externalController: '127.0.0.1:19090', secret: 'test-secret' };
+
+    const browserCfg = buildBrowserConfig([nodeA], { clashApi });
+    assert.equal(browserCfg.experimental?.clash_api?.external_controller, '127.0.0.1:19090');
+    assert.equal(browserCfg.experimental?.clash_api?.secret, 'test-secret');
+
+    const rules: AppRouteRule[] = [
+      {
+        id: 'clash-api-rule',
+        enabled: true,
+        label: 'Tool',
+        matchType: 'process_name',
+        matchValue: 'tool.exe',
+        targetNodeId: nodeA.id,
+      },
+    ];
+    const tunCfg = buildTunConfig(
+      [nodeA],
+      rules,
+      { enabled: true, defaultOutbound: nodeA.id, strictRoute: false },
+      process.platform,
+      { clashApi }
+    );
+    assert.equal(tunCfg.experimental?.clash_api?.external_controller, '127.0.0.1:19090');
+    assert.equal(tunCfg.experimental?.clash_api?.secret, 'test-secret');
+
+    if (SINGBOX_AVAILABLE) {
+      assertCheckOk(runSingboxCheck(browserCfg, 'clash-api-browser'), 'browser config with clash_api');
+      assertCheckOk(runSingboxCheck(tunCfg, 'clash-api-tun'), 'TUN config with clash_api');
+    }
+  });
+
+  test('aggregateTrafficSnapshot computes rates, per-outbound/per-rule stats and clamps counter resets', () => {
+    const [nodeA, nodeB] = parseProxyInput(
+      'socks5://1.1.1.1:1080#NodeA\nsocks5://1.1.1.2:1080#NodeB'
+    ).nodes;
+    const outA = `out-${nodeA.id}`;
+    const outB = `out-${nodeB.id}`;
+    const TOOL_PATH = 'C:\\Apps\\Tool\\tool.exe';
+    const CURL_PATH = 'C:\\Windows\\System32\\curl.exe';
+
+    const rules: AppRouteRule[] = [
+      {
+        id: 'rule-path',
+        enabled: true,
+        label: 'Tool App',
+        matchType: 'process_path',
+        matchValue: TOOL_PATH,
+        targetNodeId: nodeA.id,
+      },
+      {
+        id: 'rule-name',
+        enabled: true,
+        label: 'Curl App',
+        matchType: 'process_name',
+        matchValue: 'curl.exe',
+        targetNodeId: nodeB.id,
+      },
+    ];
+
+    // Exact process_path wins over process_name, and disabled rules never match.
+    assert.equal(matchConnectionToRule(TOOL_PATH, 'tool.exe', rules)?.id, 'rule-path');
+    assert.equal(matchConnectionToRule(CURL_PATH, 'curl.exe', rules)?.id, 'rule-name');
+    assert.equal(
+      matchConnectionToRule('C:\\Windows\\System32\\notepad.exe', 'notepad.exe', rules),
+      null
+    );
+    assert.equal(
+      matchConnectionToRule(TOOL_PATH, 'tool.exe', [{ ...rules[0], enabled: false }]),
+      null
+    );
+
+    const first = aggregateTrafficSnapshot(
+      {
+        uploadTotal: 1000,
+        downloadTotal: 2000,
+        connections: [
+          {
+            id: 'b1',
+            metadata: {
+              network: 'tcp',
+              host: 'node-a.example',
+              destinationIP: '93.184.216.34',
+              destinationPort: 443,
+              inbound: 'mixed',
+            },
+            upload: 1000,
+            download: 2000,
+            start: '2025-01-01T00:00:00Z',
+            chains: [outA],
+          },
+        ],
+      },
+      {
+        uploadTotal: 500,
+        downloadTotal: 700,
+        connections: [
+          {
+            id: 't1',
+            metadata: {
+              network: 'tcp',
+              host: 'tool.example',
+              process: 'tool.exe',
+              processPath: TOOL_PATH,
+              destinationIP: '1.2.3.4',
+              destinationPort: 443,
+              inbound: 'tun-in',
+            },
+            upload: 500,
+            download: 700,
+            start: '2025-01-01T00:00:00Z',
+            chains: [outA],
+          },
+        ],
+      },
+      createInitialTrafficRateState(),
+      1000,
+      rules,
+      [nodeA, nodeB]
+    );
+
+    assert.equal(first.snapshot.updatedAt, 1000);
+    assert.equal(first.snapshot.browser.available, true);
+    assert.equal(first.snapshot.browser.uploadTotal, 1000);
+    assert.equal(first.snapshot.browser.downloadTotal, 2000);
+    assert.equal(first.snapshot.browser.upSpeedBps, 0);
+    assert.equal(first.snapshot.browser.downSpeedBps, 0);
+    assert.equal(first.snapshot.tun.activeCount, 1);
+    assert.deepEqual(first.snapshot.byRuleId['rule-path'].actualOutbounds, [outA]);
+    assert.equal(first.nextState.prevAt, 1000);
+
+    const second = aggregateTrafficSnapshot(
+      {
+        uploadTotal: 3000,
+        downloadTotal: 6000,
+        connections: [
+          {
+            id: 'b1',
+            metadata: {
+              network: 'tcp',
+              host: 'node-a.example',
+              destinationIP: '93.184.216.34',
+              destinationPort: 443,
+              inbound: 'mixed',
+            },
+            upload: 3000,
+            download: 6000,
+            start: '2025-01-01T00:00:00Z',
+            chains: [outA],
+          },
+          {
+            id: 'b2',
+            metadata: {
+              network: 'tcp',
+              host: 'node-b.example',
+              destinationIP: '8.8.8.8',
+              destinationPort: 53,
+              inbound: 'mixed',
+            },
+            upload: 200,
+            download: 400,
+            start: '2025-01-01T00:00:00Z',
+            chains: [outB],
+          },
+        ],
+      },
+      {
+        // Cumulative upload counter went backwards since the previous poll.
+        uploadTotal: 400,
+        downloadTotal: 2700,
+        connections: [
+          {
+            id: 't1',
+            metadata: {
+              network: 'tcp',
+              host: 'leak.example',
+              process: 'tool.exe',
+              processPath: TOOL_PATH,
+              destinationIP: '1.2.3.4',
+              destinationPort: 443,
+              inbound: 'tun-in',
+            },
+            upload: 300,
+            download: 1200,
+            start: '2025-01-01T00:00:00Z',
+            // Leak scenario: the matched app bypassed its node and went direct.
+            chains: ['direct'],
+          },
+          {
+            id: 't2',
+            metadata: {
+              network: 'tcp',
+              host: 'curl.example',
+              process: 'curl.exe',
+              processPath: CURL_PATH,
+              destinationIP: '1.1.1.1',
+              destinationPort: 443,
+              inbound: 'tun-in',
+            },
+            upload: 100,
+            download: 1500,
+            start: '2025-01-01T00:00:00Z',
+            chains: [outB],
+          },
+        ],
+      },
+      first.nextState,
+      3000,
+      rules,
+      [nodeA, nodeB]
+    );
+
+    // 2 second delta across both cores.
+    assert.equal(second.snapshot.browser.upSpeedBps, 1000);
+    assert.equal(second.snapshot.browser.downSpeedBps, 2000);
+    assert.equal(second.snapshot.tun.downSpeedBps, 1000);
+    // uploadTotal dropped from 500 to 400: rate must be clamped, never negative.
+    assert.equal(second.snapshot.tun.upSpeedBps, 0);
+    assert.ok(second.snapshot.tun.upSpeedBps >= 0);
+
+    assert.equal(second.snapshot.byOutbound[outA].upSpeedBps, 1000);
+    assert.equal(second.snapshot.byOutbound[outA].downSpeedBps, 2000);
+    assert.equal(second.snapshot.byOutbound[outB].upSpeedBps, 150);
+    assert.equal(second.snapshot.byOutbound[outB].downSpeedBps, 950);
+    assert.equal(second.snapshot.byOutbound['direct'].upSpeedBps, 0);
+    assert.equal(second.snapshot.byOutbound['direct'].downSpeedBps, 250);
+
+    assert.deepEqual(second.snapshot.byRuleId['rule-path'].actualOutbounds, ['direct']);
+    assert.equal(second.snapshot.byRuleId['rule-path'].upSpeedBps, 0);
+    assert.equal(second.snapshot.byRuleId['rule-path'].downSpeedBps, 250);
+    assert.deepEqual(second.snapshot.byRuleId['rule-name'].actualOutbounds, [outB]);
+    assert.equal(second.snapshot.byRuleId['rule-name'].upSpeedBps, 50);
+    assert.equal(second.snapshot.byRuleId['rule-name'].downSpeedBps, 750);
+
+    const toolConnection = second.snapshot.connections.find((conn) => conn.id === 't1');
+    assert.ok(toolConnection);
+    assert.equal(toolConnection.outbound, 'direct');
+    assert.equal(toolConnection.matchedRuleId, 'rule-path');
+    assert.equal(toolConnection.upSpeedBps, 0);
+    assert.equal(toolConnection.downSpeedBps, 250);
+  });
+
+  test('computeSubscriptionNodeDiff counts duplicate names as a multiset and refreshes only due subscriptions', async () => {
+    const makeNode = (id: string, name: string, server: string): ProxyNode => ({
+      id,
+      name,
+      protocol: 'socks',
+      server,
+      port: 1080,
+      singboxOutbound: { type: 'socks', tag: `out-${id}`, server, server_port: 1080 },
+      localPort: 21001,
+      createdAt: 0,
+    });
+    const nodeA = makeNode('a1', 'A', '1.1.1.1');
+    const nodeB = makeNode('b1', 'B', '1.1.1.2');
+    const nodeC = makeNode('c1', 'C', '1.1.1.3');
+
+    // Multiset diff: A lost one duplicate, B disappeared, C appeared twice.
+    assert.deepEqual(computeSubscriptionNodeDiff([nodeA, nodeA, nodeB], [nodeA, nodeC, nodeC]), {
+      added: 2,
+      removed: 2,
+      unchanged: 1,
+    });
+    assert.deepEqual(computeSubscriptionNodeDiff([], []), { added: 0, removed: 0, unchanged: 0 });
+    assert.deepEqual(computeSubscriptionNodeDiff([nodeA, nodeB], [nodeA, nodeB, nodeC]), {
+      added: 1,
+      removed: 0,
+      unchanged: 2,
+    });
+
+    const staleSub = {
+      id: 'sub-stale',
+      name: 'Stale',
+      url: 'https://example.com/stale',
+      updatedAt: 0,
+      nodeCount: 1,
+    };
+    const freshSub = {
+      id: 'sub-fresh',
+      name: 'Fresh',
+      url: 'https://example.com/fresh',
+      updatedAt: Date.now(),
+      nodeCount: 1,
+    };
+    const calls: Array<{ id: string; auto: boolean }> = [];
+    const errors: unknown[] = [];
+    const refresher = new SubscriptionAutoRefresher({
+      getIntervalMinutes: () => 60,
+      getSubscriptions: () => [staleSub, freshSub],
+      refreshOne: async (id, auto) => {
+        calls.push({ id, auto });
+      },
+      onError: (error) => errors.push(error),
+    });
+    refresher.updateInterval(60);
+
+    // Normal tick: the fresh subscription is inside its interval and must be skipped.
+    await refresher.runDueRefreshes(false);
+    assert.deepEqual(
+      calls.map((call) => `${call.id}:${call.auto}`),
+      ['sub-stale:true']
+    );
+
+    // Forced refresh (manual "refresh all"): every subscription, flagged as manual.
+    calls.length = 0;
+    await refresher.runDueRefreshes(true);
+    assert.deepEqual(
+      calls.map((call) => `${call.id}:${call.auto}`),
+      ['sub-stale:false', 'sub-fresh:false']
+    );
+    assert.deepEqual(errors, []);
+
+    // Interval 0 disables scheduled refreshes but never blocks a forced refresh.
+    refresher.updateInterval(0);
+    calls.length = 0;
+    await refresher.runDueRefreshes(false);
+    assert.equal(calls.length, 0);
+    await refresher.runDueRefreshes(true);
+    assert.deepEqual(
+      calls.map((call) => `${call.id}:${call.auto}`),
+      ['sub-stale:false', 'sub-fresh:false']
+    );
+
+    // A failing refresh is reported and does not abort the remaining subscriptions.
+    const failureCalls: string[] = [];
+    const failureErrors: unknown[] = [];
+    const failing = new SubscriptionAutoRefresher({
+      getIntervalMinutes: () => 60,
+      getSubscriptions: () => [staleSub, freshSub],
+      refreshOne: async (id) => {
+        if (id === 'sub-stale') throw new Error('refresh failed');
+        failureCalls.push(id);
+      },
+      onError: (error) => failureErrors.push(error),
+    });
+    failing.updateInterval(60);
+    await failing.runDueRefreshes(true);
+    assert.deepEqual(failureCalls, ['sub-fresh']);
+    assert.equal(failureErrors.length, 1);
+    assert.match(String(failureErrors[0]), /refresh failed/);
+    refresher.stop();
+  });
+
+  test('serializeAppRules exports prismx-app-rules/v1 and parseAndMergeAppRules merges, replaces and resolves node names', () => {
+    const [nodeA, nodeB] = parseProxyInput(
+      'socks5://1.1.1.1:1080#NodeA\nsocks5://1.1.1.2:1080#NodeB'
+    ).nodes;
+    const TOOL_PATH = 'C:\\Apps\\Tool\\tool.exe';
+
+    const sourceRules: AppRouteRule[] = [
+      {
+        id: 'serialize-path',
+        enabled: true,
+        label: 'Tool',
+        matchType: 'process_path',
+        matchValue: TOOL_PATH,
+        targetNodeId: nodeA.id,
+      },
+      {
+        id: 'serialize-direct',
+        enabled: false,
+        label: 'Curl',
+        matchType: 'process_name',
+        matchValue: 'curl.exe',
+        targetNodeId: 'direct',
+      },
+      {
+        id: 'serialize-country',
+        enabled: true,
+        label: 'Japan',
+        matchType: 'process_name',
+        matchValue: 'jp.exe',
+        targetNodeId: 'country:JP',
+      },
+    ];
+
+    const serialized = JSON.parse(serializeAppRules(sourceRules, [nodeA, nodeB])) as {
+      schema: string;
+      exportedAt: string;
+      rules: Array<{
+        label: string;
+        matchType: string;
+        matchValue: string;
+        enabled: boolean;
+        targetNodeId: string;
+        targetNodeName?: string;
+      }>;
+    };
+    assert.equal(serialized.schema, 'prismx-app-rules/v1');
+    assert.equal(typeof serialized.exportedAt, 'string');
+    assert.equal(serialized.rules.length, 3);
+    assert.equal(serialized.rules[0].targetNodeId, nodeA.id);
+    assert.equal(serialized.rules[0].targetNodeName, nodeA.name);
+    // Sentinels and country groups deliberately carry no node name.
+    assert.equal('targetNodeName' in serialized.rules[1], false);
+    assert.equal('targetNodeName' in serialized.rules[2], false);
+    assert.equal(serialized.rules[1].enabled, false);
+
+    const existingRules: AppRouteRule[] = [
+      {
+        id: 'existing-tool',
+        enabled: true,
+        label: 'Old Tool',
+        matchType: 'process_path',
+        matchValue: TOOL_PATH,
+        targetNodeId: nodeB.id,
+      },
+      {
+        id: 'existing-keep',
+        enabled: true,
+        label: 'Keep',
+        matchType: 'process_name',
+        matchValue: 'keep.exe',
+        targetNodeId: 'direct',
+      },
+    ];
+
+    const importJson = JSON.stringify({
+      schema: 'prismx-app-rules/v1',
+      rules: [
+        {
+          label: 'Tool App',
+          matchType: 'process_path',
+          matchValue: TOOL_PATH,
+          enabled: true,
+          targetNodeId: nodeA.id,
+          targetNodeName: nodeA.name,
+        },
+        {
+          label: 'Curl App',
+          matchType: 'process_name',
+          matchValue: 'curl.exe',
+          enabled: true,
+          targetNodeId: nodeB.id,
+        },
+        // Same key as the previous item: must be skipped, not added twice.
+        {
+          label: 'Curl App',
+          matchType: 'process_name',
+          matchValue: 'curl.exe',
+          enabled: true,
+          targetNodeId: nodeB.id,
+        },
+        // Stale node id from another machine, resolved through targetNodeName.
+        {
+          label: 'Portable',
+          matchType: 'process_name',
+          matchValue: 'portable.exe',
+          enabled: true,
+          targetNodeId: 'node_from_old_machine',
+          targetNodeName: nodeB.name,
+        },
+        // Node no longer exists and the name does not resolve: fall back to direct.
+        {
+          label: 'Ghost',
+          matchType: 'process_name',
+          matchValue: 'ghost.exe',
+          enabled: true,
+          targetNodeId: 'node_missing',
+          targetNodeName: 'Ghost Node',
+        },
+      ],
+    });
+
+    const merged = parseAndMergeAppRules(importJson, existingRules, [nodeA, nodeB], 'merge');
+    assert.equal(merged.added, 3);
+    assert.equal(merged.updated, 1);
+    assert.equal(merged.skipped, 1);
+    assert.equal(merged.rules.length, 5);
+    assert.equal(merged.warnings.length, 1);
+    assert.match(merged.warnings[0], /node_missing/);
+    assert.match(merged.warnings[0], /直连/);
+
+    const updatedTool = merged.rules.find((rule) => rule.id === 'existing-tool');
+    assert.ok(updatedTool);
+    assert.equal(updatedTool.label, 'Tool App');
+    assert.equal(updatedTool.targetNodeId, nodeA.id);
+    // Untouched existing rules survive merge mode.
+    assert.ok(merged.rules.some((rule) => rule.id === 'existing-keep'));
+    assert.equal(merged.rules.filter((rule) => rule.matchValue === 'curl.exe').length, 1);
+    assert.equal(
+      merged.rules.find((rule) => rule.matchValue === 'portable.exe')?.targetNodeId,
+      nodeB.id
+    );
+    assert.equal(
+      merged.rules.find((rule) => rule.matchValue === 'ghost.exe')?.targetNodeId,
+      'direct'
+    );
+
+    const replaced = parseAndMergeAppRules(importJson, existingRules, [nodeA, nodeB], 'replace');
+    assert.equal(replaced.added, 4);
+    assert.equal(replaced.updated, 0);
+    assert.equal(replaced.skipped, 0);
+    assert.equal(replaced.rules.length, 4);
+    assert.equal(replaced.rules.filter((rule) => rule.matchValue === 'curl.exe').length, 1);
+    assert.equal(
+      replaced.rules.find((rule) => rule.matchValue === TOOL_PATH)?.targetNodeId,
+      nodeA.id
+    );
+    assert.ok(
+      replaced.rules.every((rule) => rule.id !== 'existing-tool' && rule.id !== 'existing-keep')
+    );
+  });
+
+  test('deriveFingerprintProfile is deterministic, platform-aware and safe to inject', () => {
+    const jp = getCountryLocale('JP');
+    assert.ok(jp);
+
+    const winProfile = deriveFingerprintProfile('persist:alpha', jp, 'win32');
+    const winProfileAgain = deriveFingerprintProfile('persist:alpha', jp, 'win32');
+    assert.equal(winProfileAgain.seed, winProfile.seed);
+    assert.deepEqual(winProfileAgain, winProfile);
+
+    const betaProfile = deriveFingerprintProfile('persist:beta', jp, 'win32');
+    assert.notEqual(betaProfile.seed, winProfile.seed);
+
+    assert.equal(winProfile.platform, 'Win32');
+    assert.equal(deriveFingerprintProfile('persist:alpha', jp, 'darwin').platform, 'MacIntel');
+    assert.equal(deriveFingerprintProfile('persist:alpha', jp, 'linux').platform, 'Linux x86_64');
+
+    assert.equal(/Electron/i.test(winProfile.userAgent), false);
+    assert.equal(/PrismX/i.test(winProfile.userAgent), false);
+    assert.equal(winProfile.locale, 'ja-JP');
+    assert.equal(winProfile.timezone, 'Asia/Tokyo');
+    assert.equal(winProfile.acceptLanguage, jp.acceptLanguage);
+
+    const noLocaleProfile = deriveFingerprintProfile('persist:alpha', null, 'win32');
+    assert.equal(noLocaleProfile.locale, 'en-US');
+    assert.equal(noLocaleProfile.timezone, undefined);
+
+    const script = buildFingerprintInjectionScript(winProfile);
+    assert.equal(typeof script, 'string');
+    assert.ok(script.includes('__prismxFpApplied'));
+    assert.doesNotThrow(() => {
+      new Function(script);
+    });
+  });
+
+  test('StateStore persists and clamps subscriptionAutoRefreshMinutes and fingerprintProtectionByDefault', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-store-browser-settings-'));
+    try {
+      const { StateStore } = await import('../src/main/storage/store');
+      const store = new StateStore(dir);
+      store.load();
+      assert.equal(store.getBrowserSettings().subscriptionAutoRefreshMinutes, 0);
+      assert.equal(store.getBrowserSettings().fingerprintProtectionByDefault, false);
+      assert.equal(store.getBrowserSettings().uiLanguage, 'zh-CN');
+
+      store.setBrowserSettings({
+        subscriptionAutoRefreshMinutes: 360,
+        fingerprintProtectionByDefault: true,
+        uiLanguage: 'en-US',
+      });
+      assert.equal(store.getBrowserSettings().subscriptionAutoRefreshMinutes, 360);
+      assert.equal(store.getBrowserSettings().fingerprintProtectionByDefault, true);
+      assert.equal(store.getBrowserSettings().uiLanguage, 'en-US');
+
+      const reloaded = new StateStore(dir);
+      const loaded = reloaded.load();
+      assert.equal(loaded.browserSettings.subscriptionAutoRefreshMinutes, 360);
+      assert.equal(loaded.browserSettings.fingerprintProtectionByDefault, true);
+      assert.equal(loaded.browserSettings.uiLanguage, 'en-US');
+      assert.equal(reloaded.getBrowserSettings().subscriptionAutoRefreshMinutes, 360);
+      assert.equal(reloaded.getBrowserSettings().fingerprintProtectionByDefault, true);
+      assert.equal(reloaded.getBrowserSettings().uiLanguage, 'en-US');
+
+      const clampedLow = reloaded.setBrowserSettings({ subscriptionAutoRefreshMinutes: 5 });
+      assert.equal(clampedLow.subscriptionAutoRefreshMinutes, 15);
+      const clampedOff = reloaded.setBrowserSettings({ subscriptionAutoRefreshMinutes: -1 });
+      assert.equal(clampedOff.subscriptionAutoRefreshMinutes, 0);
+      const clampedHigh = reloaded.setBrowserSettings({
+        subscriptionAutoRefreshMinutes: 100_000,
+      });
+      assert.equal(clampedHigh.subscriptionAutoRefreshMinutes, 7 * 24 * 60);
+
+      reloaded.setBrowserSettings({
+        subscriptionAutoRefreshMinutes: 120,
+        fingerprintProtectionByDefault: false,
+      });
+      const onDisk = JSON.parse(fs.readFileSync(reloaded.getStatePath(), 'utf8')) as {
+        browserSettings: {
+          subscriptionAutoRefreshMinutes: number;
+          fingerprintProtectionByDefault: boolean;
+        };
+      };
+      assert.equal(onDisk.browserSettings.subscriptionAutoRefreshMinutes, 120);
+      assert.equal(onDisk.browserSettings.fingerprintProtectionByDefault, false);
+
+      const again = new StateStore(dir);
+      again.load();
+      assert.equal(again.getBrowserSettings().subscriptionAutoRefreshMinutes, 120);
+      assert.equal(again.getBrowserSettings().fingerprintProtectionByDefault, false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

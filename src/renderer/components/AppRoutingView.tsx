@@ -16,16 +16,29 @@ import type {
   InstalledAppInfo,
   ProxyNode,
   SystemProxyStatus,
+  TrafficSnapshot,
   TunStack,
 } from '../../shared/types';
-import { api, BLOCK_NODE_ID, DIRECT_NODE_ID, MATCH_TYPE_LABELS } from '../lib/api';
+import { api, BLOCK_NODE_ID, DIRECT_NODE_ID } from '../lib/api';
 import { copyText } from '../lib/clipboard';
-import { errorMessage, formatLatency, formatRelative, latencyTone, outboundLabel } from '../lib/format';
+import {
+  errorMessage,
+  formatBytes,
+  formatLatency,
+  formatRelative,
+  formatSpeed,
+  latencyTone,
+  matchTypeLabel,
+  outboundLabel,
+  truncate,
+} from '../lib/format';
+import { useI18n } from '../lib/i18n';
 import {
   AlertIcon,
   CodeIcon,
   CopyIcon,
   FolderIcon,
+  ImportIcon,
   KeyboardIcon,
   PowerIcon,
   ReloadIcon,
@@ -49,6 +62,7 @@ const UNSET_VALUE = '__unset__';
 
 export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewProps) {
   const ui = useUi();
+  const { t, lang, countryName } = useI18n();
   const { nodes, appRules, tunSettings, coreStatus } = snapshot;
   const hostPlatform = api.platform ?? 'win32';
   const osLabel = hostPlatform === 'darwin' ? 'macOS' : hostPlatform === 'linux' ? 'Linux' : 'Windows';
@@ -84,12 +98,27 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
   const [testProgress, setTestProgress] = useState<BatchTestProgress | null>(null);
   const [testingRuleId, setTestingRuleId] = useState<string | null>(null);
 
+  // Live traffic monitor (Clash API)
+  const [traffic, setTraffic] = useState<TrafficSnapshot | null>(null);
+  const [trafficPaused, setTrafficPaused] = useState(false);
+  const [trafficSourceFilter, setTrafficSourceFilter] = useState<'all' | 'tun' | 'browser'>('all');
+  const [trafficQuery, setTrafficQuery] = useState('');
+
   const refreshSystemProxy = useCallback(async () => {
     try {
       const next = await api.getSystemProxyStatus();
       setSysProxy(next);
     } catch {
       // ignore on unsupported platforms
+    }
+  }, []);
+
+  const refreshTrafficNow = useCallback(async () => {
+    try {
+      const snapshot = await api.getTrafficSnapshot();
+      setTraffic(snapshot);
+    } catch {
+      // Polling failures are transient (core restarting); keep the last snapshot.
     }
   }, []);
 
@@ -114,6 +143,16 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
       setTestingAll(progress.running);
     });
   }, [loadScannedApps, refreshSystemProxy]);
+
+  // Poll the Clash API every 1.5s while at least one core is running.
+  useEffect(() => {
+    if (trafficPaused || (!coreStatus.tunRunning && !coreStatus.browserCoreRunning)) return;
+    void refreshTrafficNow();
+    const timer = window.setInterval(() => {
+      void refreshTrafficNow();
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [trafficPaused, coreStatus.tunRunning, coreStatus.browserCoreRunning, refreshTrafficNow]);
 
   /**
    * A scanned app can be covered by either a precise rule (this exact executable
@@ -164,6 +203,22 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     });
   }, [appFilter, appQuery, apps, findRuleForApp]);
 
+  const filteredConnections = useMemo(() => {
+    const q = trafficQuery.trim().toLowerCase();
+    return (traffic?.connections ?? []).filter((conn) => {
+      if (trafficSourceFilter !== 'all' && conn.source !== trafficSourceFilter) return false;
+      if (!q) return true;
+      return (
+        conn.processName.toLowerCase().includes(q) ||
+        conn.processPath.toLowerCase().includes(q) ||
+        conn.host.toLowerCase().includes(q) ||
+        conn.destination.toLowerCase().includes(q) ||
+        conn.outbound.toLowerCase().includes(q) ||
+        conn.outboundLabel.toLowerCase().includes(q)
+      );
+    });
+  }, [traffic, trafficSourceFilter, trafficQuery]);
+
   const handleTunAction = async (action: 'start' | 'stop' | 'reload') => {
     if (tunBusy) return;
     setTunBusy(true);
@@ -180,12 +235,16 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
         ui.notify(status.tunError, 'error');
       } else {
         ui.notify(
-          action === 'start' ? 'TUN 软件分流已开启' : action === 'stop' ? 'TUN 已关闭' : 'TUN 规则已重新加载',
+          action === 'start'
+            ? t('TUN 软件分流已开启', 'TUN per-app routing started')
+            : action === 'stop'
+              ? t('TUN 已关闭', 'TUN stopped')
+              : t('TUN 规则已重新加载', 'TUN rules reloaded'),
           'success',
         );
       }
     } catch (err) {
-      ui.notify(`TUN 操作失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`TUN 操作失败：${errorMessage(err)}`, `TUN operation failed: ${errorMessage(err)}`), 'error');
     } finally {
       setTunBusy(false);
     }
@@ -206,23 +265,29 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
         await api.reloadTun().catch(() => {});
       }
       const okCount = updated.filter((n) => !n.testError && typeof n.latencyMs === 'number').length;
-      ui.notify(`节点测速完成：${okCount}/${updated.length} 个可用`, okCount > 0 ? 'success' : 'error');
+      ui.notify(
+        t(
+          `节点测速完成：${okCount}/${updated.length} 个可用`,
+          `Node test complete: ${okCount}/${updated.length} available`,
+        ),
+        okCount > 0 ? 'success' : 'error',
+      );
     } catch (err) {
-      ui.notify(`测速失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`测速失败：${errorMessage(err)}`, `Speed test failed: ${errorMessage(err)}`), 'error');
     } finally {
       setTestingAll(false);
     }
   };
 
-  const testTargetOnce = async (targetNodeId: string): Promise<string> => {
+  const testTargetOnce = async (targetNodeId: string): Promise<{ text: string; bad: boolean }> => {
     if (targetNodeId === DIRECT_NODE_ID || targetNodeId === BLOCK_NODE_ID) {
-      return '';
+      return { text: '', bad: false };
     }
     const countryCode = extractCountryCode(targetNodeId);
     if (countryCode) {
       const matching = nodes.filter((n) => detectNodeCountry(n).code === countryCode);
       if (matching.length === 0) {
-        return '该国家暂无可用节点';
+        return { text: t('该国家暂无可用节点', 'No available nodes in this country'), bad: true };
       }
       // Prioritize untested and healthy nodes first, up to 8 candidates
       const prioritized = [...matching]
@@ -264,10 +329,16 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
         await api.reloadTun().catch(() => {});
       }
       if (!best) {
-        return `${countryCode} 测试了 ${testedList.length} 个节点，全部超时/不可用`;
+        return {
+          text: t(
+            `${countryCode} 测试了 ${testedList.length} 个节点，全部超时/不可用`,
+            `${countryCode}: tested ${testedList.length} node(s), all timed out/unavailable`,
+          ),
+          bad: true,
+        };
       }
-      const ipPart = best.exitIp ? ` · 出口 ${best.exitIp}` : '';
-      return `${best.name} (${formatLatency(best.latencyMs)}${ipPart})`;
+      const ipPart = best.exitIp ? t(` · 出口 ${best.exitIp}`, ` · exit ${best.exitIp}`) : '';
+      return { text: `${best.name} (${formatLatency(best.latencyMs, lang)}${ipPart})`, bad: false };
     }
 
     let updated = await api.testNode(targetNodeId);
@@ -275,10 +346,15 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
       updated = (await api.lookupNodeExitIp(updated.id).catch(() => updated)) ?? updated;
     }
     await onRefresh();
-    if (!updated) return '未找到目标节点';
-    if (updated.testError) return `${updated.name} 不可用：${updated.testError}`;
-    const ipPart = updated.exitIp ? ` · 出口 ${updated.exitIp}` : '';
-    return `${updated.name} (${formatLatency(updated.latencyMs)}${ipPart})`;
+    if (!updated) return { text: t('未找到目标节点', 'Target node not found'), bad: true };
+    if (updated.testError) {
+      return {
+        text: t(`${updated.name} 不可用：${updated.testError}`, `${updated.name} unavailable: ${updated.testError}`),
+        bad: true,
+      };
+    }
+    const ipPart = updated.exitIp ? t(` · 出口 ${updated.exitIp}`, ` · exit ${updated.exitIp}`) : '';
+    return { text: `${updated.name} (${formatLatency(updated.latencyMs, lang)}${ipPart})`, bad: false };
   };
 
   const handleTestRule = async (rule: AppRouteRule) => {
@@ -287,10 +363,15 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     setTestingRuleId(rule.id);
     try {
       const summary = await testTargetOnce(rule.targetNodeId);
-      const isBad = summary.includes('不可用') || summary.includes('超时') || summary.includes('暂无') || summary.includes('未找到');
-      ui.notify(`「${rule.label}」${summary}`, isBad ? 'error' : 'success');
+      ui.notify(
+        t(`「${rule.label}」${summary.text}`, `"${rule.label}" ${summary.text}`),
+        summary.bad ? 'error' : 'success',
+      );
     } catch (err) {
-      ui.notify(`「${rule.label}」测速失败：${errorMessage(err)}`, 'error');
+      ui.notify(
+        t(`「${rule.label}」测速失败：${errorMessage(err)}`, `"${rule.label}" speed test failed: ${errorMessage(err)}`),
+        'error',
+      );
     } finally {
       setTestingRuleId(null);
     }
@@ -302,7 +383,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
       (r) => r.enabled && r.targetNodeId !== DIRECT_NODE_ID && r.targetNodeId !== BLOCK_NODE_ID,
     );
     if (testable.length === 0) {
-      ui.notify('没有需要测速的代理分流规则', 'info');
+      ui.notify(t('没有需要测速的代理分流规则', 'No proxy routing rules to test'), 'info');
       return;
     }
     const seenTargets = new Set<string>();
@@ -313,25 +394,35 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
       setTestingRuleId(rule.id);
       try {
         const res = await testTargetOnce(rule.targetNodeId);
-        summaries.push(`${rule.label}: ${res}`);
+        summaries.push(`${rule.label}: ${res.text}`);
       } catch (err) {
-        summaries.push(`${rule.label}: 失败 (${errorMessage(err)})`);
+        summaries.push(t(`${rule.label}: 失败 (${errorMessage(err)})`, `${rule.label}: failed (${errorMessage(err)})`));
       }
     }
     setTestingRuleId(null);
-    ui.notify(summaries.join('；'), 'info');
+    ui.notify(summaries.join(t('；', '; ')), 'info');
   };
 
   const formatCountryOption = (g: CountryGroup) =>
-    `${g.flag} ${g.name} (${g.bestLatencyMs ? formatLatency(g.bestLatencyMs) : `${g.nodes.length}节点`})`;
+    `${g.flag} ${countryName(g.code, g.name)} (${
+      g.bestLatencyMs ? formatLatency(g.bestLatencyMs, lang) : t(`${g.nodes.length}节点`, `${g.nodes.length} node(s)`)
+    })`;
 
   const formatNodeOption = (n: ProxyNode, withServer = false) => {
     const suffix = n.testError
-      ? ' [不可用]'
+      ? t(' [不可用]', ' [unavailable]')
       : n.latencyMs
-        ? ` (${formatLatency(n.latencyMs)})`
+        ? ` (${formatLatency(n.latencyMs, lang)})`
         : '';
     return `${n.name}${withServer ? ` (${n.server})` : ''}${suffix}`;
+  };
+
+  const connectionOutboundLabel = (outbound: string, fallback: string): string => {
+    if (outbound === 'direct') return t('直连', 'Direct');
+    if (outbound === 'block' || outbound === 'reject') return t('拦截', 'Block');
+    if (extractCountryCode(outbound)) return outboundLabel(nodes, outbound, lang);
+    const nodeId = outbound.replace(/^out-/, '');
+    return nodes.some((n) => n.id === nodeId) ? outboundLabel(nodes, nodeId, lang) : fallback;
   };
 
   const handleDisableSystemProxy = async () => {
@@ -340,9 +431,15 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     try {
       const next = await api.disableSystemProxy();
       setSysProxy(next);
-      ui.notify(`已临时关闭 ${osLabel} 系统代理，关闭 TUN 或退出应用时将自动恢复`, 'success');
+      ui.notify(
+        t(
+          `已临时关闭 ${osLabel} 系统代理，关闭 TUN 或退出应用时将自动恢复`,
+          `Temporarily disabled the ${osLabel} system proxy; it will be restored when TUN stops or the app exits`,
+        ),
+        'success',
+      );
     } catch (err) {
-      ui.notify(`关闭系统代理失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`关闭系统代理失败：${errorMessage(err)}`, `Failed to disable system proxy: ${errorMessage(err)}`), 'error');
     } finally {
       setProxyBusy(false);
     }
@@ -354,11 +451,63 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     try {
       const next = await api.restoreSystemProxy();
       setSysProxy(next);
-      ui.notify(`已恢复原 ${osLabel} 系统代理设置`, 'info');
+      ui.notify(t(`已恢复原 ${osLabel} 系统代理设置`, `Restored the original ${osLabel} system proxy settings`), 'info');
     } catch (err) {
-      ui.notify(`恢复系统代理失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`恢复系统代理失败：${errorMessage(err)}`, `Failed to restore system proxy: ${errorMessage(err)}`), 'error');
     } finally {
       setProxyBusy(false);
+    }
+  };
+
+  const handleExportRules = async () => {
+    try {
+      const result = await api.exportAppRules();
+      if (result.canceled) return;
+      ui.notify(
+        t(
+          `已导出 ${result.count} 条分流规则${result.savedPath ? `：${result.savedPath}` : ''}`,
+          `Exported ${result.count} routing rule(s)${result.savedPath ? `: ${result.savedPath}` : ''}`,
+        ),
+        'success',
+      );
+    } catch (err) {
+      ui.notify(t(`导出规则失败：${errorMessage(err)}`, `Failed to export rules: ${errorMessage(err)}`), 'error');
+    }
+  };
+
+  const handleImportRules = async () => {
+    try {
+      const result = await api.importAppRules('merge');
+      if (result.canceled) return;
+      await onRefresh();
+      const warnPart =
+        result.warnings.length > 0
+          ? t(` / ${result.warnings.length} 条警告`, ` / ${result.warnings.length} warning(s)`)
+          : '';
+      ui.notify(
+        t(
+          `导入完成：${result.added} 新增 / ${result.updated} 更新 / ${result.skipped} 跳过${warnPart}`,
+          `Import complete: ${result.added} added / ${result.updated} updated / ${result.skipped} skipped${warnPart}`,
+        ),
+        result.warnings.length > 0 ? 'info' : 'success',
+      );
+    } catch (err) {
+      ui.notify(t(`导入规则失败：${errorMessage(err)}`, `Failed to import rules: ${errorMessage(err)}`), 'error');
+    }
+  };
+
+  const handleCloseAllConnections = async (source: 'tun' | 'browser') => {
+    try {
+      await api.closeTrafficConnection(source);
+      await refreshTrafficNow();
+      ui.notify(
+        source === 'tun'
+          ? t('已断开全部 TUN 连接', 'Closed all TUN connections')
+          : t('已断开全部浏览器连接', 'Closed all browser connections'),
+        'success',
+      );
+    } catch (err) {
+      ui.notify(t(`断开连接失败：${errorMessage(err)}`, `Failed to close connections: ${errorMessage(err)}`), 'error');
     }
   };
 
@@ -381,11 +530,17 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
         await onRefresh();
         if (pathRule && nameRule) {
           ui.notify(
-            `已删除这条安装的独立规则，但「${nameRule.matchValue}」的进程名规则仍会接管它；如需彻底放开请删除那条规则`,
+            t(
+              `已删除这条安装的独立规则，但「${nameRule.matchValue}」的进程名规则仍会接管它；如需彻底放开请删除那条规则`,
+              `Removed this installation's dedicated rule, but the process-name rule for "${nameRule.matchValue}" still captures it. Delete that rule to fully release it.`,
+            ),
             'info',
           );
         } else {
-          ui.notify(`已取消「${appItem.label}」的独立分流`, 'info');
+          ui.notify(
+            t(`已取消「${appItem.label}」的独立分流`, `Removed dedicated routing for "${appItem.label}"`),
+            'info',
+          );
         }
         return;
       }
@@ -417,13 +572,18 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
       await onRefresh();
       const createdPathRule = !pathRule && Boolean(appItem.path);
       ui.notify(
-        `已将「${appItem.label}」设为：${outboundLabel(nodes, nextTarget)}${
-          createdPathRule ? '（按完整路径匹配，只影响这条安装）' : ''
-        }`,
+        t(
+          `已将「${appItem.label}」设为：${outboundLabel(nodes, nextTarget, lang)}${
+            createdPathRule ? '（按完整路径匹配，只影响这条安装）' : ''
+          }`,
+          `Set "${appItem.label}" to: ${outboundLabel(nodes, nextTarget, lang)}${
+            createdPathRule ? ' (matched by full path, affects only this installation)' : ''
+          }`,
+        ),
         'success',
       );
     } catch (err) {
-      ui.notify(`保存分流规则失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`保存分流规则失败：${errorMessage(err)}`, `Failed to save routing rule: ${errorMessage(err)}`), 'error');
     } finally {
       setSavingPath(null);
     }
@@ -441,9 +601,9 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
         targetNodeId: nodes[0]?.id ?? DIRECT_NODE_ID,
       });
       await onRefresh();
-      ui.notify(`已添加软件规则：${picked.name}`, 'success');
+      ui.notify(t(`已添加软件规则：${picked.name}`, `App rule added: ${picked.name}`), 'success');
     } catch (err) {
-      ui.notify(`添加失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`添加失败：${errorMessage(err)}`, `Add failed: ${errorMessage(err)}`), 'error');
     }
   };
 
@@ -462,7 +622,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     setManualLabel('');
     setManualOpen(false);
     await onRefresh();
-    ui.notify(`已添加规则：${val}`, 'success');
+    ui.notify(t(`已添加规则：${val}`, `Rule added: ${val}`), 'success');
   };
 
   const handleUpdateRule = async (rule: AppRouteRule) => {
@@ -489,8 +649,13 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     <div className="view">
       <header className="view-header">
         <div>
-          <h1>软件分流设置（TUN 虚拟网卡）</h1>
-          <p>自动扫描本机已安装与运行中的软件，直接为每个软件选择不同出口 IP。</p>
+          <h1>{t('软件分流设置（TUN 虚拟网卡）', 'Per-App Routing (TUN Virtual Adapter)')}</h1>
+          <p>
+            {t(
+              '自动扫描本机已安装与运行中的软件，直接为每个软件选择不同出口 IP。',
+              'Automatically scan installed and running apps, then give each one a different exit IP.',
+            )}
+          </p>
         </div>
         <div className="header-actions">
           <button
@@ -501,11 +666,14 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
           >
             {testingAll ? <StopIcon size={13} /> : <ZapIcon size={13} />}
             {testingAll
-              ? `停止测速 (${testProgress?.completed ?? 0}/${testProgress?.total ?? nodes.length})`
-              : '全部测速'}
+              ? t(
+                  `停止测速 (${testProgress?.completed ?? 0}/${testProgress?.total ?? nodes.length})`,
+                  `Stop Test (${testProgress?.completed ?? 0}/${testProgress?.total ?? nodes.length})`,
+                )
+              : t('全部测速', 'Test All')}
           </button>
           <button type="button" className="btn btn-sm" onClick={() => void toggleConfigPreview()}>
-            <CodeIcon size={14} /> {previewOpen ? '收起配置' : '查看 TUN 配置'}
+            <CodeIcon size={14} /> {previewOpen ? t('收起配置', 'Hide Config') : t('查看 TUN 配置', 'View TUN Config')}
           </button>
           {coreStatus.tunRunning ? (
             <>
@@ -515,7 +683,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 disabled={tunBusy}
                 onClick={() => void handleTunAction('reload')}
               >
-                <ReloadIcon size={14} /> 重新应用规则
+                <ReloadIcon size={14} /> {t('重新应用规则', 'Reapply Rules')}
               </button>
               <button
                 type="button"
@@ -523,7 +691,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 disabled={tunBusy}
                 onClick={() => void handleTunAction('stop')}
               >
-                <PowerIcon size={14} /> 关闭软件分流
+                <PowerIcon size={14} /> {t('关闭软件分流', 'Stop Routing')}
               </button>
             </>
           ) : (
@@ -534,7 +702,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               onClick={() => void handleTunAction('start')}
             >
               {tunBusy ? <span className="spinner spinner-xs" /> : <PowerIcon size={14} />}
-              开启软件分流 (TUN)
+              {t('开启软件分流 (TUN)', 'Start Routing (TUN)')}
             </button>
           )}
         </div>
@@ -545,28 +713,39 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
         <section className="card">
           <div className="card-head">
             <div>
-              <h2>虚拟网卡状态与默认出口</h2>
+              <h2>{t('虚拟网卡状态与默认出口', 'Virtual Adapter Status & Default Outbound')}</h2>
               <p className="card-sub">
                 {hostPlatform === 'win32'
-                  ? '首次开启会请求一次 Windows 管理员权限创建虚拟网卡 PrismXTUN，之后修改规则可免弹窗热重载，关闭应用自动清理。'
+                  ? t(
+                      '首次开启会请求一次 Windows 管理员权限创建虚拟网卡 PrismXTUN，之后修改规则可免弹窗热重载，关闭应用自动清理。',
+                      'The first start asks for Windows administrator rights to create the PrismXTUN adapter. After that, rule changes reload without a prompt and are cleaned up when the app exits.',
+                    )
                   : hostPlatform === 'darwin'
-                    ? '首次开启会请求 macOS 管理员授权创建虚拟网卡 utun，之后修改规则可免弹窗热重载，关闭应用自动清理。'
-                    : '首次开启会请求 Linux 管理员权限创建虚拟网卡 prismx0，之后修改规则可免弹窗热重载，关闭应用自动清理。'}
+                    ? t(
+                        '首次开启会请求 macOS 管理员授权创建虚拟网卡 utun，之后修改规则可免弹窗热重载，关闭应用自动清理。',
+                        'The first start asks for macOS administrator authorization to create the utun adapter. After that, rule changes reload without a prompt and are cleaned up when the app exits.',
+                      )
+                    : t(
+                        '首次开启会请求 Linux 管理员权限创建虚拟网卡 prismx0，之后修改规则可免弹窗热重载，关闭应用自动清理。',
+                        'The first start asks for Linux administrator rights to create the prismx0 adapter. After that, rule changes reload without a prompt and are cleaned up when the app exits.',
+                      )}
               </p>
             </div>
             <span className={`chip ${coreStatus.tunRunning ? 'chip-ok' : ''}`}>
               <ShieldIcon size={12} />
               {coreStatus.tunRunning
                 ? coreStatus.tunElevated
-                  ? '已开启 · 提权守护中'
-                  : '已开启'
-                : '未开启'}
+                  ? t('已开启 · 提权守护中', 'On · elevated')
+                  : t('已开启', 'On')
+                : t('未开启', 'Off')}
             </span>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 18, flexWrap: 'wrap' }}>
             <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>未匹配规则的其余软件默认走：</span>
+              <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>
+                {t('未匹配规则的其余软件默认走：', 'Apps without a matching rule use:')}
+              </span>
               <select
                 className="select"
                 value={tunSettings.defaultOutbound}
@@ -574,9 +753,9 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   void api.updateTunSettings({ defaultOutbound: e.target.value }).then(onRefresh)
                 }
               >
-                <option value={DIRECT_NODE_ID}>直连 (本机真实 IP)</option>
+                <option value={DIRECT_NODE_ID}>{t('直连 (本机真实 IP)', 'Direct (real local IP)')}</option>
                 {countryGroups.length > 0 ? (
-                  <optgroup label="按国家自动最快">
+                  <optgroup label={t('按国家自动最快', 'Fastest by country')}>
                     {countryGroups.map((g) => (
                       <option key={g.code} value={makeCountryTargetId(g.code)}>
                         {formatCountryOption(g)}
@@ -585,7 +764,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   </optgroup>
                 ) : null}
                 {nodes.length > 0 ? (
-                  <optgroup label="指定单个节点">
+                  <optgroup label={t('指定单个节点', 'Specific node')}>
                     {nodes.map((n) => (
                       <option key={n.id} value={n.id}>
                         {formatNodeOption(n, true)}
@@ -604,7 +783,12 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   void api.updateTunSettings({ strictRoute: e.target.checked }).then(onRefresh)
                 }
               />
-              <span>严格路由 (Strict Route，防止少数软件绕过 TUN)</span>
+              <span>
+                {t(
+                  '严格路由 (Strict Route，防止少数软件绕过 TUN)',
+                  'Strict Route (prevents a few apps from bypassing TUN)',
+                )}
+              </span>
             </label>
 
             <label className="toggle-switch">
@@ -615,11 +799,16 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   void api.updateTunSettings({ ipv4OnlyDns: e.target.checked }).then(onRefresh)
                 }
               />
-              <span>仅 IPv4 DNS 解析（适合 IPv4 节点，防 AAAA 超时）</span>
+              <span>
+                {t(
+                  '仅 IPv4 DNS 解析（适合 IPv4 节点，防 AAAA 超时）',
+                  'IPv4-only DNS resolution (better for IPv4 nodes, avoids AAAA timeouts)',
+                )}
+              </span>
             </label>
 
             <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>TUN 协议栈：</span>
+              <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>{t('TUN 协议栈：', 'TUN stack:')}</span>
               <select
                 className="select"
                 value={tunSettings.stack ?? 'gvisor'}
@@ -629,14 +818,16 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                     .then(onRefresh)
                 }
               >
-                <option value="gvisor">gVisor（推荐 · 解决 Win11 卡顿/超时）</option>
-                <option value="mixed">Mixed（混合）</option>
-                <option value="system">System（系统栈）</option>
+                <option value="gvisor">{t('gVisor（推荐 · 解决 Win11 卡顿/超时）', 'gVisor (recommended · fixes Win11 stalls/timeouts)')}</option>
+                <option value="mixed">{t('Mixed（混合）', 'Mixed')}</option>
+                <option value="system">{t('System（系统栈）', 'System (system stack)')}</option>
               </select>
             </label>
 
             <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>国家最快自动巡检：</span>
+              <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>
+                {t('国家最快自动巡检：', 'Country fastest auto health check:')}
+              </span>
               <select
                 className="select"
                 value={String(tunSettings.autoHealthCheckMinutes ?? 5)}
@@ -646,11 +837,11 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                     .then(onRefresh)
                 }
               >
-                <option value="2">每 2 分钟</option>
-                <option value="5">每 5 分钟（推荐）</option>
-                <option value="10">每 10 分钟</option>
-                <option value="30">每 30 分钟</option>
-                <option value="0">关闭</option>
+                <option value="2">{t('每 2 分钟', 'Every 2 min')}</option>
+                <option value="5">{t('每 5 分钟（推荐）', 'Every 5 min (recommended)')}</option>
+                <option value="10">{t('每 10 分钟', 'Every 10 min')}</option>
+                <option value="30">{t('每 30 分钟', 'Every 30 min')}</option>
+                <option value="0">{t('关闭', 'Off')}</option>
               </select>
             </label>
           </div>
@@ -659,7 +850,10 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
             <div className="inline-alert warn" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
               <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <AlertIcon size={14} />
-                检测到 {osLabel} 系统代理已开启（{sysProxy.server || '已启用'}），这会导致遵循系统代理的软件优先走第三方代理、无法按进程分流。
+                {t(
+                  `检测到 ${osLabel} 系统代理已开启（${sysProxy.server || '已启用'}），这会导致遵循系统代理的软件优先走第三方代理、无法按进程分流。`,
+                  `The ${osLabel} system proxy is enabled (${sysProxy.server || 'enabled'}). Apps that follow it will use the third-party proxy instead of per-process routing.`,
+                )}
               </span>
               <button
                 type="button"
@@ -668,14 +862,17 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 onClick={() => void handleDisableSystemProxy()}
               >
                 {proxyBusy ? <span className="spinner spinner-xs" /> : null}
-                一键临时关闭系统代理
+                {t('一键临时关闭系统代理', 'Temporarily Disable System Proxy')}
               </button>
             </div>
           ) : sysProxy?.disabledByApp ? (
             <div className="inline-alert" style={{ justifyContent: 'space-between', flexWrap: 'wrap', background: 'var(--bg-subtle)', border: '1px solid var(--border)' }}>
               <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <ShieldIcon size={14} />
-                已为你临时关闭原 {osLabel} 系统代理，关闭 TUN 或退出 PrismX 时将自动恢复。
+                {t(
+                  `已为你临时关闭原 ${osLabel} 系统代理，关闭 TUN 或退出 PrismX 时将自动恢复。`,
+                  `The original ${osLabel} system proxy has been temporarily disabled for you. It will be restored when TUN stops or PrismX exits.`,
+                )}
               </span>
               <button
                 type="button"
@@ -683,14 +880,15 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 disabled={proxyBusy}
                 onClick={() => void handleRestoreSystemProxy()}
               >
-                恢复原系统代理
+                {t('恢复原系统代理', 'Restore System Proxy')}
               </button>
             </div>
           ) : null}
 
           {coreStatus.tunError ? (
             <div className="inline-alert error">
-              <AlertIcon size={14} /> {coreStatus.tunError}
+              <AlertIcon size={14} /> {t('TUN 错误：', 'TUN error: ')}
+              {coreStatus.tunError}
             </div>
           ) : null}
         </section>
@@ -700,11 +898,16 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
           <div className="card-head" style={{ flexWrap: 'wrap' }}>
             <div>
               <h2>
-                本机软件自动扫描
-                {!appsLoading ? `（共 ${apps.length} 个，当前显示 ${filteredApps.length}）` : ''}
+                {t('本机软件自动扫描', 'Installed App Auto-Scan')}
+                {!appsLoading
+                  ? t(`（共 ${apps.length} 个，当前显示 ${filteredApps.length}）`, ` (${apps.length} total, ${filteredApps.length} shown)`)
+                  : ''}
               </h2>
               <p className="card-sub">
-                无需手动翻找目录，直接在下方软件右侧下拉框中为该软件分配独立节点或直连。
+                {t(
+                  '无需手动翻找目录，直接在下方软件右侧下拉框中为该软件分配独立节点或直连。',
+                  'No need to browse folders — assign a dedicated node or direct connection from the dropdown next to each app below.',
+                )}
               </p>
             </div>
             <div className="header-actions">
@@ -715,13 +918,16 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 onClick={() => void loadScannedApps(true)}
               >
                 {appsLoading ? <span className="spinner spinner-xs" /> : <ReloadIcon size={13} />}
-                重新扫描
+                {t('重新扫描', 'Rescan')}
               </button>
               <button type="button" className="btn btn-sm" onClick={() => void handlePickExe()}>
-                <FolderIcon size={13} /> {hostPlatform === 'win32' ? '选择本地 .exe' : '选择本地应用'}
+                <FolderIcon size={13} /> {hostPlatform === 'win32' ? t('选择本地 .exe', 'Choose Local .exe') : t('选择本地应用', 'Choose Local App')}
               </button>
               <button type="button" className="btn btn-sm" onClick={() => setManualOpen(true)}>
-                <KeyboardIcon size={13} /> 手动输入进程名
+                <KeyboardIcon size={13} /> {t('手动输入进程名', 'Enter Process Name')}
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => void handleImportRules()}>
+                <ImportIcon size={13} /> {t('导入规则', 'Import Rules')}
               </button>
             </div>
           </div>
@@ -729,10 +935,10 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
           <div style={{ display: 'flex', gap: 10, marginBottom: 12, flexWrap: 'wrap', alignItems: 'center' }}>
             <div className="seg-tabs">
               {([
-                { id: 'common', label: '常用软件' },
-                { id: 'running', label: '正在运行' },
-                { id: 'routed', label: `已配置 (${appRules.length})` },
-                { id: 'all', label: '全部含系统' },
+                { id: 'common', label: t('常用软件', 'Common') },
+                { id: 'running', label: t('正在运行', 'Running') },
+                { id: 'routed', label: t(`已配置 (${appRules.length})`, `Configured (${appRules.length})`) },
+                { id: 'all', label: t('全部含系统', 'All') },
               ] as Array<{ id: AppFilterTab; label: string }>).map((tab) => (
                 <button
                   key={tab.id}
@@ -752,7 +958,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 style={{ width: '100%', paddingLeft: 30, height: 30 }}
                 value={appQuery}
                 onChange={(e) => setAppQuery(e.target.value)}
-                placeholder="搜索软件名称、exe 进程名或路径…"
+                placeholder={t('搜索软件名称、exe 进程名或路径…', 'Search app name, exe process or path…')}
               />
               <span style={{ position: 'absolute', left: 9, top: 7, color: 'var(--text-dim)' }}>
                 <SearchIcon size={14} />
@@ -762,19 +968,20 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
 
           {appsError ? (
             <div className="inline-alert error">
-              <AlertIcon size={14} /> {appsError}
+              <AlertIcon size={14} /> {t('扫描软件失败：', 'App scan failed: ')}
+              {appsError}
             </div>
           ) : null}
 
           {appsLoading && apps.length === 0 ? (
             <div className="empty-state">
-              <span className="spinner" /> 正在自动扫描电脑已安装及运行中的软件…
+              <span className="spinner" /> {t('正在自动扫描电脑已安装及运行中的软件…', 'Scanning installed and running apps…')}
             </div>
           ) : filteredApps.length === 0 ? (
             <div className="empty-state">
               {hostPlatform === 'win32'
-                ? '没有匹配的软件，可切换筛选条件或点击「选择本地 .exe」。'
-                : '没有匹配的软件，可切换筛选条件或点击「选择本地应用」。'}
+                ? t('没有匹配的软件，可切换筛选条件或点击「选择本地 .exe」。', 'No matching apps. Change the filter or click "Choose Local .exe".')
+                : t('没有匹配的软件，可切换筛选条件或点击「选择本地应用」。', 'No matching apps. Change the filter or click "Choose Local App".')}
             </div>
           ) : (
             <div className="app-list">
@@ -790,10 +997,11 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                       <div className="app-row-title">
                         <strong>{appItem.label}</strong>
                         <span className="chip chip-tiny mono">{appItem.name}</span>
-                        {appItem.running ? <span className="chip chip-tiny chip-ok">运行中</span> : null}
+                        {appItem.running ? <span className="chip chip-tiny chip-ok">{t('运行中', 'Running')}</span> : null}
                         {rule ? (
                           <span className="chip chip-tiny chip-accent">
-                            已分流：{outboundLabel(nodes, rule.targetNodeId)}
+                            {t('已分流：', 'Routed: ')}
+                            {outboundLabel(nodes, rule.targetNodeId, lang)}
                           </span>
                         ) : null}
                         {rule &&
@@ -801,9 +1009,12 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                         (duplicateNameCounts.get(appItem.name.toLowerCase()) ?? 0) > 1 ? (
                           <span
                             className="chip chip-tiny chip-warn"
-                            title="这个进程名在本机有多个可执行文件，按进程名匹配会把它们并到同一个出口；在右侧下拉里重新选一次出口，就会改成按完整路径匹配"
+                            title={t(
+                              '这个进程名在本机有多个可执行文件，按进程名匹配会把它们并到同一个出口；在右侧下拉里重新选一次出口，就会改成按完整路径匹配',
+                              'Multiple executables on this machine share this process name. Name matching merges them onto one outbound; re-select an outbound in the dropdown to switch to full-path matching.',
+                            )}
                           >
-                            同名合并
+                            {t('同名合并', 'Merged by name')}
                           </span>
                         ) : null}
                       </div>
@@ -819,11 +1030,11 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                         value={selectedVal}
                         onChange={(e) => void handleAssignAppOutbound(appItem, e.target.value)}
                       >
-                        <option value={UNSET_VALUE}>跟随默认出口 (不接管)</option>
-                        <option value={DIRECT_NODE_ID}>强制直连 (Direct)</option>
-                        <option value={BLOCK_NODE_ID}>拦截联网 (Block)</option>
+                        <option value={UNSET_VALUE}>{t('跟随默认出口 (不接管)', 'Follow default (unmanaged)')}</option>
+                        <option value={DIRECT_NODE_ID}>{t('强制直连 (Direct)', 'Force Direct')}</option>
+                        <option value={BLOCK_NODE_ID}>{t('拦截联网 (Block)', 'Block Network')}</option>
                         {countryGroups.length > 0 ? (
-                          <optgroup label="按国家自动最快">
+                          <optgroup label={t('按国家自动最快', 'Fastest by country')}>
                             {countryGroups.map((g) => (
                               <option key={g.code} value={makeCountryTargetId(g.code)}>
                                 {formatCountryOption(g)}
@@ -832,10 +1043,11 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                           </optgroup>
                         ) : null}
                         {nodes.length > 0 ? (
-                          <optgroup label="指定单个节点">
+                          <optgroup label={t('指定单个节点', 'Specific node')}>
                             {nodes.map((n) => (
                               <option key={n.id} value={n.id}>
-                                走节点：{formatNodeOption(n)}
+                                {t('走节点：', 'Via node: ')}
+                                {formatNodeOption(n)}
                               </option>
                             ))}
                           </optgroup>
@@ -845,7 +1057,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                         rule.targetNodeId !== BLOCK_NODE_ID &&
                         !nodes.some((n) => n.id === rule.targetNodeId) ? (
                           <option value={rule.targetNodeId}>
-                            {outboundLabel(nodes, rule.targetNodeId)}
+                            {outboundLabel(nodes, rule.targetNodeId, lang)}
                           </option>
                         ) : null}
                       </select>
@@ -862,29 +1074,47 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
           <section className="card">
             <div className="card-head">
               <div>
-                <h2>已配置的分流规则（{appRules.length}）</h2>
-                <p className="card-sub">可在此开关规则、直接测速对应出口延迟与真实 IP，或删除规则。</p>
+                <h2>{t(`已配置的分流规则（${appRules.length}）`, `Configured Routing Rules (${appRules.length})`)}</h2>
+                <p className="card-sub">
+                  {t(
+                    '可在此开关规则、直接测速对应出口延迟与真实 IP，或删除规则。',
+                    'Enable or disable rules, test the latency and real IP of their outbound, or delete them here.',
+                  )}
+                </p>
               </div>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={Boolean(testingRuleId) || testingAll || nodes.length === 0}
-                onClick={() => void handleTestConfiguredRules()}
-              >
-                {testingRuleId ? <span className="spinner spinner-xs" /> : <ZapIcon size={13} />}
-                测速已配置规则
-              </button>
+              <div className="header-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={Boolean(testingRuleId) || testingAll || nodes.length === 0}
+                  onClick={() => void handleTestConfiguredRules()}
+                >
+                  {testingRuleId ? <span className="spinner spinner-xs" /> : <ZapIcon size={13} />}
+                  {t('测速已配置规则', 'Test Configured Rules')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={appRules.length === 0}
+                  onClick={() => void handleExportRules()}
+                >
+                  <ImportIcon size={13} /> {t('导出规则', 'Export Rules')}
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => void handleImportRules()}>
+                  <ImportIcon size={13} /> {t('导入规则', 'Import Rules')}
+                </button>
+              </div>
             </div>
             <table className="data-table">
               <thead>
                 <tr>
-                  <th style={{ width: 60 }}>启用</th>
-                  <th>软件名称</th>
-                  <th>匹配方式</th>
-                  <th>匹配值</th>
-                  <th>目标出口</th>
-                  <th>延迟 / 出口状态</th>
-                  <th style={{ textAlign: 'right' }}>操作</th>
+                  <th style={{ width: 60 }}>{t('启用', 'On')}</th>
+                  <th>{t('软件名称', 'App Name')}</th>
+                  <th>{t('匹配方式', 'Match Type')}</th>
+                  <th>{t('匹配值', 'Match Value')}</th>
+                  <th>{t('目标出口', 'Target Outbound')}</th>
+                  <th>{t('延迟 / 出口状态', 'Latency / Exit Status')}</th>
+                  <th style={{ textAlign: 'right' }}>{t('操作', 'Actions')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -893,6 +1123,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                     rule.targetNodeId === DIRECT_NODE_ID || rule.targetNodeId === BLOCK_NODE_ID;
                   const resolved = isDirectOrBlock ? undefined : resolveTargetNode(nodes, rule.targetNodeId);
                   const tone = latencyTone(resolved?.latencyMs);
+                  const ruleTraffic = traffic?.byRuleId[rule.id];
                   const toneClass =
                     tone === 'fast' || tone === 'ok'
                       ? 'chip-ok'
@@ -912,7 +1143,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                     </td>
                     <td><strong>{rule.label}</strong></td>
                     <td>
-                      <span className="chip chip-tiny">{MATCH_TYPE_LABELS[rule.matchType]}</span>
+                      <span className="chip chip-tiny">{matchTypeLabel(rule.matchType, lang)}</span>
                     </td>
                     <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-soft)' }}>
                       {rule.matchValue}
@@ -926,10 +1157,10 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                           void handleUpdateRule({ ...rule, targetNodeId: e.target.value })
                         }
                       >
-                        <option value={DIRECT_NODE_ID}>直连 (Direct)</option>
-                        <option value={BLOCK_NODE_ID}>拦截 (Block)</option>
+                        <option value={DIRECT_NODE_ID}>{t('直连 (Direct)', 'Direct')}</option>
+                        <option value={BLOCK_NODE_ID}>{t('拦截 (Block)', 'Block')}</option>
                         {countryGroups.length > 0 ? (
-                          <optgroup label="按国家自动最快">
+                          <optgroup label={t('按国家自动最快', 'Fastest by country')}>
                             {countryGroups.map((g) => (
                               <option key={g.code} value={makeCountryTargetId(g.code)}>
                                 {formatCountryOption(g)}
@@ -938,7 +1169,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                           </optgroup>
                         ) : null}
                         {nodes.length > 0 ? (
-                          <optgroup label="指定单个节点">
+                          <optgroup label={t('指定单个节点', 'Specific node')}>
                             {nodes.map((n) => (
                               <option key={n.id} value={n.id}>
                                 {formatNodeOption(n)}
@@ -950,31 +1181,31 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                         rule.targetNodeId !== BLOCK_NODE_ID &&
                         !nodes.some((n) => n.id === rule.targetNodeId) ? (
                           <option value={rule.targetNodeId}>
-                            {outboundLabel(nodes, rule.targetNodeId)}
+                            {outboundLabel(nodes, rule.targetNodeId, lang)}
                           </option>
                         ) : null}
                       </select>
                     </td>
                     <td>
                       {rule.targetNodeId === DIRECT_NODE_ID ? (
-                        <span className="chip chip-tiny">直连 · 本机 IP</span>
+                        <span className="chip chip-tiny">{t('直连 · 本机 IP', 'Direct · local IP')}</span>
                       ) : rule.targetNodeId === BLOCK_NODE_ID ? (
-                        <span className="chip chip-tiny chip-bad">已拦截</span>
+                        <span className="chip chip-tiny chip-bad">{t('已拦截', 'Blocked')}</span>
                       ) : !resolved ? (
-                        <span className="chip chip-tiny chip-bad">节点不存在</span>
+                        <span className="chip chip-tiny chip-bad">{t('节点不存在', 'Node missing')}</span>
                       ) : (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                             {resolved.testError ? (
                               <span className="chip chip-tiny chip-bad" title={resolved.testError}>
-                                不可用 / 超时
+                                {t('不可用 / 超时', 'Unavailable / timeout')}
                               </span>
                             ) : resolved.latencyMs ? (
                               <span className={`chip chip-tiny ${toneClass}`}>
-                                {formatLatency(resolved.latencyMs)}
+                                {formatLatency(resolved.latencyMs, lang)}
                               </span>
                             ) : (
-                              <span className="chip chip-tiny">未测速</span>
+                              <span className="chip chip-tiny">{t('未测速', 'Untested')}</span>
                             )}
                             {resolved.exitIp ? (
                               <span className="mono" style={{ fontSize: 11, color: 'var(--text-soft)' }}>
@@ -984,16 +1215,53 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                           </div>
                           {extractCountryCode(rule.targetNodeId) ? (
                             <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>
-                              当前选用：{resolved.name}
-                              {resolved.lastTestedAt ? ` · 更新于 ${formatRelative(resolved.lastTestedAt)}` : ''}
+                              {t('当前选用：', 'Selected: ')}
+                              {resolved.name}
+                              {resolved.lastTestedAt
+                                ? t(
+                                    ` · 更新于 ${formatRelative(resolved.lastTestedAt, lang)}`,
+                                    ` · updated ${formatRelative(resolved.lastTestedAt, lang)}`,
+                                  )
+                                : ''}
                             </span>
                           ) : resolved.lastTestedAt ? (
                             <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>
-                              更新于 {formatRelative(resolved.lastTestedAt)}
+                              {t('更新于', 'Updated')} {formatRelative(resolved.lastTestedAt, lang)}
                             </span>
                           ) : null}
                         </div>
                       )}
+                      {ruleTraffic &&
+                      (ruleTraffic.activeCount > 0 ||
+                        ruleTraffic.uploadTotal > 0 ||
+                        ruleTraffic.downloadTotal > 0) ? (
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 8,
+                            flexWrap: 'wrap',
+                            marginTop: 5,
+                            fontSize: 11,
+                          }}
+                        >
+                          <span className="speed-up">↑ {formatSpeed(ruleTraffic.upSpeedBps)}</span>
+                          <span className="speed-down">↓ {formatSpeed(ruleTraffic.downSpeedBps)}</span>
+                          <span style={{ color: 'var(--text-dim)' }}>
+                            {t('活跃', 'Active')} {ruleTraffic.activeCount}
+                          </span>
+                          {ruleTraffic.actualOutbounds.map((out) => (
+                            <span key={out} className="chip chip-tiny">
+                              {outboundLabel(nodes, out.replace(/^out-/, ''), lang)}
+                            </span>
+                          ))}
+                          {rule.targetNodeId !== DIRECT_NODE_ID &&
+                          rule.targetNodeId !== BLOCK_NODE_ID &&
+                          ruleTraffic.actualOutbounds.includes('direct') ? (
+                            <span className="chip chip-tiny chip-warn">{t('发现直连流量', 'Direct traffic detected')}</span>
+                          ) : null}
+                        </div>
+                      ) : null}
                     </td>
                     <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                       {!isDirectOrBlock ? (
@@ -1002,7 +1270,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                           className="btn btn-xs"
                           style={{ marginRight: 6 }}
                           disabled={Boolean(testingRuleId) || testingAll}
-                          title="测试当前规则目标节点的延迟与出口 IP"
+                          title={t('测试当前规则目标节点的延迟与出口 IP', 'Test latency and exit IP of the target node for this rule')}
                           onClick={() => void handleTestRule(rule)}
                         >
                           {testingRuleId === rule.id ? (
@@ -1010,7 +1278,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                           ) : (
                             <ZapIcon size={12} />
                           )}
-                          测速
+                          {t('测速', 'Test')}
                         </button>
                       ) : null}
                       <button
@@ -1029,18 +1297,220 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
           </section>
         ) : null}
 
+        {/* Live Traffic & Active Connections (Clash API) */}
+        <section className="card">
+          <div className="card-head" style={{ flexWrap: 'wrap' }}>
+            <div>
+              <h2>{t('实时流量与活跃连接（Clash API）', 'Live Traffic & Active Connections (Clash API)')}</h2>
+              <p className="card-sub">
+                {traffic
+                  ? t(
+                      `每 1.5 秒自动刷新 · 最近更新 ${formatRelative(traffic.updatedAt, lang)}`,
+                      `Auto-refreshes every 1.5s · last update ${formatRelative(traffic.updatedAt, lang)}`,
+                    )
+                  : coreStatus.tunRunning || coreStatus.browserCoreRunning
+                    ? t('正在读取内核流量数据…', 'Reading core traffic data…')
+                    : t('TUN 或浏览器内核未运行，开启后自动开始监控。', 'TUN and browser cores are stopped. Monitoring starts automatically once one is running.')}
+              </p>
+            </div>
+            <div className="header-actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setTrafficPaused((prev) => !prev)}
+              >
+                {trafficPaused ? t('恢复监控', 'Resume') : t('暂停监控', 'Pause')}
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => void refreshTrafficNow()}>
+                <ReloadIcon size={13} /> {t('立即刷新', 'Refresh Now')}
+              </button>
+              {coreStatus.tunRunning ? (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger-ghost"
+                  onClick={() => void handleCloseAllConnections('tun')}
+                >
+                  <StopIcon size={13} /> {t('断开全部 TUN 连接', 'Close All TUN Connections')}
+                </button>
+              ) : null}
+              {coreStatus.browserCoreRunning ? (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger-ghost"
+                  onClick={() => void handleCloseAllConnections('browser')}
+                >
+                  <StopIcon size={13} /> {t('断开浏览器连接', 'Close Browser Connections')}
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="traffic-summary-grid">
+            <div className="traffic-summary-card">
+              <div className="traffic-summary-head">
+                <span>{t('TUN 软件内核', 'TUN App Core')}</span>
+                <span className={`chip chip-tiny ${coreStatus.tunRunning ? 'chip-ok' : ''}`}>
+                  {coreStatus.tunRunning ? t('运行中', 'Running') : t('未运行', 'Stopped')}
+                </span>
+              </div>
+              <div className="traffic-speed-row">
+                <span className="speed-up">↑ {formatSpeed(traffic?.tun.upSpeedBps)}</span>
+                <span className="speed-down">↓ {formatSpeed(traffic?.tun.downSpeedBps)}</span>
+                <span style={{ color: 'var(--text-dim)' }}>
+                  {t('活跃', 'Active')} {traffic?.tun.activeCount ?? 0}
+                </span>
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
+                {t('累计', 'Total')} ↑ {formatBytes(traffic?.tun.uploadTotal)} · ↓ {formatBytes(traffic?.tun.downloadTotal)}
+              </div>
+            </div>
+
+            <div className="traffic-summary-card">
+              <div className="traffic-summary-head">
+                <span>{t('浏览器多路内核', 'Browser Multi-Route Core')}</span>
+                <span className={`chip chip-tiny ${coreStatus.browserCoreRunning ? 'chip-ok' : ''}`}>
+                  {coreStatus.browserCoreRunning ? t('运行中', 'Running') : t('未运行', 'Stopped')}
+                </span>
+              </div>
+              <div className="traffic-speed-row">
+                <span className="speed-up">↑ {formatSpeed(traffic?.browser.upSpeedBps)}</span>
+                <span className="speed-down">↓ {formatSpeed(traffic?.browser.downSpeedBps)}</span>
+                <span style={{ color: 'var(--text-dim)' }}>
+                  {t('活跃', 'Active')} {traffic?.browser.activeCount ?? 0}
+                </span>
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
+                {t('累计', 'Total')} ↑ {formatBytes(traffic?.browser.uploadTotal)} · ↓ {formatBytes(traffic?.browser.downloadTotal)}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 12 }}>
+            <div className="seg-tabs">
+              {([
+                { id: 'all', label: t('全部', 'All') },
+                { id: 'tun', label: t('TUN 软件', 'TUN Apps') },
+                { id: 'browser', label: t('浏览器', 'Browser') },
+              ] as Array<{ id: 'all' | 'tun' | 'browser'; label: string }>).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  className={`seg-tab${trafficSourceFilter === tab.id ? ' is-active' : ''}`}
+                  style={{ height: 26, fontSize: 12 }}
+                  onClick={() => setTrafficSourceFilter(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ position: 'relative', flex: 1, minWidth: 220 }}>
+              <input
+                className="input"
+                style={{ width: '100%', paddingLeft: 30, height: 30 }}
+                value={trafficQuery}
+                onChange={(e) => setTrafficQuery(e.target.value)}
+                placeholder={t('过滤进程名、域名或出站…', 'Filter by process, host or outbound…')}
+              />
+              <span style={{ position: 'absolute', left: 9, top: 7, color: 'var(--text-dim)' }}>
+                <SearchIcon size={14} />
+              </span>
+            </div>
+          </div>
+
+          {filteredConnections.length > 0 ? (
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th style={{ width: 64 }}>{t('来源', 'Source')}</th>
+                  <th>{t('进程', 'Process')}</th>
+                  <th>{t('目标地址', 'Destination')}</th>
+                  <th>{t('实际命中出站', 'Actual Outbound')}</th>
+                  <th>{t('命中规则', 'Matched Rule')}</th>
+                  <th>{t('实时速率', 'Live Speed')}</th>
+                  <th>{t('累计', 'Total')}</th>
+                  <th style={{ textAlign: 'right' }}>{t('操作', 'Actions')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredConnections.slice(0, 40).map((conn) => (
+                  <tr key={`${conn.source}-${conn.id}`}>
+                    <td>
+                      <span className={`chip chip-tiny ${conn.source === 'tun' ? 'chip-accent' : ''}`}>
+                        {conn.source === 'tun' ? 'TUN' : t('浏览器', 'Browser')}
+                      </span>
+                    </td>
+                    <td style={{ maxWidth: 180 }}>
+                      <span
+                        className="mono"
+                        style={{ fontSize: 11.5 }}
+                        title={conn.processPath || conn.processName}
+                      >
+                        {conn.processName ? truncate(conn.processName, 26) : '—'}
+                      </span>
+                    </td>
+                    <td style={{ maxWidth: 240 }}>
+                      <span title={conn.destination || conn.host}>{truncate(conn.host || '—', 38)}</span>
+                    </td>
+                    <td>
+                      <span
+                        className={`outbound-pill ${
+                          conn.outbound === 'direct'
+                            ? ''
+                            : conn.outbound === 'block' || conn.outbound === 'reject'
+                              ? 'is-block'
+                              : 'is-proxy'
+                        }`}
+                      >
+                        {connectionOutboundLabel(conn.outbound, conn.outboundLabel)}
+                      </span>
+                    </td>
+                    <td style={{ maxWidth: 160, color: 'var(--text-soft)' }}>
+                      {conn.rule ? truncate(conn.rule, 22) : '—'}
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <span className="speed-up">↑ {formatSpeed(conn.upSpeedBps)}</span>{' '}
+                      <span className="speed-down">↓ {formatSpeed(conn.downSpeedBps)}</span>
+                    </td>
+                    <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                      {formatBytes(conn.upload + conn.download)}
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-danger-ghost"
+                        onClick={() =>
+                          void api.closeTrafficConnection(conn.source, conn.id).then(refreshTrafficNow)
+                        }
+                      >
+                        {t('断开', 'Close')}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <div className="empty-state">
+              {coreStatus.tunRunning || coreStatus.browserCoreRunning
+                ? t('当前没有匹配的活跃连接。', 'No matching active connections right now.')
+                : t('开启 TUN 或浏览器内核后，这里会显示实时连接与流量。', 'Start TUN or the browser core to see live connections and traffic here.')}
+            </div>
+          )}
+        </section>
+
         {previewOpen ? (
           <section className="card">
             <div className="card-head">
               <div>
-                <h2>sing-box TUN 配置预览</h2>
+                <h2>{t('sing-box TUN 配置预览', 'sing-box TUN Config Preview')}</h2>
               </div>
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => void copyText(previewJson).then(() => ui.notify('配置已复制', 'success'))}
+                onClick={() => void copyText(previewJson).then(() => ui.notify(t('配置已复制', 'Config copied'), 'success'))}
               >
-                <CopyIcon size={13} /> 复制 JSON
+                <CopyIcon size={13} /> {t('复制 JSON', 'Copy JSON')}
               </button>
             </div>
             <pre className="log-box" style={{ maxHeight: 320, margin: 0 }}>{previewJson}</pre>
@@ -1050,10 +1520,15 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
 
       {/* Manual Process Modal */}
       {manualOpen ? (
-        <Modal id="manual-rule-modal" title="手动添加进程规则" size="md" onClose={() => setManualOpen(false)}>
+        <Modal
+          id="manual-rule-modal"
+          title={t('手动添加进程规则', 'Add Process Rule Manually')}
+          size="md"
+          onClose={() => setManualOpen(false)}
+        >
           <form onSubmit={handleAddManual} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <label className="field">
-              <span>匹配方式</span>
+              <span>{t('匹配方式', 'Match Type')}</span>
               <select
                 className="select"
                 value={manualMatch}
@@ -1061,20 +1536,27 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               >
                 <option value="process_name">
                   {hostPlatform === 'win32'
-                    ? '进程名（如 Telegram.exe、chrome.exe）'
-                    : '进程名（如 Telegram、firefox）'}
+                    ? t('进程名（如 Telegram.exe、chrome.exe）', 'Process name (e.g. Telegram.exe, chrome.exe)')
+                    : t('进程名（如 Telegram、firefox）', 'Process name (e.g. Telegram, firefox)')}
                 </option>
                 <option value="process_path">
                   {hostPlatform === 'win32'
-                    ? '完整路径（如 C:\\Program Files\\...\\app.exe）'
+                    ? t('完整路径（如 C:\\Program Files\\...\\app.exe）', 'Full path (e.g. C:\\Program Files\\...\\app.exe)')
                     : hostPlatform === 'darwin'
-                      ? '完整路径（如 /Applications/Telegram.app/Contents/MacOS/Telegram）'
-                      : '完整路径（如 /usr/bin/firefox）'}
+                      ? t(
+                          '完整路径（如 /Applications/Telegram.app/Contents/MacOS/Telegram）',
+                          'Full path (e.g. /Applications/Telegram.app/Contents/MacOS/Telegram)',
+                        )
+                      : t('完整路径（如 /usr/bin/firefox）', 'Full path (e.g. /usr/bin/firefox)')}
                 </option>
               </select>
             </label>
             <label className="field">
-              <span>{manualMatch === 'process_name' ? '进程文件名' : '可执行文件完整路径'}</span>
+              <span>
+                {manualMatch === 'process_name'
+                  ? t('进程文件名', 'Process file name')
+                  : t('可执行文件完整路径', 'Full executable path')}
+              </span>
               <input
                 className="input"
                 value={manualValue}
@@ -1094,31 +1576,33 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               />
             </label>
             <label className="field">
-              <span>备注名称（可选）</span>
+              <span>{t('备注名称（可选）', 'Label (optional)')}</span>
               <input
                 className="input"
                 value={manualLabel}
                 onChange={(e) => setManualLabel(e.target.value)}
-                placeholder="例如 Telegram"
+                placeholder={t('例如 Telegram', 'e.g. Telegram')}
               />
             </label>
             <label className="field">
-              <span>目标出口</span>
+              <span>{t('目标出口', 'Target Outbound')}</span>
               <select
                 className="select"
                 value={manualTarget}
                 onChange={(e) => setManualTarget(e.target.value)}
               >
-                <option value={DIRECT_NODE_ID}>直连 (Direct)</option>
-                <option value={BLOCK_NODE_ID}>拦截 (Block)</option>
+                <option value={DIRECT_NODE_ID}>{t('直连 (Direct)', 'Direct')}</option>
+                <option value={BLOCK_NODE_ID}>{t('拦截 (Block)', 'Block')}</option>
                 {nodes.map((n) => (
                   <option key={n.id} value={n.id}>{n.name}</option>
                 ))}
               </select>
             </label>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
-              <button type="button" className="btn" onClick={() => setManualOpen(false)}>取消</button>
-              <button type="submit" className="btn btn-primary">保存规则</button>
+              <button type="button" className="btn" onClick={() => setManualOpen(false)}>
+                {t('取消', 'Cancel')}
+              </button>
+              <button type="submit" className="btn btn-primary">{t('保存规则', 'Save Rule')}</button>
             </div>
           </form>
         </Modal>

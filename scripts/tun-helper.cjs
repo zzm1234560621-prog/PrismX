@@ -39,7 +39,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const { execFileSync, spawn } = require('node:child_process');
+const { execFile, execFileSync, spawn } = require('node:child_process');
 
 const USAGE = 'usage: node tun-helper.cjs <bootstrap.json>';
 const WATCHDOG_INTERVAL_MS = 2000;
@@ -300,6 +300,15 @@ function stopRecord(record) {
   });
 }
 
+function flushWindowsDnsCache() {
+  if (process.platform !== 'win32') return;
+  try {
+    execFile('ipconfig.exe', ['/flushdns'], { windowsHide: true, timeout: 4000 }, () => {});
+  } catch {
+    // best-effort only
+  }
+}
+
 function spawnSingbox() {
   let proc;
   try {
@@ -361,6 +370,7 @@ function spawnSingbox() {
 
   child = record;
   logLine(`[helper] spawned sing-box pid ${proc.pid}`);
+  flushWindowsDnsCache();
   return record;
 }
 

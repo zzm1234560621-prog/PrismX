@@ -1,6 +1,7 @@
-import type { ProxyNode, ProxyProtocol } from '../../shared/types';
-import { formatTargetLabel, resolveTargetNode } from '../../shared/countryGroups';
+import type { ProxyNode, ProxyProtocol, UiLanguage } from '../../shared/types';
+import { COUNTRY_PREFIX, extractCountryCode, formatTargetLabel, getCountryInfoByCode, resolveTargetNode } from '../../shared/countryGroups';
 import { BLOCK_NODE_ID, DIRECT_NODE_ID } from './api';
+import { COUNTRY_EN_NAMES } from './i18n';
 
 /** Human readable protocol label for pills and menus. */
 export const PROTOCOL_LABELS: Record<ProxyProtocol, string> = {
@@ -67,9 +68,35 @@ export function findNode(nodes: ProxyNode[], nodeId: string | undefined | null):
   return resolveTargetNode(nodes, nodeId);
 }
 
-/** Display name for any outbound id: node name, country auto-fastest, `直连` or `拦截`. */
-export function outboundLabel(nodes: ProxyNode[], nodeId: string | undefined | null): string {
-  return formatTargetLabel(nodes, nodeId);
+/** Display name for any outbound id: node name, country auto-fastest, `直连`/`Direct` or `拦截`/`Block`. */
+export function outboundLabel(
+  nodes: ProxyNode[],
+  nodeId: string | undefined | null,
+  lang: UiLanguage = 'zh-CN'
+): string {
+  if (lang !== 'en-US') {
+    return formatTargetLabel(nodes, nodeId);
+  }
+  if (!nodeId || nodeId === DIRECT_NODE_ID) return 'Direct';
+  if (nodeId === BLOCK_NODE_ID) return 'Block';
+  const code = extractCountryCode(nodeId);
+  if (code) {
+    const info = getCountryInfoByCode(code);
+    const enName = COUNTRY_EN_NAMES[info.code] ?? info.name;
+    const fast = resolveTargetNode(nodes, `${COUNTRY_PREFIX}${code}`);
+    return fast ? `${enName} (Auto Fastest -> ${fast.name})` : `${enName} (Auto Fastest)`;
+  }
+  return resolveTargetNode(nodes, nodeId)?.name ?? 'Missing Node';
+}
+
+export function matchTypeLabel(
+  matchType: 'process_name' | 'process_path',
+  lang: UiLanguage = 'zh-CN'
+): string {
+  if (lang === 'en-US') {
+    return matchType === 'process_path' ? 'Full Path' : 'Process Name';
+  }
+  return matchType === 'process_path' ? '完整路径' : '进程名';
 }
 
 /** Trim a node name for tight spaces (tab badges, drawer list). */
@@ -92,26 +119,35 @@ export function latencyTone(latencyMs: number | null | undefined): LatencyTone {
   return 'slow';
 }
 
-export function formatLatency(latencyMs: number | null | undefined): string {
-  if (typeof latencyMs !== 'number' || !Number.isFinite(latencyMs) || latencyMs <= 0) return '未测';
+export function formatLatency(
+  latencyMs: number | null | undefined,
+  lang: UiLanguage = 'zh-CN'
+): string {
+  if (typeof latencyMs !== 'number' || !Number.isFinite(latencyMs) || latencyMs <= 0) {
+    return lang === 'en-US' ? 'Untested' : '未测';
+  }
   if (latencyMs >= 1000) return `${(latencyMs / 1000).toFixed(2)} s`;
   return `${Math.round(latencyMs)} ms`;
 }
 
 /** `刚刚` / `3 分钟前` / `2 小时前` / `4 天前`; em dash for unknown. */
-export function formatRelative(timestamp: number | null | undefined): string {
+export function formatRelative(
+  timestamp: number | null | undefined,
+  lang: UiLanguage = 'zh-CN'
+): string {
   if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp <= 0) return '—';
   const diff = Date.now() - timestamp;
-  if (diff < 45_000) return '刚刚';
+  if (diff < 45_000) return lang === 'en-US' ? 'Just now' : '刚刚';
   const minutes = Math.floor(diff / 60_000);
-  if (minutes < 60) return `${Math.max(1, minutes)} 分钟前`;
+  if (minutes < 60) return lang === 'en-US' ? `${Math.max(1, minutes)}m ago` : `${Math.max(1, minutes)} 分钟前`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours} 小时前`;
+  if (hours < 24) return lang === 'en-US' ? `${hours}h ago` : `${hours} 小时前`;
   const days = Math.floor(hours / 24);
-  if (days < 30) return `${days} 天前`;
+  if (days < 30) return lang === 'en-US' ? `${days}d ago` : `${days} 天前`;
   const months = Math.floor(days / 30);
-  if (months < 12) return `${months} 个月前`;
-  return `${Math.floor(months / 12)} 年前`;
+  if (months < 12) return lang === 'en-US' ? `${months}mo ago` : `${months} 个月前`;
+  const years = Math.floor(months / 12);
+  return lang === 'en-US' ? `${years}y ago` : `${years} 年前`;
 }
 
 /** Short clock label for log lines. */
@@ -136,4 +172,23 @@ export function errorMessage(error: unknown): string {
 export function formatExit(node: ProxyNode | undefined): string | null {
   if (!node?.exitIp) return null;
   return node.exitLocation ? `${node.exitIp} · ${node.exitLocation}` : node.exitIp;
+}
+
+export function formatBytes(bytes: number | null | undefined): string {
+  const n = typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let val = n / 1024;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`;
+}
+
+export function formatSpeed(bps: number | null | undefined): string {
+  const n = typeof bps === 'number' && Number.isFinite(bps) && bps > 0 ? bps : 0;
+  if (n < 1024) return `${Math.round(n)} B/s`;
+  return `${formatBytes(n)}/s`;
 }

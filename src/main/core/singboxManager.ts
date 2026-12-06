@@ -7,7 +7,14 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-import type { AppRouteRule, CoreStatus, LogEntry, ProxyNode, TunSettings } from '../../shared/types';
+import type {
+  AppRouteRule,
+  ClashApiEndpoint,
+  CoreStatus,
+  LogEntry,
+  ProxyNode,
+  TunSettings,
+} from '../../shared/types';
 import { buildBrowserConfig, buildTunConfig, stringifySingboxConfig } from './configBuilder';
 
 /**
@@ -407,6 +414,8 @@ export class SingboxManager {
   private directTunChild?: ChildProcess;
   private tunMode: TunMode = 'none';
   private helperAuth?: TunHelperAuth;
+  private browserClashApi: ClashApiEndpoint | null = null;
+  private tunClashApi: ClashApiEndpoint | null = null;
   private logTailTimer?: NodeJS.Timeout;
   private logTailOffset = 0;
   private shuttingDown = false;
@@ -464,6 +473,57 @@ export class SingboxManager {
     return stringifySingboxConfig(buildTunConfig(nodes, rules, tunSettings));
   }
 
+  /** Live Clash API endpoints for the running cores (`null` when a core is stopped). */
+  getClashApiEndpoints(): { browser: ClashApiEndpoint | null; tun: ClashApiEndpoint | null } {
+    return {
+      browser: this.browserClashApi ? { ...this.browserClashApi } : null,
+      tun: this.tunClashApi ? { ...this.tunClashApi } : null,
+    };
+  }
+
+  /** Ask the OS for an unused loopback TCP port (bind to :0, read it, release). */
+  findFreeLoopbackPort(): Promise<number> {
+    return new Promise<number>((resolve, reject) => {
+      const server = net.createServer();
+      let settled = false;
+
+      const finish = (run: () => void): void => {
+        if (settled) return;
+        settled = true;
+        run();
+      };
+
+      server.once('error', (error) => finish(() => reject(error)));
+      server.listen({ host: '127.0.0.1', port: 0, exclusive: true }, () => {
+        const address = server.address();
+        const port = address && typeof address === 'object' ? address.port : 0;
+        server.close(() => {
+          if (port > 0) {
+            finish(() => resolve(port));
+          } else {
+            finish(() => reject(new Error('无法分配本地回环端口')));
+          }
+        });
+      });
+    });
+  }
+
+  private async allocateClashApiEndpoint(): Promise<ClashApiEndpoint> {
+    const port = await this.findFreeLoopbackPort();
+    return { port, secret: crypto.randomBytes(12).toString('hex') };
+  }
+
+  private static clashApiOptions(endpoint: ClashApiEndpoint): {
+    clashApi: { externalController: string; secret: string };
+  } {
+    return {
+      clashApi: {
+        externalController: `127.0.0.1:${endpoint.port}`,
+        secret: endpoint.secret,
+      },
+    };
+  }
+
   // ---------------------------------------------------------------------------
   // Lifecycle
   // ---------------------------------------------------------------------------
@@ -485,6 +545,8 @@ export class SingboxManager {
     this.status.tunRunning = false;
     this.status.tunElevated = false;
     this.tunMode = 'none';
+    this.browserClashApi = null;
+    this.tunClashApi = null;
 
     if (this.status.singboxAvailable) {
       try {
@@ -533,11 +595,24 @@ export class SingboxManager {
     this.ensureSingbox();
     await this.stopBrowserCore();
 
-    const config = buildBrowserConfig(nodes);
+    const clashApi = await this.allocateClashApiEndpoint();
+    const config = buildBrowserConfig(nodes, SingboxManager.clashApiOptions(clashApi));
     writeJsonAtomic(this.browserConfigPath, config);
-    await this.validateConfig(this.browserConfigPath);
+    try {
+      await this.validateConfig(this.browserConfigPath);
+    } catch (error) {
+      this.browserClashApi = null;
+      throw error;
+    }
 
-    const child = this.spawnCore(['run', '-c', this.browserConfigPath], 'browser-core');
+    let child: ChildProcess;
+    try {
+      child = this.spawnCore(['run', '-c', this.browserConfigPath], 'browser-core');
+    } catch (error) {
+      this.browserClashApi = null;
+      throw error;
+    }
+    this.browserClashApi = clashApi;
     this.browserChild = child;
     this.status.browserCoreRunning = true;
     this.status.browserCoreError = undefined;
@@ -545,6 +620,7 @@ export class SingboxManager {
 
     child.once('error', (error) => {
       if (this.browserChild !== child) return;
+      this.browserClashApi = null;
       this.status.browserCoreRunning = false;
       this.status.browserCoreError = errorMessage(error);
       this.appendLog('browser-core', 'error', `浏览器内核启动失败: ${errorMessage(error)}`);
@@ -554,6 +630,7 @@ export class SingboxManager {
     child.once('exit', (code, signal) => {
       if (this.browserChild !== child) return;
       this.browserChild = undefined;
+      this.browserClashApi = null;
       this.status.browserCoreRunning = false;
       if (!this.shuttingDown && code !== 0 && code !== null) {
         this.status.browserCoreError = `浏览器内核退出 (code=${code}${signal ? `, signal=${signal}` : ''})`;
@@ -578,6 +655,7 @@ export class SingboxManager {
         this.browserChild = undefined;
         await terminateChild(child);
       }
+      this.browserClashApi = null;
       this.status.browserCoreRunning = false;
       this.emitStatus();
       throw new Error(`浏览器内核未能就绪: ${detail}`);
@@ -590,6 +668,7 @@ export class SingboxManager {
   async stopBrowserCore(): Promise<void> {
     const child = this.browserChild;
     this.browserChild = undefined;
+    this.browserClashApi = null;
     this.status.browserCoreRunning = false;
     if (child) {
       await terminateChild(child);
@@ -606,18 +685,36 @@ export class SingboxManager {
     this.ensureSingbox();
     await this.stopTun();
 
-    const config = buildTunConfig(nodes, rules, tunSettings);
+    const clashApi = await this.allocateClashApiEndpoint();
+    const config = buildTunConfig(
+      nodes,
+      rules,
+      tunSettings,
+      process.platform,
+      SingboxManager.clashApiOptions(clashApi)
+    );
     writeJsonAtomic(this.tunConfigPath, config);
-    await this.validateConfig(this.tunConfigPath);
+    try {
+      await this.validateConfig(this.tunConfigPath);
+    } catch (error) {
+      this.tunClashApi = null;
+      throw error;
+    }
 
     const isAdmin = await this.checkIsAdmin();
     this.status.isProcessAdmin = isAdmin;
     this.status.tunError = undefined;
 
-    if (isAdmin) {
-      await this.startDirectTun();
-    } else {
-      await this.startElevatedTun();
+    this.tunClashApi = clashApi;
+    try {
+      if (isAdmin) {
+        await this.startDirectTun();
+      } else {
+        await this.startElevatedTun();
+      }
+    } catch (error) {
+      this.tunClashApi = null;
+      throw error;
     }
 
     this.appendLog('tun-core', 'info', 'TUN 内核已启动');
@@ -626,7 +723,14 @@ export class SingboxManager {
   }
 
   async reloadTun(nodes: ProxyNode[], rules: AppRouteRule[], tunSettings: TunSettings): Promise<CoreStatus> {
-    const config = buildTunConfig(nodes, rules, tunSettings);
+    const clashApi = this.tunClashApi ?? (await this.allocateClashApiEndpoint());
+    const config = buildTunConfig(
+      nodes,
+      rules,
+      tunSettings,
+      process.platform,
+      SingboxManager.clashApiOptions(clashApi)
+    );
     writeFileAtomic(this.tunConfigPath, `${JSON.stringify(config, null, 2)}\n`);
 
     if (this.tunMode === 'none') {
@@ -636,6 +740,7 @@ export class SingboxManager {
     }
 
     await this.validateConfig(this.tunConfigPath);
+    this.tunClashApi = clashApi;
 
     if (this.tunMode === 'helper') {
       const auth = this.helperAuth;
@@ -654,6 +759,7 @@ export class SingboxManager {
   async stopTun(): Promise<CoreStatus> {
     const mode = this.tunMode;
     this.tunMode = 'none';
+    this.tunClashApi = null;
 
     if (mode === 'helper' && this.helperAuth) {
       const auth = this.helperAuth;
@@ -739,6 +845,7 @@ export class SingboxManager {
 
     child.once('error', (error) => {
       if (this.directTunChild !== child) return;
+      this.tunClashApi = null;
       this.status.tunError = errorMessage(error);
       this.appendLog('tun-core', 'error', `TUN 内核启动失败: ${errorMessage(error)}`);
     });
@@ -747,6 +854,7 @@ export class SingboxManager {
       if (this.directTunChild !== child) return;
       this.directTunChild = undefined;
       this.tunMode = 'none';
+      this.tunClashApi = null;
       this.status.tunRunning = false;
       this.status.tunElevated = false;
       if (!this.shuttingDown && code !== 0 && code !== null) {
@@ -763,10 +871,19 @@ export class SingboxManager {
       this.status.tunRunning = false;
       this.status.tunElevated = false;
       this.tunMode = 'none';
+      this.tunClashApi = null;
       const detail = this.status.tunError ?? `TUN 内核退出 (code=${child.exitCode})`;
       this.status.tunError = detail;
       this.emitStatus();
       throw new Error(detail);
+    }
+
+    if (process.platform === 'win32') {
+      try {
+        execFile('ipconfig.exe', ['/flushdns'], { windowsHide: true, timeout: 4000 }, () => {});
+      } catch {
+        // best-effort only
+      }
     }
   }
 

@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import type { ReactNode } from 'react';
 
+import { useI18n } from '../lib/i18n';
 import { useUi } from '../lib/ui';
 import { CloseIcon } from '../lib/Icons';
 
@@ -27,6 +28,7 @@ export function Modal({
   footer,
 }: ModalProps) {
   const ui = useUi();
+  const { t } = useI18n();
 
   useEffect(() => {
     ui.openOverlay(id);
@@ -43,6 +45,8 @@ export function Modal({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [dismissible, onClose]);
+
+  const closeLabel = t('关闭', 'Close');
 
   return (
     <div
@@ -68,8 +72,8 @@ export function Modal({
             type="button"
             className="icon-btn"
             onClick={onClose}
-            title="关闭 (Esc)"
-            aria-label="关闭"
+            title={t('关闭 (Esc)', 'Close (Esc)')}
+            aria-label={closeLabel}
           >
             <CloseIcon size={16} />
           </button>

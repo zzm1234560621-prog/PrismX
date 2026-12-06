@@ -25,6 +25,7 @@ import {
   UploadIcon,
   ZapIcon,
 } from '../lib/Icons';
+import { useI18n } from '../lib/i18n';
 import { useUi } from '../lib/ui';
 import { ConfirmButton } from './ConfirmButton';
 import { Modal } from './Modal';
@@ -45,6 +46,7 @@ export default function NodesView({
   onOpenTabWithNode,
 }: NodesViewProps) {
   const ui = useUi();
+  const { t, lang, countryName } = useI18n();
   const { nodes, subscriptions } = snapshot;
 
   // Quick manual add
@@ -84,6 +86,7 @@ export default function NodesView({
   const [subUrl, setSubUrl] = useState('');
   const [subBusy, setSubBusy] = useState(false);
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null);
+  const [refreshingAll, setRefreshingAll] = useState(false);
 
   const filteredNodes = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -117,7 +120,10 @@ export default function NodesView({
     }
     const portNum = Number(finalPort);
     if (!finalHost || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      ui.notify('请输入有效的主机地址和端口（1–65535）', 'error');
+      ui.notify(
+        t('请输入有效的主机地址和端口（1–65535）', 'Enter a valid host address and port (1–65535)'),
+        'error',
+      );
       return;
     }
     const auth = username.trim()
@@ -136,12 +142,18 @@ export default function NodesView({
         setUsername('');
         setPassword('');
         await onRefresh();
-        ui.notify(`已添加节点「${res.added[0].name}」`, 'success');
+        ui.notify(
+          t(`已添加节点「${res.added[0].name}」`, `Node "${res.added[0].name}" added`),
+          'success',
+        );
       } else {
-        ui.notify(res.errors[0] || '未能解析该代理配置', 'error');
+        ui.notify(
+          res.errors[0] || t('未能解析该代理配置', 'Could not parse this proxy configuration'),
+          'error',
+        );
       }
     } catch (err) {
-      ui.notify(`添加失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`添加失败：${errorMessage(err)}`, `Add failed: ${errorMessage(err)}`), 'error');
     } finally {
       setQuickBusy(false);
     }
@@ -156,14 +168,17 @@ export default function NodesView({
       setImportResult(res);
       if (res.added.length > 0) {
         await onRefresh();
-        ui.notify(`成功导入 ${res.added.length} 个节点`, 'success');
+        ui.notify(
+          t(`成功导入 ${res.added.length} 个节点`, `Successfully imported ${res.added.length} node(s)`),
+          'success',
+        );
         if (res.errors.length === 0) {
           setImportText('');
           setImportOpen(false);
         }
       }
     } catch (err) {
-      ui.notify(`导入失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`导入失败：${errorMessage(err)}`, `Import failed: ${errorMessage(err)}`), 'error');
     } finally {
       setImportBusy(false);
     }
@@ -185,7 +200,7 @@ export default function NodesView({
       await api.testNode(nodeId);
       await onRefresh();
     } catch (err) {
-      ui.notify(`测速失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`测速失败：${errorMessage(err)}`, `Speed test failed: ${errorMessage(err)}`), 'error');
     } finally {
       setTestingId(null);
     }
@@ -198,9 +213,9 @@ export default function NodesView({
     try {
       await api.testAllNodes();
       await onRefresh();
-      ui.notify('批量测速完成', 'success');
+      ui.notify(t('批量测速完成', 'Batch speed test complete'), 'success');
     } catch (err) {
-      ui.notify(`批量测速失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`批量测速失败：${errorMessage(err)}`, `Batch speed test failed: ${errorMessage(err)}`), 'error');
     } finally {
       setTestingAll(false);
     }
@@ -209,7 +224,7 @@ export default function NodesView({
   const handleCancelTestAll = async () => {
     await api.cancelTestAll();
     setTestingAll(false);
-    ui.notify('已停止批量测速', 'info');
+    ui.notify(t('已停止批量测速', 'Batch speed test stopped'), 'info');
   };
 
   const handleDeleteNode = async (nodeId: string) => {
@@ -220,7 +235,7 @@ export default function NodesView({
   const handleClearAll = async () => {
     await api.clearAllNodes();
     await onRefresh();
-    ui.notify('已清空全部节点', 'success');
+    ui.notify(t('已清空全部节点', 'All nodes cleared'), 'success');
   };
 
   const handleAddSub = async (e: FormEvent) => {
@@ -233,12 +248,18 @@ export default function NodesView({
       setSubUrl('');
       await onRefresh();
       if (res.added > 0) {
-        ui.notify(`订阅已导入 ${res.added} 个节点`, 'success');
+        ui.notify(
+          t(`订阅已导入 ${res.added} 个节点`, `Subscription imported ${res.added} node(s)`),
+          'success',
+        );
       } else {
-        ui.notify(res.errors[0] || '订阅已添加，但未解析出节点', 'info');
+        ui.notify(
+          res.errors[0] || t('订阅已添加，但未解析出节点', 'Subscription added, but no nodes were parsed'),
+          'info',
+        );
       }
     } catch (err) {
-      ui.notify(`添加订阅失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`添加订阅失败：${errorMessage(err)}`, `Failed to add subscription: ${errorMessage(err)}`), 'error');
     } finally {
       setSubBusy(false);
     }
@@ -250,22 +271,54 @@ export default function NodesView({
     try {
       const res = await api.refreshSubscription(subId);
       await onRefresh();
-      ui.notify(`订阅已刷新，当前 ${res.added} 个节点`, 'success');
+      ui.notify(
+        t(`订阅已刷新，当前 ${res.added} 个节点`, `Subscription refreshed, ${res.added} node(s) now`),
+        'success',
+      );
     } catch (err) {
-      ui.notify(`刷新订阅失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`刷新订阅失败：${errorMessage(err)}`, `Failed to refresh subscription: ${errorMessage(err)}`), 'error');
     } finally {
       setRefreshingSubId(null);
     }
   };
 
+  const handleRefreshAllSubs = async () => {
+    if (refreshingAll || subscriptions.length === 0) return;
+    setRefreshingAll(true);
+    try {
+      const notices = await api.refreshAllSubscriptions();
+      await onRefresh();
+      const added = notices.reduce((sum, notice) => sum + notice.added, 0);
+      const removed = notices.reduce((sum, notice) => sum + notice.removed, 0);
+      const failed = notices.filter((notice) => notice.error).length;
+      const parts = [
+        t(`已刷新 ${notices.length} 个订阅`, `Refreshed ${notices.length} subscription(s)`),
+        t(`新增 ${added}`, `${added} added`),
+        t(`移除 ${removed}`, `${removed} removed`),
+      ];
+      if (failed > 0) parts.push(t(`失败 ${failed}`, `${failed} failed`));
+      ui.notify(parts.join(' · '), failed > 0 ? 'error' : 'success');
+    } catch (err) {
+      ui.notify(t(`刷新全部订阅失败：${errorMessage(err)}`, `Failed to refresh all subscriptions: ${errorMessage(err)}`), 'error');
+    } finally {
+      setRefreshingAll(false);
+    }
+  };
+
   if (section === 'subs') {
+    const autoRefreshMinutes = snapshot.browserSettings?.subscriptionAutoRefreshMinutes ?? 0;
     return (
       <div className="view-scroll">
         <section className="card">
           <div className="card-head">
             <div>
-              <h2>添加订阅链接</h2>
-              <p className="card-sub">支持 V2Ray Base64、Clash YAML、sing-box JSON 订阅地址，刷新自动同步节点。</p>
+              <h2>{t('添加订阅链接', 'Add Subscription Link')}</h2>
+              <p className="card-sub">
+                {t(
+                  '支持 V2Ray Base64、Clash YAML、sing-box JSON 订阅地址，刷新自动同步节点。',
+                  'Supports V2Ray Base64, Clash YAML and sing-box JSON subscription URLs, with automatic node sync on refresh.',
+                )}
+              </p>
             </div>
           </div>
           <form onSubmit={handleAddSub} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -274,7 +327,7 @@ export default function NodesView({
               style={{ width: 180 }}
               value={subName}
               onChange={(e) => setSubName(e.target.value)}
-              placeholder="订阅备注名（可选）"
+              placeholder={t('订阅备注名（可选）', 'Subscription name (optional)')}
             />
             <input
               className="input"
@@ -286,36 +339,77 @@ export default function NodesView({
             />
             <button type="submit" className="btn btn-primary" disabled={subBusy || !subUrl.trim()}>
               {subBusy ? <span className="spinner spinner-xs" /> : <PlusIcon size={14} />}
-              拉取并添加订阅
+              {t('拉取并添加订阅', 'Fetch & Add Subscription')}
             </button>
           </form>
         </section>
 
         <section className="card">
-          <div className="card-head">
+          <div className="card-head" style={{ flexWrap: 'wrap' }}>
             <div>
-              <h2>已保存的订阅（{subscriptions.length}）</h2>
+              <h2>{t(`已保存的订阅（${subscriptions.length}）`, `Saved Subscriptions (${subscriptions.length})`)}</h2>
+            </div>
+            <div className="header-actions">
+              <select
+                className="select"
+                style={{ height: 28 }}
+                value={String(autoRefreshMinutes)}
+                title={t('定时自动刷新全部订阅', 'Automatically refresh all subscriptions')}
+                onChange={(e) =>
+                  void api
+                    .updateBrowserSettings({ subscriptionAutoRefreshMinutes: Number(e.target.value) })
+                    .then(onRefresh)
+                }
+              >
+                <option value="0">{t('关闭自动刷新', 'Off')}</option>
+                <option value="60">{t('每 1 小时', 'Every 1h')}</option>
+                <option value="360">{t('每 6 小时', 'Every 6h')}</option>
+                <option value="720">{t('每 12 小时', 'Every 12h')}</option>
+                <option value="1440">{t('每 24 小时', 'Every 24h')}</option>
+              </select>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={refreshingAll || subscriptions.length === 0}
+                onClick={() => void handleRefreshAllSubs()}
+              >
+                {refreshingAll ? <span className="spinner spinner-xs" /> : <ReloadIcon size={13} />}
+                {t('全部刷新', 'Refresh All')}
+              </button>
             </div>
           </div>
           {subscriptions.length === 0 ? (
-            <div className="empty-state">还没有添加任何订阅。</div>
+            <div className="empty-state">{t('还没有添加任何订阅。', 'No subscriptions added yet.')}</div>
           ) : (
             subscriptions.map((sub) => (
               <div key={sub.id} className="sub-row">
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                     <strong>{sub.name}</strong>
-                    <span className="chip chip-tiny">{sub.nodeCount} 节点</span>
-                    <span style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
-                      更新于 {formatRelative(sub.updatedAt)}
+                    <span className="chip chip-tiny">
+                      {t(`${sub.nodeCount} 节点`, `${sub.nodeCount} node(s)`)}
                     </span>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
+                      {t('更新于', 'Updated')} {formatRelative(sub.updatedAt, lang)}
+                    </span>
+                    {sub.lastDiff && sub.lastDiff.added > 0 ? (
+                      <span className="chip chip-tiny chip-ok">
+                        +{sub.lastDiff.added} {t('新增', 'added')}
+                      </span>
+                    ) : null}
+                    {sub.lastDiff && sub.lastDiff.removed > 0 ? (
+                      <span className="chip chip-tiny chip-warn">
+                        -{sub.lastDiff.removed} {t('移除', 'removed')}
+                      </span>
+                    ) : null}
                   </div>
                   <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {sub.url}
                   </div>
                   {sub.lastError ? (
                     <div style={{ fontSize: 11.5, color: 'var(--red)', marginTop: 3 }}>
-                      最近错误：{sub.lastError}
+                      {t('最近错误：', 'Last error: ')}
+                      {sub.lastError}
                     </div>
                   ) : null}
                 </div>
@@ -327,11 +421,11 @@ export default function NodesView({
                     onClick={() => void handleRefreshSub(sub.id)}
                   >
                     {refreshingSubId === sub.id ? <span className="spinner spinner-xs" /> : <ReloadIcon size={13} />}
-                    刷新
+                    {t('刷新', 'Refresh')}
                   </button>
                   <ConfirmButton
                     className="btn btn-sm btn-danger-ghost"
-                    confirmChildren="确认删除"
+                    confirmChildren={t('确认删除', 'Confirm delete')}
                     onConfirm={() => void api.deleteSubscription(sub.id, true).then(onRefresh)}
                   >
                     <TrashIcon size={13} />
@@ -351,25 +445,33 @@ export default function NodesView({
       <section className="card">
         <div className="card-head">
           <div>
-            <h2>快速添加单个代理</h2>
+            <h2>{t('快速添加单个代理', 'Quick-add a Single Proxy')}</h2>
             <p className="card-sub">
-              不依赖 V2Ray 链接，直接填任意 SOCKS5 / HTTP / HTTPS 代理或本机端口（如 127.0.0.1:10808）。
+              {t(
+                '不依赖 V2Ray 链接，直接填任意 SOCKS5 / HTTP / HTTPS 代理或本机端口（如 127.0.0.1:10808）。',
+                'No V2Ray link needed — enter any SOCKS5 / HTTP / HTTPS proxy or local port (e.g. 127.0.0.1:10808).',
+              )}
             </p>
           </div>
           <div className="header-actions">
             <button type="button" className="btn btn-primary btn-sm" onClick={() => setImportOpen(true)}>
-              <ImportIcon size={14} /> 万能批量导入
+              <ImportIcon size={14} /> {t('万能批量导入', 'Universal Import')}
             </button>
           </div>
         </div>
 
         <form className="quick-add-grid" onSubmit={handleQuickAdd}>
           <label className="field">
-            <span>备注名称</span>
-            <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="如：美国住宅 1" />
+            <span>{t('备注名称', 'Name')}</span>
+            <input
+              className="input"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={t('如：美国住宅 1', 'e.g. US Residential 1')}
+            />
           </label>
           <label className="field">
-            <span>协议</span>
+            <span>{t('协议', 'Protocol')}</span>
             <select className="select" value={protocol} onChange={(e) => setProtocol(e.target.value as QuickProtocol)}>
               <option value="socks5">SOCKS5</option>
               <option value="http">HTTP</option>
@@ -377,24 +479,24 @@ export default function NodesView({
             </select>
           </label>
           <label className="field">
-            <span>服务器地址 / IP</span>
+            <span>{t('服务器地址 / IP', 'Server Address / IP')}</span>
             <input className="input" value={host} onChange={(e) => setHost(e.target.value)} placeholder="127.0.0.1" spellCheck={false} />
           </label>
           <label className="field">
-            <span>端口</span>
+            <span>{t('端口', 'Port')}</span>
             <input className="input" value={port} onChange={(e) => setPort(e.target.value.replace(/[^\d]/g, ''))} placeholder="10808" maxLength={5} />
           </label>
           <label className="field">
-            <span>账号（可选）</span>
-            <input className="input" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="可选" />
+            <span>{t('账号（可选）', 'Username (optional)')}</span>
+            <input className="input" value={username} onChange={(e) => setUsername(e.target.value)} placeholder={t('可选', 'Optional')} />
           </label>
           <label className="field">
-            <span>密码（可选）</span>
-            <input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="可选" />
+            <span>{t('密码（可选）', 'Password (optional)')}</span>
+            <input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder={t('可选', 'Optional')} />
           </label>
           <button type="submit" className="btn btn-primary" disabled={quickBusy}>
             {quickBusy ? <span className="spinner spinner-xs" /> : <PlusIcon size={14} />}
-            添加
+            {t('添加', 'Add')}
           </button>
         </form>
       </section>
@@ -403,7 +505,7 @@ export default function NodesView({
       <section className="card">
         <div className="card-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <h2>已导入节点（{nodes.length}）</h2>
+            <h2>{t(`已导入节点（${nodes.length}）`, `Imported Nodes (${nodes.length})`)}</h2>
             {nodes.length > 0 ? (
               <div className="seg-tabs">
                 <button
@@ -412,7 +514,7 @@ export default function NodesView({
                   style={{ height: 25, fontSize: 11.5 }}
                   onClick={() => setGroupMode('country')}
                 >
-                  按国家分组 ({countryGroups.length})
+                  {t(`按国家分组 (${countryGroups.length})`, `By Country (${countryGroups.length})`)}
                 </button>
                 <button
                   type="button"
@@ -420,7 +522,7 @@ export default function NodesView({
                   style={{ height: 25, fontSize: 11.5 }}
                   onClick={() => setGroupMode('list')}
                 >
-                  全部节点列表
+                  {t('全部节点列表', 'All Nodes')}
                 </button>
               </div>
             ) : null}
@@ -430,7 +532,7 @@ export default function NodesView({
                 style={{ width: 200, height: 28 }}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="筛选名称 / IP / 协议…"
+                placeholder={t('筛选名称 / IP / 协议…', 'Filter by name / IP / protocol…')}
               />
             ) : null}
           </div>
@@ -441,7 +543,7 @@ export default function NodesView({
               disabled={nodes.length === 0}
               onClick={() => setSortByLatency((v) => !v)}
             >
-              {sortByLatency ? '已按延迟排序' : '按延迟排序'}
+              {sortByLatency ? t('已按延迟排序', 'Sorted by Latency') : t('按延迟排序', 'Sort by Latency')}
             </button>
             {testingAll ? (
               <button
@@ -450,7 +552,7 @@ export default function NodesView({
                 onClick={() => void handleCancelTestAll()}
               >
                 <span className="spinner spinner-xs" />
-                停止测速 ({testProgress ? `${testProgress.completed}/${testProgress.total}` : '…'})
+                {t('停止测速', 'Stop Test')} ({testProgress ? `${testProgress.completed}/${testProgress.total}` : '…'})
               </button>
             ) : (
               <button
@@ -459,16 +561,16 @@ export default function NodesView({
                 disabled={nodes.length === 0}
                 onClick={() => void handleTestAll()}
               >
-                <GaugeIcon size={13} /> 全部测速
+                <GaugeIcon size={13} /> {t('全部测速', 'Test All')}
               </button>
             )}
             <ConfirmButton
               className="btn btn-sm btn-danger-ghost"
               disabled={nodes.length === 0}
-              confirmChildren="确认清空?"
+              confirmChildren={t('确认清空?', 'Confirm clear?')}
               onConfirm={() => void handleClearAll()}
             >
-              <TrashIcon size={13} /> 清空
+              <TrashIcon size={13} /> {t('清空', 'Clear')}
             </ConfirmButton>
           </div>
         </div>
@@ -477,7 +579,10 @@ export default function NodesView({
           <div className="empty-state">
             <ServerIcon size={24} />
             <p style={{ marginTop: 8 }}>
-              还没有节点。可用上方表单快速添加，或点击「万能批量导入」粘贴链接 / 订阅 / 配置文件。
+              {t(
+                '还没有节点。可用上方表单快速添加，或点击「万能批量导入」粘贴链接 / 订阅 / 配置文件。',
+                'No nodes yet. Use the form above to add one quickly, or click "Universal Import" to paste links, subscriptions or config files.',
+              )}
             </p>
           </div>
         ) : groupMode === 'country' ? (
@@ -486,19 +591,22 @@ export default function NodesView({
               <div key={g.code} className="country-card">
                 <div className="country-card-top">
                   <span className="country-card-name">
-                    {g.flag} {g.name}
+                    {g.flag} {countryName(g.code, g.name)}
                   </span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span className="chip chip-tiny">{g.nodes.length} 节点</span>
+                    <span className="chip chip-tiny">
+                      {t(`${g.nodes.length} 节点`, `${g.nodes.length} node(s)`)}
+                    </span>
                     {g.bestLatencyMs !== null ? (
                       <span className={`latency-pill tone-${latencyTone(g.bestLatencyMs)}`}>
-                        {formatLatency(g.bestLatencyMs)}
+                        {formatLatency(g.bestLatencyMs, lang)}
                       </span>
                     ) : null}
                   </div>
                 </div>
                 <div className="country-card-fastest" title={g.fastestNode?.name}>
-                  当前最快：{g.fastestNode?.name ?? '—'}
+                  {t('当前最快：', 'Fastest now: ')}
+                  {g.fastestNode?.name ?? '—'}
                 </div>
                 <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
                   <button
@@ -506,7 +614,7 @@ export default function NodesView({
                     className="btn btn-xs btn-primary"
                     onClick={() => void onOpenTabWithNode(makeCountryTargetId(g.code))}
                   >
-                    <ZapIcon size={12} /> 新标签页 (自动最快)
+                    <ZapIcon size={12} /> {t('新标签页 (自动最快)', 'New Tab (Auto Fastest)')}
                   </button>
                   <button
                     type="button"
@@ -516,7 +624,7 @@ export default function NodesView({
                       setGroupMode('list');
                     }}
                   >
-                    查看节点
+                    {t('查看节点', 'View Nodes')}
                   </button>
                 </div>
               </div>
@@ -525,19 +633,19 @@ export default function NodesView({
         ) : filteredNodes.length === 0 ? (
           <div className="empty-state">
             <ServerIcon size={24} />
-            <p style={{ marginTop: 8 }}>没有匹配筛选条件的节点。</p>
+            <p style={{ marginTop: 8 }}>{t('没有匹配筛选条件的节点。', 'No nodes match the current filters.')}</p>
           </div>
         ) : (
           <table className="data-table">
             <thead>
               <tr>
-                <th>名称</th>
-                <th>协议</th>
-                <th>服务器</th>
-                <th>本地映射</th>
-                <th>延迟</th>
-                <th>出口 IP / 地区</th>
-                <th style={{ textAlign: 'right' }}>操作</th>
+                <th>{t('名称', 'Name')}</th>
+                <th>{t('协议', 'Protocol')}</th>
+                <th>{t('服务器', 'Server')}</th>
+                <th>{t('本地映射', 'Local Mapping')}</th>
+                <th>{t('延迟', 'Latency')}</th>
+                <th>{t('出口 IP / 地区', 'Exit IP / Region')}</th>
+                <th style={{ textAlign: 'right' }}>{t('操作', 'Actions')}</th>
               </tr>
             </thead>
             <tbody>
@@ -562,10 +670,12 @@ export default function NodesView({
                     </td>
                     <td>
                       {node.testError ? (
-                        <span className="chip chip-tiny chip-bad" title={node.testError}>失败</span>
+                        <span className="chip chip-tiny chip-bad" title={node.testError}>
+                          {t('失败', 'Failed')}
+                        </span>
                       ) : (
                         <span className={`latency-pill tone-${latencyTone(node.latencyMs)}`}>
-                          {formatLatency(node.latencyMs)}
+                          {formatLatency(node.latencyMs, lang)}
                         </span>
                       )}
                     </td>
@@ -587,16 +697,16 @@ export default function NodesView({
                           type="button"
                           className="btn btn-xs btn-primary"
                           onClick={() => void onOpenTabWithNode(node.id)}
-                          title="使用此节点打开一个新的浏览器标签页"
+                          title={t('使用此节点打开一个新的浏览器标签页', 'Open a new browser tab with this node')}
                         >
-                          <ZapIcon size={12} /> 新标签页
+                          <ZapIcon size={12} /> {t('新标签页', 'New Tab')}
                         </button>
                         <button
                           type="button"
                           className="btn btn-xs"
                           disabled={testingId === node.id}
                           onClick={() => void handleTestOne(node.id)}
-                          title="测速并查询出口 IP"
+                          title={t('测速并查询出口 IP', 'Test latency and look up exit IP')}
                         >
                           {testingId === node.id ? <span className="spinner spinner-xs" /> : <GaugeIcon size={12} />}
                         </button>
@@ -604,7 +714,7 @@ export default function NodesView({
                           type="button"
                           className="btn btn-xs btn-danger-ghost"
                           onClick={() => void handleDeleteNode(node.id)}
-                          title="删除节点"
+                          title={t('删除节点', 'Delete node')}
                         >
                           <TrashIcon size={12} />
                         </button>
@@ -622,19 +732,24 @@ export default function NodesView({
       {importOpen ? (
         <Modal
           id="universal-import-modal"
-          title="万能批量导入代理 / 配置文件"
+          title={t('万能批量导入代理 / 配置文件', 'Universal Proxy / Config Import')}
           size="lg"
           onClose={() => setImportOpen(false)}
         >
           <p style={{ marginTop: 0, fontSize: 12.5, color: 'var(--text-soft)' }}>
-            支持直接粘贴：<strong>订阅链接（https://...）</strong>、<strong>批量 ip:port[:user:pass]</strong>、
+            {t('支持直接粘贴：', 'Paste any of the following: ')}
+            <strong>{t('订阅链接（https://...）', 'subscription URL (https://...)')}</strong>、
+            <strong>{t('批量 ip:port[:user:pass]', 'bulk ip:port[:user:pass]')}</strong>、
             <strong>Clash / Mihomo YAML</strong>、<strong>WireGuard .conf</strong>、
-            <strong>V2Ray / sing-box 分享链接与 JSON</strong> 或 Base64 文本。
+            <strong>{t('V2Ray / sing-box 分享链接与 JSON', 'V2Ray / sing-box share links and JSON')}</strong>
+            {t(' 或 Base64 文本。', ' or Base64 text.')}
           </p>
 
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 10, flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 12, color: 'var(--text-dim)' }}>无协议前缀的 ip:port 默认作为：</span>
+              <span style={{ fontSize: 12, color: 'var(--text-dim)' }}>
+                {t('无协议前缀的 ip:port 默认作为：', 'ip:port without a scheme defaults to:')}
+              </span>
               <select
                 className="select"
                 style={{ height: 28 }}
@@ -647,7 +762,7 @@ export default function NodesView({
             </div>
 
             <label className="btn btn-sm" style={{ cursor: 'pointer' }}>
-              <UploadIcon size={13} /> 从本地文件导入 (.conf / .yaml / .json / .txt)
+              <UploadIcon size={13} /> {t('从本地文件导入 (.conf / .yaml / .json / .txt)', 'Import from local file (.conf / .yaml / .json / .txt)')}
               <input
                 type="file"
                 accept=".txt,.conf,.yaml,.yml,.json"
@@ -662,7 +777,10 @@ export default function NodesView({
             rows={9}
             value={importText}
             onChange={(e) => setImportText(e.target.value)}
-            placeholder={'粘贴订阅链接、代理列表、YAML、WireGuard .conf 或分享链接…\n例如：\nhttps://example.com/api/subscription?user=...\n203.0.113.10:1080:user:pass\nsocks5://127.0.0.1:10808#本地代理\nvless://...'}
+            placeholder={t(
+              '粘贴订阅链接、代理列表、YAML、WireGuard .conf 或分享链接…\n例如：\nhttps://example.com/api/subscription?user=...\n203.0.113.10:1080:user:pass\nsocks5://127.0.0.1:10808#本地代理\nvless://...',
+              'Paste a subscription URL, proxy list, YAML, WireGuard .conf or share links…\nExamples:\nhttps://example.com/api/subscription?user=...\n203.0.113.10:1080:user:pass\nsocks5://127.0.0.1:10808#local-proxy\nvless://...',
+            )}
             spellCheck={false}
           />
 
@@ -670,7 +788,9 @@ export default function NodesView({
             <div className="inline-alert warn" style={{ flexDirection: 'column', alignItems: 'flex-start' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <AlertIcon size={14} />
-                <strong>以下 {importResult.errors.length} 条未能识别：</strong>
+                <strong>
+                  {t(`以下 ${importResult.errors.length} 条未能识别：`, `${importResult.errors.length} item(s) could not be recognized:`)}
+                </strong>
               </div>
               {importResult.errors.slice(0, 5).map((err, i) => (
                 <div key={i} className="mono" style={{ fontSize: 11.5 }}>{err}</div>
@@ -679,7 +799,9 @@ export default function NodesView({
           ) : null}
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 }}>
-            <button type="button" className="btn" onClick={() => setImportOpen(false)}>取消</button>
+            <button type="button" className="btn" onClick={() => setImportOpen(false)}>
+              {t('取消', 'Cancel')}
+            </button>
             <button
               type="button"
               className="btn btn-primary"
@@ -687,7 +809,7 @@ export default function NodesView({
               onClick={() => void handleUniversalImport()}
             >
               {importBusy ? <span className="spinner spinner-xs" /> : <ImportIcon size={14} />}
-              解析并导入
+              {t('解析并导入', 'Parse & Import')}
             </button>
           </div>
         </Modal>

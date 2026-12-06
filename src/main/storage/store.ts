@@ -48,8 +48,9 @@ export function createDefaultTunSettings(): TunSettings {
     defaultOutbound: 'direct',
     strictRoute: false,
     stack: 'gvisor',
+    stackMigrated: true,
     autoHealthCheckMinutes: 5,
-    ipv4OnlyDns: false,
+    ipv4OnlyDns: true,
   };
 }
 
@@ -128,6 +129,9 @@ export function createDefaultBrowserSettings(): BrowserSettings {
     searchEngine: 'bing',
     customSearchUrl: '',
     alignLocaleWithExit: false,
+    subscriptionAutoRefreshMinutes: 0,
+    fingerprintProtectionByDefault: false,
+    uiLanguage: 'zh-CN',
   };
 }
 
@@ -194,11 +198,17 @@ function sanitizeTunSettings(value: unknown): TunSettings {
       ? value['defaultOutbound']
       : defaults.defaultOutbound;
 
+  const stackMigrated = value['stackMigrated'] === true;
   const rawStack = value['stack'];
-  const stack: TunSettings['stack'] =
+  let stack: TunSettings['stack'] =
     rawStack === 'system' || rawStack === 'mixed' || rawStack === 'gvisor'
       ? rawStack
       : defaults.stack;
+  // One-time migration: legacy state.json files saved `stack: "system"` before
+  // Win11 TCP LAST_ACK deadlock was fixed by defaulting to `gvisor`.
+  if (!stackMigrated && stack === 'system') {
+    stack = 'gvisor';
+  }
 
   const rawInterval = value['autoHealthCheckMinutes'];
   const parsedInterval = typeof rawInterval === 'number' ? rawInterval : Number(rawInterval);
@@ -215,6 +225,7 @@ function sanitizeTunSettings(value: unknown): TunSettings {
     strictRoute:
       typeof value['strictRoute'] === 'boolean' ? value['strictRoute'] : defaults.strictRoute,
     stack,
+    stackMigrated: true,
     autoHealthCheckMinutes,
     ipv4OnlyDns:
       typeof value['ipv4OnlyDns'] === 'boolean' ? value['ipv4OnlyDns'] : defaults.ipv4OnlyDns,
@@ -264,7 +275,31 @@ function sanitizeBrowserSettings(value: unknown): BrowserSettings {
     typeof value['alignLocaleWithExit'] === 'boolean'
       ? value['alignLocaleWithExit']
       : defaults.alignLocaleWithExit;
-  return { searchEngine, customSearchUrl, alignLocaleWithExit };
+  const rawSubInterval = value['subscriptionAutoRefreshMinutes'];
+  const parsedSubInterval =
+    typeof rawSubInterval === 'number' ? rawSubInterval : Number(rawSubInterval);
+  const subscriptionAutoRefreshMinutes =
+    rawSubInterval !== undefined && Number.isFinite(parsedSubInterval)
+      ? parsedSubInterval <= 0
+        ? 0
+        : Math.min(7 * 24 * 60, Math.max(15, Math.round(parsedSubInterval)))
+      : defaults.subscriptionAutoRefreshMinutes;
+  const fingerprintProtectionByDefault =
+    typeof value['fingerprintProtectionByDefault'] === 'boolean'
+      ? value['fingerprintProtectionByDefault']
+      : defaults.fingerprintProtectionByDefault;
+  const uiLanguage =
+    value['uiLanguage'] === 'en-US' || value['uiLanguage'] === 'zh-CN'
+      ? value['uiLanguage']
+      : defaults.uiLanguage;
+  return {
+    searchEngine,
+    customSearchUrl,
+    alignLocaleWithExit,
+    subscriptionAutoRefreshMinutes,
+    fingerprintProtectionByDefault,
+    uiLanguage,
+  };
 }
 
 function sanitizeAiStats(value: unknown): AiUsageStats {

@@ -8,7 +8,7 @@ import {
   makeCountryTargetId,
   resolveTargetNode,
 } from '../../shared/countryGroups';
-import { getSearchEngineDisplay, SEARCH_ENGINE_PRESETS } from '../../shared/searchEngines';
+import { getSearchEngineDisplay } from '../../shared/searchEngines';
 import type {
   AgentActionLogEntry,
   AgentPageSnapshot,
@@ -24,21 +24,25 @@ import type {
   McpServerInfo,
   ProxyNode,
   SearchEngineId,
+  TrafficSnapshot,
   ViewportBounds,
 } from '../../shared/types';
 import { api, DIRECT_NODE_ID, HOME_URL } from '../lib/api';
 import { copyText } from '../lib/clipboard';
 import {
   errorMessage,
+  formatBytes,
   formatClock,
   formatExit,
   formatLatency,
   formatServer,
+  formatSpeed,
   latencyTone,
   nodeAccent,
   PROTOCOL_LABELS,
   truncate,
 } from '../lib/format';
+import { useI18n } from '../lib/i18n';
 import {
   BotIcon,
   CameraIcon,
@@ -117,12 +121,6 @@ export interface BrowserWorkspaceProps {
   onOpenSettings: (tab?: 'nodes' | 'subs' | 'core') => void;
 }
 
-const BASE_QUICK_SITES = [
-  { title: 'ip.sb 出口检测', subtitle: '查看 IP 与国家城市', url: 'https://api.ip.sb/geoip' },
-  { title: 'httpbin IP', subtitle: '轻量对比多标签 IP', url: 'https://httpbin.org/ip' },
-  { title: 'Whoer 匿名检测', subtitle: '检测 WebRTC 与指纹', url: 'https://whoer.net/' },
-];
-
 interface HoverCardState {
   title: string;
   subLabel: string;
@@ -182,6 +180,7 @@ export default function BrowserWorkspace({
   onOpenSettings,
 }: BrowserWorkspaceProps) {
   const ui = useUi();
+  const { t, lang, countryName } = useI18n();
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const splitLeftRef = useRef<HTMLDivElement | null>(null);
   const splitRightRef = useRef<HTMLDivElement | null>(null);
@@ -208,6 +207,7 @@ export default function BrowserWorkspace({
   const [capturingSnapshot, setCapturingSnapshot] = useState(false);
 
   const [testProgress, setTestProgress] = useState({ running: false, completed: 0, total: 0 });
+  const [traffic, setTraffic] = useState<TrafficSnapshot | null>(null);
   const [hoverCard, setHoverCard] = useState<HoverCardState | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const [probingHoverIds, setProbingHoverIds] = useState<Record<string, boolean>>({});
@@ -220,20 +220,56 @@ export default function BrowserWorkspace({
   );
   const quickSites = useMemo(
     () => [
-      ...BASE_QUICK_SITES,
       {
-        title: `${searchDisplay.name} 搜索`,
-        subtitle: '当前默认搜索引擎',
+        title: t('ip.sb 出口检测', 'ip.sb Exit Check'),
+        subtitle: t('查看 IP 与国家城市', 'View IP, country and city'),
+        url: 'https://api.ip.sb/geoip',
+      },
+      {
+        title: 'httpbin IP',
+        subtitle: t('轻量对比多标签 IP', 'Lightweight multi-tab IP comparison'),
+        url: 'https://httpbin.org/ip',
+      },
+      {
+        title: t('Whoer 匿名检测', 'Whoer Anonymity Check'),
+        subtitle: t('检测 WebRTC 与指纹', 'Check WebRTC and fingerprint'),
+        url: 'https://whoer.net/',
+      },
+      {
+        title: `${searchDisplay.name} ${t('搜索', 'Search')}`,
+        subtitle: t('当前默认搜索引擎', 'Current default search engine'),
         url: searchDisplay.homeUrl,
       },
     ],
-    [searchDisplay.name, searchDisplay.homeUrl],
+    [t, searchDisplay.name, searchDisplay.homeUrl],
   );
 
   useEffect(() => {
     const off = api.onTestProgress((progress) => setTestProgress(progress));
     return () => off();
   }, []);
+
+  // Poll live traffic while the route drawer is open for the active tab.
+  useEffect(() => {
+    if (rightPanel !== 'route' || !activeTab) return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const snapshot = await api.getTrafficSnapshot();
+        if (!cancelled) setTraffic(snapshot);
+      } catch {
+        // Transient core restart; keep the previous snapshot.
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => {
+      void load();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [rightPanel, activeTab?.id]);
 
   useEffect(() => {
     setAiPortDraft(String(aiSettings.apiPort));
@@ -375,20 +411,26 @@ export default function BrowserWorkspace({
       await Promise.all([onTabsRefresh(), onStateRefresh()]);
       const code = extractCountryCode(targetId);
       if (targetId === DIRECT_NODE_ID) {
-        ui.notify('当前标签页已切换为直连', 'success');
+        ui.notify(t('当前标签页已切换为直连', 'This tab is now using a direct connection'), 'success');
       } else if (code) {
         const picked = resolveTargetNode(nodes, targetId);
         const info = getCountryInfoByCode(code);
         ui.notify(
-          `${info.flag} ${info.name}（自动最快: ${picked?.name ?? '待测速'}）`,
+          t(
+            `${info.flag} ${countryName(info.code, info.name)}（自动最快: ${picked?.name ?? '待测速'}）`,
+            `${info.flag} ${countryName(info.code, info.name)} (auto fastest: ${picked?.name ?? 'untested'})`,
+          ),
           'success',
         );
       } else {
         const node = nodes.find((n) => n.id === targetId);
-        ui.notify(`已切换出口：${node?.name ?? targetId}`, 'success');
+        ui.notify(
+          t(`已切换出口：${node?.name ?? targetId}`, `Outbound switched to: ${node?.name ?? targetId}`),
+          'success',
+        );
       }
     } catch (err) {
-      ui.notify(`切换失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`切换失败：${errorMessage(err)}`, `Switch failed: ${errorMessage(err)}`), 'error');
     } finally {
       setSwitchingTarget(null);
     }
@@ -398,7 +440,10 @@ export default function BrowserWorkspace({
     if (!activeTab || probingIp) return;
     const resolved = resolveTargetNode(nodes, activeTab.nodeId);
     if (!resolved) {
-      ui.notify('直连模式或无效节点无需测试代理出口 IP', 'info');
+      ui.notify(
+        t('直连模式或无效节点无需测试代理出口 IP', 'Direct mode or invalid nodes do not need proxy exit IP testing'),
+        'info',
+      );
       return;
     }
     setProbingIp(true);
@@ -406,17 +451,20 @@ export default function BrowserWorkspace({
       const updated = await api.testNode(resolved.id);
       await onStateRefresh();
       if (!updated) {
-        ui.notify('节点不存在', 'error');
+        ui.notify(t('节点不存在', 'Node does not exist'), 'error');
       } else if (updated.testError) {
-        ui.notify(`探测失败：${updated.testError}`, 'error');
+        ui.notify(t(`探测失败：${updated.testError}`, `Probe failed: ${updated.testError}`), 'error');
       } else {
         ui.notify(
-          `节点正常 (${formatLatency(updated.latencyMs)})，出口 IP: ${updated.exitIp ?? '未返回'}`,
+          t(
+            `节点正常 (${formatLatency(updated.latencyMs, lang)})，出口 IP: ${updated.exitIp ?? '未返回'}`,
+            `Node healthy (${formatLatency(updated.latencyMs, lang)}), exit IP: ${updated.exitIp ?? 'not returned'}`,
+          ),
           'success',
         );
       }
     } catch (err) {
-      ui.notify(`探测失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`探测失败：${errorMessage(err)}`, `Probe failed: ${errorMessage(err)}`), 'error');
     } finally {
       setProbingIp(false);
     }
@@ -431,9 +479,9 @@ export default function BrowserWorkspace({
         await api.reloadTab(activeTab.id);
       }
       await onTabsRefresh();
-      ui.notify('已清空该标签页的 Cookie 与存储', 'success');
+      ui.notify(t('已清空该标签页的 Cookie 与存储', 'Cookies and storage cleared for this tab'), 'success');
     } catch (err) {
-      ui.notify(`清空失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`清空失败：${errorMessage(err)}`, `Clear failed: ${errorMessage(err)}`), 'error');
     } finally {
       setClearingTab(false);
     }
@@ -445,7 +493,10 @@ export default function BrowserWorkspace({
       return;
     }
     if (nodes.length === 0) {
-      ui.notify('请先在“设置”里导入代理节点或订阅链接', 'info');
+      ui.notify(
+        t('请先在“设置”里导入代理节点或订阅链接', 'Import proxy nodes or a subscription in Settings first'),
+        'info',
+      );
       onOpenSettings('nodes');
       return;
     }
@@ -453,9 +504,15 @@ export default function BrowserWorkspace({
       const updated = await api.testAllNodes();
       await onStateRefresh();
       const ok = updated.filter((n) => !n.testError && typeof n.latencyMs === 'number');
-      ui.notify(`测速与 IP 检测完成：${ok.length}/${updated.length} 个可用`, 'success');
+      ui.notify(
+        t(
+          `测速与 IP 检测完成：${ok.length}/${updated.length} 个可用`,
+          `Speed and IP test complete: ${ok.length}/${updated.length} available`,
+        ),
+        'success',
+      );
     } catch (err) {
-      ui.notify(`测速失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`测速失败：${errorMessage(err)}`, `Speed test failed: ${errorMessage(err)}`), 'error');
     }
   };
 
@@ -497,10 +554,30 @@ export default function BrowserWorkspace({
 
   const activeTargetCode = activeTab ? extractCountryCode(activeTab.nodeId) : null;
   const activeModeLabel = !activeTab || activeTab.nodeId === DIRECT_NODE_ID
-    ? '直连（本机网络）'
+    ? t('直连（本机网络）', 'Direct (local network)')
     : activeTargetCode
-      ? `${getCountryInfoByCode(activeTargetCode).code} ${getCountryInfoByCode(activeTargetCode).name} · 自动最快`
-      : '固定单节点';
+      ? `${getCountryInfoByCode(activeTargetCode).code} ${countryName(
+          getCountryInfoByCode(activeTargetCode).code,
+          getCountryInfoByCode(activeTargetCode).name,
+        )} · ${t('自动最快', 'Auto Fastest')}`
+      : t('固定单节点', 'Fixed single node');
+
+  const activeOutboundTag = !activeTab
+    ? ''
+    : activeTab.nodeId === DIRECT_NODE_ID
+      ? 'direct'
+      : activeResolvedNode
+        ? `out-${activeResolvedNode.id}`
+        : '';
+
+  const activeOutboundStat = activeOutboundTag ? traffic?.byOutbound[activeOutboundTag] : undefined;
+
+  const activeOutboundConnections = useMemo(() => {
+    if (!activeOutboundTag) return [];
+    return (traffic?.connections ?? [])
+      .filter((conn) => conn.source === 'browser' && conn.outbound === activeOutboundTag)
+      .slice(0, 5);
+  }, [traffic, activeOutboundTag]);
 
   const hoverAnchorTop = hoverCard
     ? hoverCard.rect.bottom + 140 > window.innerHeight
@@ -528,7 +605,7 @@ export default function BrowserWorkspace({
                   onCloseFind();
                 }
               }}
-              placeholder="在当前页面中查找文本…"
+              placeholder={t('在当前页面中查找文本…', 'Find text in this page…')}
             />
             <span className="findbar-count">
               {findResult ? `${findResult.activeMatchOrdinal}/${findResult.matches}` : '0/0'}
@@ -536,7 +613,7 @@ export default function BrowserWorkspace({
             <button
               type="button"
               className="icon-btn"
-              title="上一个 (Shift+Enter)"
+              title={t('上一个 (Shift+Enter)', 'Previous (Shift+Enter)')}
               onClick={() => onFindQuery(findQuery, { forward: false, findNext: true })}
             >
               ↑
@@ -544,12 +621,17 @@ export default function BrowserWorkspace({
             <button
               type="button"
               className="icon-btn"
-              title="下一个 (Enter)"
+              title={t('下一个 (Enter)', 'Next (Enter)')}
               onClick={() => onFindQuery(findQuery, { forward: true, findNext: true })}
             >
               ↓
             </button>
-            <button type="button" className="icon-btn" title="关闭查找 (Esc)" onClick={onCloseFind}>
+            <button
+              type="button"
+              className="icon-btn"
+              title={t('关闭查找 (Esc)', 'Close Find (Esc)')}
+              onClick={onCloseFind}
+            >
               <CloseIcon size={13} />
             </button>
           </div>
@@ -559,14 +641,18 @@ export default function BrowserWorkspace({
           <div className="split-container">
             <div className="split-pane is-focused">
               <div className="split-pane-bar">
-                <span className="split-pane-title">{activeTab.title || '新标签页'}</span>
+                <span className="split-pane-title">{activeTab.title || t('新标签页', 'New Tab')}</span>
                 <span className="tab-route-badge">
-                  {activeTab.nodeId === DIRECT_NODE_ID ? '直连' : truncate(activeResolvedNode?.name ?? '节点', 10)}
+                  {activeTab.nodeId === DIRECT_NODE_ID
+                    ? t('直连', 'Direct')
+                    : truncate(activeResolvedNode?.name ?? t('节点', 'Node'), 10)}
                 </span>
               </div>
               <div id="pane-left" ref={splitLeftRef} className="split-pane-view">
                 {activeTab.url === HOME_URL ? (
-                  <div className="empty-state">左侧标签页处于新标签页，可在上方地址栏输入网址浏览</div>
+                  <div className="empty-state">
+                    {t('左侧标签页处于新标签页，可在上方地址栏输入网址浏览', 'The left tab is on the new-tab page. Enter a URL in the address bar to browse.')}
+                  </div>
                 ) : null}
               </div>
             </div>
@@ -577,24 +663,29 @@ export default function BrowserWorkspace({
                   type="button"
                   className="split-pane-focus-btn"
                   onClick={() => void onActivateTab(splitTab.id)}
-                  title="点击切换主焦点到此标签页"
+                  title={t('点击切换主焦点到此标签页', 'Click to move focus to this tab')}
                 >
-                  {splitTab.title || '右侧标签页'}
+                  {splitTab.title || t('右侧标签页', 'Right Tab')}
                 </button>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <span className="tab-route-badge">
                     {splitTab.nodeId === DIRECT_NODE_ID
-                      ? '直连'
-                      : truncate(resolveTargetNode(nodes, splitTab.nodeId)?.name ?? '节点', 10)}
+                      ? t('直连', 'Direct')
+                      : truncate(resolveTargetNode(nodes, splitTab.nodeId)?.name ?? t('节点', 'Node'), 10)}
                   </span>
-                  <button type="button" className="icon-btn" title="退出分屏" onClick={onCloseSplit}>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title={t('退出分屏', 'Exit Split View')}
+                    onClick={onCloseSplit}
+                  >
                     <CloseIcon size={12} />
                   </button>
                 </div>
               </div>
               <div id="pane-right" ref={splitRightRef} className="split-pane-view">
                 {splitTab.url === HOME_URL ? (
-                  <div className="empty-state">右侧分屏标签页处于新标签页</div>
+                  <div className="empty-state">{t('右侧分屏标签页处于新标签页', 'The right split tab is on the new-tab page')}</div>
                 ) : null}
               </div>
             </div>
@@ -606,12 +697,12 @@ export default function BrowserWorkspace({
                 <div className="newtab-inner">
                   <div className="newtab-brand">
                     <div className="newtab-logo">PX</div>
-                    <h1>PrismX 棱镜工作台</h1>
+                    <h1>{t('PrismX 棱镜工作台', 'PrismX Workbench')}</h1>
                     <p>
-                      当前标签页出口：
+                      {t('当前标签页出口：', 'Current tab outbound:')}
                       <strong style={{ color: 'var(--text)' }}>
                         {activeTab?.nodeId === DIRECT_NODE_ID
-                          ? ' 直连 (本机 IP)'
+                          ? t(' 直连 (本机 IP)', ' Direct (local IP)')
                           : ` ${activeModeLabel}${
                               activeResolvedNode
                                 ? ` · ${activeResolvedNode.name}${
@@ -637,12 +728,15 @@ export default function BrowserWorkspace({
                     <input
                       value={homeQuery}
                       onChange={(e) => setHomeQuery(e.target.value)}
-                      placeholder={`在 ${searchDisplay.name} 上搜索，或输入网址…`}
+                      placeholder={t(
+                        `在 ${searchDisplay.name} 上搜索，或输入网址…`,
+                        `Search on ${searchDisplay.name}, or enter a URL…`,
+                      )}
                     />
                     <select
                       className="select"
-                      aria-label="切换默认搜索引擎"
-                      title="切换默认搜索引擎"
+                      aria-label={t('切换默认搜索引擎', 'Switch default search engine')}
+                      title={t('切换默认搜索引擎', 'Switch default search engine')}
                       style={{
                         height: 28,
                         fontSize: 12,
@@ -658,37 +752,37 @@ export default function BrowserWorkspace({
                         void api.updateBrowserSettings({ searchEngine: next }).then(() => onStateRefresh());
                       }}
                     >
-                      <option value="bing">{SEARCH_ENGINE_PRESETS.bing.label}</option>
-                      <option value="google">{SEARCH_ENGINE_PRESETS.google.label}</option>
-                      <option value="duckduckgo">{SEARCH_ENGINE_PRESETS.duckduckgo.label}</option>
-                      <option value="baidu">{SEARCH_ENGINE_PRESETS.baidu.label}</option>
+                      <option value="bing">{t('Bing（必应）', 'Bing')}</option>
+                      <option value="google">{t('Google（Chrome 默认）', 'Google (Chrome default)')}</option>
+                      <option value="duckduckgo">DuckDuckGo</option>
+                      <option value="baidu">{t('百度', 'Baidu')}</option>
                       {browserSettings?.searchEngine === 'custom' ? (
-                        <option value="custom">{SEARCH_ENGINE_PRESETS.custom.label}</option>
+                        <option value="custom">{t('自定义搜索引擎', 'Custom search engine')}</option>
                       ) : null}
                     </select>
                     <button type="submit" className="btn btn-primary btn-sm">
-                      前往
+                      {t('前往', 'Go')}
                     </button>
                   </form>
 
                   <section className="newtab-section">
                     <div className="newtab-section-head">
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                        <h2>节点选择（悬停查看真实出口 IP）</h2>
+                        <h2>{t('节点选择（悬停查看真实出口 IP）', 'Node Selection (hover to view the real exit IP)')}</h2>
                         <div className="seg-tabs" role="tablist">
                           <button
                             type="button"
                             className={`seg-tab${newTabMode === 'country' ? ' is-active' : ''}`}
                             onClick={() => setNewTabMode('country')}
                           >
-                            按国家归类
+                            {t('按国家归类', 'By Country')}
                           </button>
                           <button
                             type="button"
                             className={`seg-tab${newTabMode === 'list' ? ' is-active' : ''}`}
                             onClick={() => setNewTabMode('list')}
                           >
-                            显示全部节点 ({nodes.length})
+                            {t(`显示全部节点 (${nodes.length})`, `All Nodes (${nodes.length})`)}
                           </button>
                         </div>
                       </div>
@@ -702,8 +796,11 @@ export default function BrowserWorkspace({
                           <GaugeIcon size={14} />
                           <span>
                             {testProgress.running
-                              ? `停止测速 (${testProgress.completed}/${testProgress.total})`
-                              : '并行测速 + 查 IP'}
+                              ? t(
+                                  `停止测速 (${testProgress.completed}/${testProgress.total})`,
+                                  `Stop Test (${testProgress.completed}/${testProgress.total})`,
+                                )
+                              : t('并行测速 + 查 IP', 'Parallel Speed Test + IP Lookup')}
                           </span>
                         </button>
                         <button
@@ -711,7 +808,7 @@ export default function BrowserWorkspace({
                           className="btn btn-ghost btn-sm"
                           onClick={() => onOpenSettings('nodes')}
                         >
-                          管理节点 ({nodes.length})
+                          {t(`管理节点 (${nodes.length})`, `Manage Nodes (${nodes.length})`)}
                         </button>
                       </div>
                     </div>
@@ -724,7 +821,7 @@ export default function BrowserWorkspace({
                           onClick={() => void applyRouteTarget(DIRECT_NODE_ID)}
                         >
                           <span className="cc-badge">LOC</span>
-                          <span>直连 (本机 IP)</span>
+                          <span>{t('直连 (本机 IP)', 'Direct (local IP)')}</span>
                         </button>
 
                         {countryGroups.map((group) => {
@@ -732,6 +829,7 @@ export default function BrowserWorkspace({
                           const isSelected = activeTab?.nodeId === targetId;
                           const fastLatency = group.fastestNode?.latencyMs;
                           const fastIp = group.fastestNode?.exitIp;
+                          const groupLabel = countryName(group.code, group.name);
                           return (
                             <button
                               key={group.code}
@@ -741,8 +839,13 @@ export default function BrowserWorkspace({
                               onMouseEnter={(e) =>
                                 handlePillEnter(
                                   e.currentTarget,
-                                  `${group.name} (${group.nodes.length} 个节点 · 自动最快)`,
-                                  group.fastestNode ? `最优节点: ${group.fastestNode.name}` : '待测速',
+                                  t(
+                                    `${groupLabel} (${group.nodes.length} 个节点 · 自动最快)`,
+                                    `${groupLabel} (${group.nodes.length} node(s) · auto fastest)`,
+                                  ),
+                                  group.fastestNode
+                                    ? t(`最优节点: ${group.fastestNode.name}`, `Best node: ${group.fastestNode.name}`)
+                                    : t('待测速', 'Not tested yet'),
                                   targetId,
                                   group.fastestNode,
                                 )
@@ -750,11 +853,11 @@ export default function BrowserWorkspace({
                               onMouseLeave={handlePillLeave}
                             >
                               <span className="cc-badge">{group.code}</span>
-                              <span>{group.name}</span>
+                              <span>{groupLabel}</span>
                               <span className="country-count">
                                 {typeof fastLatency === 'number'
-                                  ? `${formatLatency(fastLatency)}${fastIp ? ` · ${fastIp}` : ''}`
-                                  : `${group.nodes.length}节点`}
+                                  ? `${formatLatency(fastLatency, lang)}${fastIp ? ` · ${fastIp}` : ''}`
+                                  : t(`${group.nodes.length}节点`, `${group.nodes.length} node(s)`)}
                               </span>
                             </button>
                           );
@@ -762,7 +865,10 @@ export default function BrowserWorkspace({
 
                         {countryGroups.length === 0 ? (
                           <div className="empty-inline" style={{ padding: '10px 4px', border: 'none' }}>
-                            尚未导入节点，点击右上角「设置」添加代理节点或订阅链接。
+                            {t(
+                              '尚未导入节点，点击右上角「设置」添加代理节点或订阅链接。',
+                              'No nodes imported yet. Open Settings in the top-right to add proxy nodes or a subscription.',
+                            )}
                           </div>
                         ) : null}
                       </div>
@@ -771,7 +877,10 @@ export default function BrowserWorkspace({
                         <input
                           value={newTabFilter}
                           onChange={(e) => setNewTabFilter(e.target.value)}
-                          placeholder={`搜索全部 ${nodes.length} 个节点（名称 / 国家 / 域名 / 出口 IP）…`}
+                          placeholder={t(
+                            `搜索全部 ${nodes.length} 个节点（名称 / 国家 / 域名 / 出口 IP）…`,
+                            `Search all ${nodes.length} node(s) (name / country / host / exit IP)…`,
+                          )}
                           style={{ maxWidth: 420 }}
                         />
                         <div className="country-grid" style={{ maxHeight: 280, overflowY: 'auto', paddingRight: 4 }}>
@@ -781,7 +890,7 @@ export default function BrowserWorkspace({
                             onClick={() => void applyRouteTarget(DIRECT_NODE_ID)}
                           >
                             <span className="cc-badge">LOC</span>
-                            <span>直连 (本机 IP)</span>
+                            <span>{t('直连 (本机 IP)', 'Direct (local IP)')}</span>
                           </button>
 
                           {filteredNewTabNodes.map((node) => {
@@ -808,9 +917,9 @@ export default function BrowserWorkspace({
                                 <span>{truncate(node.name, 24)}</span>
                                 <span className={`country-count ${latencyTone(node.latencyMs)}`}>
                                   {node.testError
-                                    ? '超时'
+                                    ? t('超时', 'Timeout')
                                     : typeof node.latencyMs === 'number'
-                                      ? `${formatLatency(node.latencyMs)}${node.exitIp ? ` · ${node.exitIp}` : ''}`
+                                      ? `${formatLatency(node.latencyMs, lang)}${node.exitIp ? ` · ${node.exitIp}` : ''}`
                                       : node.exitIp || PROTOCOL_LABELS[node.protocol]}
                                 </span>
                               </button>
@@ -823,7 +932,7 @@ export default function BrowserWorkspace({
 
                   <section className="newtab-section">
                     <div className="newtab-section-head">
-                      <h2>快速访问与 IP 验证</h2>
+                      <h2>{t('快速访问与 IP 验证', 'Quick Access & IP Verification')}</h2>
                     </div>
                     <div className="quick-tiles">
                       {quickSites.map((site) => (
@@ -857,15 +966,18 @@ export default function BrowserWorkspace({
           <div className="exit-hover-ip" style={{ marginTop: 6 }}>
             {hoveredLatestNode?.exitIp ? (
               <span>
-                出口 IP: <strong>{hoveredLatestNode.exitIp}</strong>
+                {t('出口 IP: ', 'Exit IP: ')}<strong>{hoveredLatestNode.exitIp}</strong>
                 {hoveredLatestNode.exitLocation ? ` (${hoveredLatestNode.exitLocation})` : ''}
               </span>
             ) : hoveredLatestNode && probingHoverIds[hoveredLatestNode.id] ? (
-              <span>正在探测真实出口 IP…</span>
+              <span>{t('正在探测真实出口 IP…', 'Probing the real exit IP…')}</span>
             ) : hoveredLatestNode?.testError ? (
-              <span style={{ color: 'var(--danger)' }}>探测失败: {truncate(hoveredLatestNode.testError, 32)}</span>
+              <span style={{ color: 'var(--danger)' }}>
+                {t('探测失败: ', 'Probe failed: ')}
+                {truncate(hoveredLatestNode.testError, 32)}
+              </span>
             ) : (
-              <span>正在准备出口 IP 信息…</span>
+              <span>{t('正在准备出口 IP 信息…', 'Preparing exit IP information…')}</span>
             )}
           </div>
         </div>
@@ -877,11 +989,11 @@ export default function BrowserWorkspace({
           {rightPanel === 'route' ? (
             <>
               <div className="drawer-head">
-                <h3>标签页出口与隔离</h3>
+                <h3>{t('标签页出口与隔离', 'Tab Outbound & Isolation')}</h3>
                 <button
                   type="button"
                   className="icon-btn"
-                  title="关闭"
+                  title={t('关闭', 'Close')}
                   onClick={() => onSetRightPanel(null)}
                 >
                   <CloseIcon size={15} />
@@ -891,33 +1003,33 @@ export default function BrowserWorkspace({
               <div className="drawer-body">
                 <div className="drawer-box">
                   <div className="kv-row">
-                    <span>出口模式</span>
+                    <span>{t('出口模式', 'Outbound Mode')}</span>
                     <strong>{activeModeLabel}</strong>
                   </div>
                   <div className="kv-row">
-                    <span>实际节点</span>
+                    <span>{t('实际节点', 'Actual Node')}</span>
                     <strong>
                       {activeTab?.nodeId === DIRECT_NODE_ID
-                        ? '本机网络'
-                        : truncate(activeResolvedNode?.name ?? '未找到可用节点', 22)}
+                        ? t('本机网络', 'Local network')
+                        : truncate(activeResolvedNode?.name ?? t('未找到可用节点', 'No available node found'), 22)}
                     </strong>
                   </div>
                   {activeResolvedNode ? (
                     <>
                       <div className="kv-row">
-                        <span>协议 / 端口</span>
+                        <span>{t('协议 / 端口', 'Protocol / Port')}</span>
                         <span className="mono">
                           {PROTOCOL_LABELS[activeResolvedNode.protocol]} · {formatServer(activeResolvedNode)}
                         </span>
                       </div>
                       <div className="kv-row">
-                        <span>出口 IP</span>
+                        <span>{t('出口 IP', 'Exit IP')}</span>
                         <span className="mono">
                           {activeResolvedNode.exitIp
                             ? formatExit(activeResolvedNode)
                             : probingIp
-                              ? '自动查询中…'
-                              : '未查 IP'}
+                              ? t('自动查询中…', 'Looking up…')
+                              : t('未查 IP', 'IP not checked')}
                         </span>
                       </div>
                     </>
@@ -925,12 +1037,87 @@ export default function BrowserWorkspace({
 
                   <div className="drawer-badges">
                     <span className="badge badge-success">
-                      <ShieldIcon size={11} /> {activeTab?.incognito ? '隐私无痕' : '独立 Cookie'}
+                      <ShieldIcon size={11} /> {activeTab?.incognito ? t('隐私无痕', 'Incognito') : t('独立 Cookie', 'Isolated Cookies')}
                     </span>
                     <span className="badge badge-success">
-                      <LayersIcon size={11} /> WebRTC 防泄漏
+                      <LayersIcon size={11} /> {t('WebRTC 防泄漏', 'WebRTC Leak Protection')}
                     </span>
+                    {activeTab?.fingerprintProtection ? (
+                      <span className="badge badge-success">
+                        <ShieldIcon size={11} /> {t('指纹保护', 'Fingerprint Protection')}
+                      </span>
+                    ) : null}
                   </div>
+
+                  <label className="drawer-toggle">
+                    <input
+                      type="checkbox"
+                      disabled={!activeTab}
+                      checked={Boolean(activeTab?.fingerprintProtection)}
+                      onChange={(e) => {
+                        if (!activeTab) return;
+                        const enabled = e.target.checked;
+                        void api
+                          .setTabFingerprint(activeTab.id, enabled, reloadOnSwitch)
+                          .then(onTabsRefresh)
+                          .then(() =>
+                            ui.notify(
+                              enabled
+                                ? t('已开启强防关联指纹保护', 'Strong anti-correlation fingerprint protection enabled')
+                                : t('已关闭强防关联指纹保护', 'Strong anti-correlation fingerprint protection disabled'),
+                              'success',
+                            ),
+                          )
+                          .catch((err) =>
+                            ui.notify(
+                              t(`设置指纹保护失败：${errorMessage(err)}`, `Failed to set fingerprint protection: ${errorMessage(err)}`),
+                              'error',
+                            ),
+                          );
+                      }}
+                    />
+                    <span>{t('强防关联指纹保护（Canvas / WebGL / UA）', 'Strong anti-correlation fingerprint protection (Canvas / WebGL / UA)')}</span>
+                  </label>
+
+                  {activeTab ? (
+                    <div className="drawer-live-list">
+                      <div className="drawer-live-row" style={{ fontWeight: 600 }}>
+                        <span>{t('实时流量', 'Live Traffic')}</span>
+                        <span style={{ whiteSpace: 'nowrap' }}>
+                          <span className="speed-up">↑ {formatSpeed(activeOutboundStat?.upSpeedBps)}</span>{' '}
+                          <span className="speed-down">↓ {formatSpeed(activeOutboundStat?.downSpeedBps)}</span>
+                        </span>
+                      </div>
+                      <div className="drawer-live-row">
+                        <span style={{ color: 'var(--text-dim)' }}>
+                          {t('累计', 'Total')} ↑ {formatBytes(activeOutboundStat?.uploadTotal)} · ↓{' '}
+                          {formatBytes(activeOutboundStat?.downloadTotal)}
+                        </span>
+                        <span style={{ color: 'var(--text-dim)' }}>
+                          {t('活跃', 'Active')} {activeOutboundStat?.activeCount ?? 0}
+                        </span>
+                      </div>
+                      {activeOutboundConnections.map((conn) => (
+                        <div key={conn.id} className="drawer-live-row">
+                          <span
+                            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                            title={conn.destination || conn.host}
+                          >
+                            {truncate(conn.host || conn.processName || t('连接', 'Connection'), 24)}
+                          </span>
+                          <span style={{ whiteSpace: 'nowrap' }}>
+                            <span className="speed-up">↑ {formatSpeed(conn.upSpeedBps)}</span>{' '}
+                            <span className="speed-down">↓ {formatSpeed(conn.downSpeedBps)}</span>
+                          </span>
+                        </div>
+                      ))}
+                      {activeOutboundConnections.length === 0 ? (
+                        <div className="drawer-live-row">
+                          <span style={{ color: 'var(--text-dim)' }}>{t('暂无活跃连接', 'No active connections')}</span>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
 
                   <div className="drawer-btn-row">
                     <button
@@ -940,7 +1127,7 @@ export default function BrowserWorkspace({
                       onClick={() => void handleProbeActiveIp()}
                     >
                       <GaugeIcon size={13} />
-                      <span>{probingIp ? '查询中…' : '测速查 IP'}</span>
+                      <span>{probingIp ? t('查询中…', 'Checking…') : t('测速查 IP', 'Test & Check IP')}</span>
                     </button>
                     <button
                       type="button"
@@ -949,7 +1136,7 @@ export default function BrowserWorkspace({
                       onClick={() => void handleClearTabData()}
                     >
                       <TrashIcon size={13} />
-                      <span>清空数据</span>
+                      <span>{t('清空数据', 'Clear Data')}</span>
                     </button>
                   </div>
                 </div>
@@ -960,14 +1147,14 @@ export default function BrowserWorkspace({
                     className={`seg-tab${drawerMode === 'country' ? ' is-active' : ''}`}
                     onClick={() => setDrawerMode('country')}
                   >
-                    按国家最快
+                    {t('按国家最快', 'Fastest by Country')}
                   </button>
                   <button
                     type="button"
                     className={`seg-tab${drawerMode === 'node' ? ' is-active' : ''}`}
                     onClick={() => setDrawerMode('node')}
                   >
-                    单节点 ({nodes.length})
+                    {t(`单节点 (${nodes.length})`, `Single Node (${nodes.length})`)}
                   </button>
                 </div>
 
@@ -975,7 +1162,7 @@ export default function BrowserWorkspace({
                   <input
                     value={drawerSearch}
                     onChange={(e) => setDrawerSearch(e.target.value)}
-                    placeholder="过滤节点名称 / 服务器 / IP…"
+                    placeholder={t('过滤节点名称 / 服务器 / IP…', 'Filter node name / server / IP…')}
                   />
                 ) : null}
 
@@ -985,7 +1172,7 @@ export default function BrowserWorkspace({
                     checked={reloadOnSwitch}
                     onChange={(e) => setReloadOnSwitch(e.target.checked)}
                   />
-                  <span>切换出口后自动刷新页面</span>
+                  <span>{t('切换出口后自动刷新页面', 'Reload the page after switching outbound')}</span>
                 </label>
 
                 <div className="drawer-list">
@@ -1000,14 +1187,14 @@ export default function BrowserWorkspace({
                     >
                       <span className="drawer-row-name">
                         <span className="cc-badge" style={{ marginRight: 6 }}>LOC</span>
-                        直连 (本机 IP)
+                        {t('直连 (本机 IP)', 'Direct (local IP)')}
                       </span>
                       {activeTab?.nodeId === DIRECT_NODE_ID ? <CheckIcon size={14} /> : null}
                     </button>
                     <button
                       type="button"
                       className="icon-btn"
-                      title="用直连新建标签页"
+                      title={t('用直连新建标签页', 'New tab with direct connection')}
                       onClick={() => void onCreateTab(DIRECT_NODE_ID)}
                     >
                       <PlusIcon size={13} />
@@ -1029,7 +1216,7 @@ export default function BrowserWorkspace({
                             >
                               <span className="drawer-row-name">
                                 <span className="cc-badge" style={{ marginRight: 6 }}>{group.code}</span>
-                                <span>{group.name}</span>
+                                <span>{countryName(group.code, group.name)}</span>
                                 <span style={{ color: 'var(--text-subtle)', marginLeft: 5, fontSize: 11.5 }}>
                                   ({group.nodes.length})
                                 </span>
@@ -1037,7 +1224,7 @@ export default function BrowserWorkspace({
                               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                                 {fast ? (
                                   <span className={`pill-latency ${latencyTone(fast.latencyMs)}`}>
-                                    {fast.exitIp ? fast.exitIp : formatLatency(fast.latencyMs)}
+                                    {fast.exitIp ? fast.exitIp : formatLatency(fast.latencyMs, lang)}
                                   </span>
                                 ) : null}
                                 {isCur ? <CheckIcon size={14} /> : null}
@@ -1046,7 +1233,10 @@ export default function BrowserWorkspace({
                             <button
                               type="button"
                               className="icon-btn"
-                              title={`用 ${group.name} 最快节点新建标签页`}
+                              title={t(
+                                `用 ${countryName(group.code, group.name)} 最快节点新建标签页`,
+                                `New tab with the fastest ${countryName(group.code, group.name)} node`,
+                              )}
                               onClick={() => void onCreateTab(targetId)}
                             >
                               <PlusIcon size={13} />
@@ -1074,8 +1264,8 @@ export default function BrowserWorkspace({
                               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                                 <span className={`pill-latency ${latencyTone(node.latencyMs)}`}>
                                   {node.exitIp
-                                    ? `${formatLatency(node.latencyMs)} · ${node.exitIp}`
-                                    : formatLatency(node.latencyMs)}
+                                    ? `${formatLatency(node.latencyMs, lang)} · ${node.exitIp}`
+                                    : formatLatency(node.latencyMs, lang)}
                                 </span>
                                 {isCur ? <CheckIcon size={14} /> : null}
                               </span>
@@ -1083,7 +1273,7 @@ export default function BrowserWorkspace({
                             <button
                               type="button"
                               className="icon-btn"
-                              title={`用 ${node.name} 新建标签页`}
+                              title={t(`用 ${node.name} 新建标签页`, `New tab with ${node.name}`)}
                               onClick={() => void onCreateTab(node.id)}
                             >
                               <PlusIcon size={13} />
@@ -1097,11 +1287,11 @@ export default function BrowserWorkspace({
           ) : rightPanel === 'menu' ? (
             <>
               <div className="drawer-head">
-                <h3>设置及其他</h3>
+                <h3>{t('设置及其他', 'Settings & More')}</h3>
                 <button
                   type="button"
                   className="icon-btn"
-                  title="关闭"
+                  title={t('关闭', 'Close')}
                   onClick={() => onSetRightPanel(null)}
                 >
                   <CloseIcon size={15} />
@@ -1119,7 +1309,7 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <PlusIcon size={15} />
-                      <span>新建标签页</span>
+                      <span>{t('新建标签页', 'New Tab')}</span>
                     </span>
                     <span className="edge-menu-kbd">Ctrl+T</span>
                   </button>
@@ -1134,7 +1324,7 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <WindowIcon size={15} />
-                      <span>新建窗口</span>
+                      <span>{t('新建窗口', 'New Window')}</span>
                     </span>
                     <span className="edge-menu-kbd">Ctrl+N</span>
                   </button>
@@ -1149,7 +1339,7 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <ShieldIcon size={15} />
-                      <span>新建 InPrivate 隐私标签页</span>
+                      <span>{t('新建 InPrivate 隐私标签页', 'New InPrivate Tab')}</span>
                     </span>
                     <span className="edge-menu-kbd">Ctrl+Shift+N</span>
                   </button>
@@ -1157,7 +1347,7 @@ export default function BrowserWorkspace({
                   <div className="edge-menu-sep" />
 
                   <div className="edge-zoom-row">
-                    <span>缩放</span>
+                    <span>{t('缩放', 'Zoom')}</span>
                     <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                       <button
                         type="button"
@@ -1181,7 +1371,7 @@ export default function BrowserWorkspace({
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
-                        title="切换全屏 (F11)"
+                        title={t('切换全屏 (F11)', 'Toggle Fullscreen (F11)')}
                         onClick={() => void api.windowToggleFullscreen()}
                       >
                         ⛶
@@ -1198,7 +1388,7 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <StarIcon size={15} />
-                      <span>收藏夹 ({bookmarks.length})</span>
+                      <span>{t(`收藏夹 (${bookmarks.length})`, `Bookmarks (${bookmarks.length})`)}</span>
                     </span>
                     <span className="edge-menu-kbd">Ctrl+Shift+O</span>
                   </button>
@@ -1210,7 +1400,7 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <HistoryIcon size={15} />
-                      <span>历史记录</span>
+                      <span>{t('历史记录', 'History')}</span>
                     </span>
                     <span className="edge-menu-kbd">Ctrl+H</span>
                   </button>
@@ -1222,7 +1412,7 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <DownloadIcon size={15} />
-                      <span>下载内容 ({downloads.length})</span>
+                      <span>{t(`下载内容 (${downloads.length})`, `Downloads (${downloads.length})`)}</span>
                     </span>
                     <span className="edge-menu-kbd">Ctrl+J</span>
                   </button>
@@ -1234,7 +1424,7 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <PuzzleIcon size={15} />
-                      <span>扩展程序 ({extensions.length})</span>
+                      <span>{t(`扩展程序 (${extensions.length})`, `Extensions (${extensions.length})`)}</span>
                     </span>
                     <span className="edge-menu-kbd">.zip / .crx</span>
                   </button>
@@ -1246,10 +1436,14 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <BotIcon size={15} />
-                      <span>AI Agent 控制与 MCP</span>
+                      <span>{t('AI Agent 控制与 MCP', 'AI Agent Control & MCP')}</span>
                     </span>
                     <span className="edge-menu-kbd">
-                      {agentStatus.paused ? '已暂停' : agentStatus.running ? `:${agentStatus.port}` : '已关闭'}
+                      {agentStatus.paused
+                        ? t('已暂停', 'Paused')
+                        : agentStatus.running
+                          ? `:${agentStatus.port}`
+                          : t('已关闭', 'Off')}
                     </span>
                   </button>
 
@@ -1265,7 +1459,7 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <TrashIcon size={15} />
-                      <span>删除浏览数据</span>
+                      <span>{t('删除浏览数据', 'Clear Browsing Data')}</span>
                     </span>
                     <span className="edge-menu-kbd">Ctrl+Shift+Del</span>
                   </button>
@@ -1280,7 +1474,7 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <PrinterIcon size={15} />
-                      <span>打印</span>
+                      <span>{t('打印', 'Print')}</span>
                     </span>
                     <span className="edge-menu-kbd">Ctrl+P</span>
                   </button>
@@ -1295,9 +1489,9 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <TranslateIcon size={15} />
-                      <span>翻译网页</span>
+                      <span>{t('翻译网页', 'Translate Page')}</span>
                     </span>
-                    <span className="edge-menu-kbd">中文</span>
+                    <span className="edge-menu-kbd">{t('中文', 'Chinese')}</span>
                   </button>
 
                   <button
@@ -1310,9 +1504,9 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <SplitIcon size={15} />
-                      <span>{isSplit ? '退出分屏' : '分屏'}</span>
+                      <span>{isSplit ? t('退出分屏', 'Exit Split View') : t('分屏', 'Split View')}</span>
                     </span>
-                    <span className="edge-menu-kbd">双标签</span>
+                    <span className="edge-menu-kbd">{t('双标签', 'Dual Tab')}</span>
                   </button>
 
                   <button
@@ -1325,7 +1519,7 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <CameraIcon size={15} />
-                      <span>网页截图</span>
+                      <span>{t('网页截图', 'Screenshot')}</span>
                     </span>
                     <span className="edge-menu-kbd">Ctrl+Shift+S</span>
                   </button>
@@ -1340,7 +1534,7 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <SearchIcon size={15} />
-                      <span>在页面上查找</span>
+                      <span>{t('在页面上查找', 'Find on Page')}</span>
                     </span>
                     <span className="edge-menu-kbd">Ctrl+F</span>
                   </button>
@@ -1350,7 +1544,7 @@ export default function BrowserWorkspace({
                   <button type="button" className="edge-menu-item" onClick={onToggleTheme}>
                     <span className="edge-menu-left">
                       <span>{theme === 'light' ? '🌙' : '☀️'}</span>
-                      <span>{theme === 'light' ? '切换到深色外观' : '切换到浅色外观'}</span>
+                      <span>{theme === 'light' ? t('切换到深色外观', 'Switch to Dark Theme') : t('切换到浅色外观', 'Switch to Light Theme')}</span>
                     </span>
                   </button>
 
@@ -1364,7 +1558,7 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <SettingsIcon size={15} />
-                      <span>设置与节点订阅 ({nodes.length})</span>
+                      <span>{t(`设置与节点订阅 (${nodes.length})`, `Settings & Node Subscriptions (${nodes.length})`)}</span>
                     </span>
                   </button>
 
@@ -1377,7 +1571,7 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <CloseIcon size={15} />
-                      <span>关闭 PrismX 棱镜工作台</span>
+                      <span>{t('关闭 PrismX 棱镜工作台', 'Close PrismX Workbench')}</span>
                     </span>
                   </button>
                 </div>
@@ -1386,11 +1580,11 @@ export default function BrowserWorkspace({
           ) : rightPanel === 'extensions' ? (
             <>
               <div className="drawer-head">
-                <h3>扩展程序 ({extensions.length})</h3>
+                <h3>{t(`扩展程序 (${extensions.length})`, `Extensions (${extensions.length})`)}</h3>
                 <button
                   type="button"
                   className="icon-btn"
-                  title="关闭"
+                  title={t('关闭', 'Close')}
                   onClick={() => onSetRightPanel(null)}
                 >
                   <CloseIcon size={15} />
@@ -1408,17 +1602,20 @@ export default function BrowserWorkspace({
                         const added = await api.installExtensionZip();
                         if (added) {
                           await onStateRefresh();
-                          ui.notify(`已安装扩展：${added.name} v${added.version}`, 'success');
+                          ui.notify(
+                            t(`已安装扩展：${added.name} v${added.version}`, `Extension installed: ${added.name} v${added.version}`),
+                            'success',
+                          );
                         }
                       } catch (err) {
-                        ui.notify(`安装失败：${errorMessage(err)}`, 'error');
+                        ui.notify(t(`安装失败：${errorMessage(err)}`, `Install failed: ${errorMessage(err)}`), 'error');
                       } finally {
                         setInstallingExt(false);
                       }
                     }}
                   >
                     <PuzzleIcon size={13} />
-                    <span>{installingExt ? '安装中…' : '导入 .zip / .crx'}</span>
+                    <span>{installingExt ? t('安装中…', 'Installing…') : t('导入 .zip / .crx', 'Import .zip / .crx')}</span>
                   </button>
 
                   <button
@@ -1431,16 +1628,19 @@ export default function BrowserWorkspace({
                         const added = await api.installExtensionFolder();
                         if (added) {
                           await onStateRefresh();
-                          ui.notify(`已加载扩展：${added.name} v${added.version}`, 'success');
+                          ui.notify(
+                            t(`已加载扩展：${added.name} v${added.version}`, `Extension loaded: ${added.name} v${added.version}`),
+                            'success',
+                          );
                         }
                       } catch (err) {
-                        ui.notify(`加载失败：${errorMessage(err)}`, 'error');
+                        ui.notify(t(`加载失败：${errorMessage(err)}`, `Load failed: ${errorMessage(err)}`), 'error');
                       } finally {
                         setInstallingExt(false);
                       }
                     }}
                   >
-                    <span>加载解压目录</span>
+                    <span>{t('加载解压目录', 'Load Unpacked Folder')}</span>
                   </button>
                 </div>
 
@@ -1459,12 +1659,24 @@ export default function BrowserWorkspace({
                       return low.endsWith('.zip') || low.endsWith('.crx');
                     });
                     if (!file) {
-                      ui.notify('请拖入包含 manifest.json 的 Chrome 扩展 .zip 或 .crx 文件', 'error');
+                      ui.notify(
+                        t(
+                          '请拖入包含 manifest.json 的 Chrome 扩展 .zip 或 .crx 文件',
+                          'Drop a Chrome extension .zip or .crx file that contains manifest.json',
+                        ),
+                        'error',
+                      );
                       return;
                     }
                     const filePath = api.getPathForFile(file);
                     if (!filePath) {
-                      ui.notify('无法读取拖入文件路径，请点击「导入 .zip / .crx」选择', 'error');
+                      ui.notify(
+                        t(
+                          '无法读取拖入文件路径，请点击「导入 .zip / .crx」选择',
+                          'Could not read the dropped file path. Click "Import .zip / .crx" to choose it instead.',
+                        ),
+                        'error',
+                      );
                       return;
                     }
                     setInstallingExt(true);
@@ -1472,21 +1684,31 @@ export default function BrowserWorkspace({
                       const added = await api.installExtensionZip(filePath);
                       if (added) {
                         await onStateRefresh();
-                        ui.notify(`已安装扩展：${added.name} v${added.version}`, 'success');
+                        ui.notify(
+                          t(`已安装扩展：${added.name} v${added.version}`, `Extension installed: ${added.name} v${added.version}`),
+                          'success',
+                        );
                       }
                     } catch (err) {
-                      ui.notify(`安装失败：${errorMessage(err)}`, 'error');
+                      ui.notify(t(`安装失败：${errorMessage(err)}`, `Install failed: ${errorMessage(err)}`), 'error');
                     } finally {
                       setInstallingExt(false);
                     }
                   }}
                 >
-                  把 Chrome 插件 <strong>.zip</strong> 或 <strong>.crx</strong> 拖放到此处即可安装
+                  {t('把 Chrome 插件 ', 'Drop a Chrome extension ')}<strong>.zip</strong>
+                  {t(' 或 ', ' or ')}<strong>.crx</strong>
+                  {t(' 拖放到此处即可安装', ' here to install it')}
                 </div>
 
                 {extensions.length === 0 ? (
                   <div className="empty-inline">
-                    暂未安装插件。支持导入任意含 <code>manifest.json</code> 的 Chrome / Edge 扩展 <code>.zip</code> / <code>.crx</code> 包或已解压目录，所有持久标签页自动加载。
+                    {t('暂未安装插件。支持导入任意含 ', 'No extensions installed. Import any Chrome / Edge extension containing ')}
+                    <code>manifest.json</code>
+                    {t(
+                      ' 的 Chrome / Edge 扩展 .zip / .crx 包或已解压目录，所有持久标签页自动加载。',
+                      ' as a .zip / .crx package or unpacked folder; all persistent tabs load it automatically.',
+                    )}
                   </div>
                 ) : (
                   <div className="drawer-list">
@@ -1515,7 +1737,7 @@ export default function BrowserWorkspace({
                               ) : null}
                               {ext.enabled && ext.chromeId ? (
                                 <span className="badge badge-success" style={{ fontSize: 10 }}>
-                                  已挂载
+                                  {t('已挂载', 'Mounted')}
                                 </span>
                               ) : null}
                             </div>
@@ -1526,7 +1748,8 @@ export default function BrowserWorkspace({
                             ) : null}
                             {ext.lastError ? (
                               <div style={{ color: 'var(--red-text)', fontSize: 11, marginTop: 3 }}>
-                                加载警告：{ext.lastError}
+                                {t('加载警告：', 'Load warning: ')}
+                                {ext.lastError}
                               </div>
                             ) : null}
                           </div>
@@ -1542,7 +1765,7 @@ export default function BrowserWorkspace({
                                 await onStateRefresh();
                               }}
                             />
-                            <span>{ext.enabled ? '已启用' : '已停用'}</span>
+                            <span>{ext.enabled ? t('已启用', 'Enabled') : t('已停用', 'Disabled')}</span>
                           </label>
 
                           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
@@ -1560,13 +1783,13 @@ export default function BrowserWorkspace({
                                     }
                                   }}
                                 >
-                                  弹窗
+                                  {t('弹窗', 'Popup')}
                                 </button>
                                 <button
                                   type="button"
                                   className="btn btn-secondary btn-sm"
                                   disabled={!ext.enabled}
-                                  title="在新标签页中打开扩展页面"
+                                  title={t('在新标签页中打开扩展页面', 'Open the extension page in a new tab')}
                                   onClick={async () => {
                                     try {
                                       await api.openExtensionPage(ext.id, 'popup');
@@ -1576,7 +1799,7 @@ export default function BrowserWorkspace({
                                     }
                                   }}
                                 >
-                                  标签页
+                                  {t('标签页', 'Tab')}
                                 </button>
                               </>
                             ) : null}
@@ -1594,18 +1817,18 @@ export default function BrowserWorkspace({
                                   }
                                 }}
                               >
-                                选项
+                                {t('选项', 'Options')}
                               </button>
                             ) : null}
                             <button
                               type="button"
                               className="icon-btn"
-                              title="重载扩展"
+                              title={t('重载扩展', 'Reload extension')}
                               onClick={async () => {
                                 try {
                                   await api.reloadExtension(ext.id);
                                   await onStateRefresh();
-                                  ui.notify(`已重载扩展：${ext.name}`, 'success');
+                                  ui.notify(t(`已重载扩展：${ext.name}`, `Extension reloaded: ${ext.name}`), 'success');
                                 } catch (err) {
                                   ui.notify(errorMessage(err), 'error');
                                 }
@@ -1616,19 +1839,19 @@ export default function BrowserWorkspace({
                             <button
                               type="button"
                               className="btn btn-ghost btn-sm"
-                              title="打开扩展目录"
+                              title={t('打开扩展目录', 'Open extension folder')}
                               onClick={() => void api.openExtensionFolder(ext.id)}
                             >
-                              目录
+                              {t('目录', 'Folder')}
                             </button>
                             <button
                               type="button"
                               className="icon-btn"
-                              title="卸载扩展"
+                              title={t('卸载扩展', 'Uninstall extension')}
                               onClick={async () => {
                                 await api.removeExtension(ext.id);
                                 await onStateRefresh();
-                                ui.notify(`已卸载扩展：${ext.name}`, 'info');
+                                ui.notify(t(`已卸载扩展：${ext.name}`, `Extension removed: ${ext.name}`), 'info');
                               }}
                             >
                               <TrashIcon size={13} />
@@ -1644,11 +1867,11 @@ export default function BrowserWorkspace({
           ) : rightPanel === 'ai' ? (
             <>
               <div className="drawer-head">
-                <h3>AI Agent 浏览器控制</h3>
+                <h3>{t('AI Agent 浏览器控制', 'AI Agent Browser Control')}</h3>
                 <button
                   type="button"
                   className="icon-btn"
-                  title="关闭"
+                  title={t('关闭', 'Close')}
                   onClick={() => onSetRightPanel(null)}
                 >
                   <CloseIcon size={15} />
@@ -1659,21 +1882,21 @@ export default function BrowserWorkspace({
                   <div className="kv-row">
                     <span>HTTP API</span>
                     <strong className="mono">
-                      {agentStatus.running ? agentStatus.url : '未运行'}
+                      {agentStatus.running ? agentStatus.url : t('未运行', 'Not running')}
                     </strong>
                   </div>
                   <div className="kv-row">
-                    <span>CDP 远程调试</span>
+                    <span>{t('CDP 远程调试', 'CDP Remote Debugging')}</span>
                     <strong className="mono">
-                      {agentStatus.cdpActive ? agentStatus.cdpUrl : '未启用（需重启）'}
+                      {agentStatus.cdpActive ? agentStatus.cdpUrl : t('未启用（需重启）', 'Disabled (restart required)')}
                     </strong>
                   </div>
                   <div className="drawer-badges">
                     <span className={`badge ${agentStatus.running ? 'badge-success' : ''}`}>
-                      {agentStatus.running ? 'API 就绪' : 'API 停止'}
+                      {agentStatus.running ? t('API 就绪', 'API Ready') : t('API 停止', 'API Stopped')}
                     </span>
                     <span className={`badge ${agentStatus.paused ? 'badge-warn' : 'badge-success'}`}>
-                      {agentStatus.paused ? '已人工暂停' : '允许执行'}
+                      {agentStatus.paused ? t('已人工暂停', 'Manually Paused') : t('允许执行', 'Allowed')}
                     </span>
                   </div>
                   <div className="drawer-btn-row">
@@ -1683,11 +1906,16 @@ export default function BrowserWorkspace({
                       onClick={async () => {
                         await api.setAgentPaused(!agentStatus.paused);
                         await onStateRefresh();
-                        ui.notify(agentStatus.paused ? '已恢复 AI 控制' : '已暂停 AI 控制', 'info');
+                        ui.notify(
+                          agentStatus.paused
+                            ? t('已恢复 AI 控制', 'AI control resumed')
+                            : t('已暂停 AI 控制', 'AI control paused'),
+                          'info',
+                        );
                       }}
                     >
                       {agentStatus.paused ? <PlayIcon size={13} /> : <PauseIcon size={13} />}
-                      <span>{agentStatus.paused ? '恢复 AI 控制' : '暂停 AI 控制'}</span>
+                      <span>{agentStatus.paused ? t('恢复 AI 控制', 'Resume AI Control') : t('暂停 AI 控制', 'Pause AI Control')}</span>
                     </button>
                     <button
                       type="button"
@@ -1699,16 +1927,22 @@ export default function BrowserWorkspace({
                         try {
                           const snap = await api.previewTabSnapshot(activeTab.id);
                           setSnapshotPreview(snap);
-                          ui.notify(`已解析 ${snap.elements.length} 个可交互元素 (@e1..@e${snap.elements.length})`, 'success');
+                          ui.notify(
+                            t(
+                              `已解析 ${snap.elements.length} 个可交互元素 (@e1..@e${snap.elements.length})`,
+                              `Parsed ${snap.elements.length} interactive element(s) (@e1..@e${snap.elements.length})`,
+                            ),
+                            'success',
+                          );
                         } catch (err) {
-                          ui.notify(`快照失败：${errorMessage(err)}`, 'error');
+                          ui.notify(t(`快照失败：${errorMessage(err)}`, `Snapshot failed: ${errorMessage(err)}`), 'error');
                         } finally {
                           setCapturingSnapshot(false);
                         }
                       }}
                     >
                       <BotIcon size={13} />
-                      <span>{capturingSnapshot ? '解析中…' : '测试当前页快照'}</span>
+                      <span>{capturingSnapshot ? t('解析中…', 'Parsing…') : t('测试当前页快照', 'Test Current Page Snapshot')}</span>
                     </button>
                   </div>
                 </div>
@@ -1716,8 +1950,13 @@ export default function BrowserWorkspace({
                 {snapshotPreview ? (
                   <div className="drawer-box">
                     <div className="kv-row">
-                      <span>快照元素</span>
-                      <strong>{snapshotPreview.elements.length} 个 (@e1..@e{snapshotPreview.elements.length})</strong>
+                      <span>{t('快照元素', 'Snapshot Elements')}</span>
+                      <strong>
+                        {t(
+                          `${snapshotPreview.elements.length} 个 (@e1..@e${snapshotPreview.elements.length})`,
+                          `${snapshotPreview.elements.length} element(s) (@e1..@e${snapshotPreview.elements.length})`,
+                        )}
+                      </strong>
                     </div>
                     <pre className="ai-code-block">{truncate(snapshotPreview.markdown, 650)}</pre>
                   </div>
@@ -1733,7 +1972,7 @@ export default function BrowserWorkspace({
                         await onStateRefresh();
                       }}
                     />
-                    <span>启用本地 Agent HTTP API (127.0.0.1)</span>
+                    <span>{t('启用本地 Agent HTTP API (127.0.0.1)', 'Enable local Agent HTTP API (127.0.0.1)')}</span>
                   </label>
 
                   <label className="drawer-toggle">
@@ -1745,7 +1984,7 @@ export default function BrowserWorkspace({
                         await onStateRefresh();
                       }}
                     />
-                    <span>Agent 点击 / 输入时蓝色高亮目标元素</span>
+                    <span>{t('Agent 点击 / 输入时蓝色高亮目标元素', 'Highlight target elements in blue when the Agent clicks / types')}</span>
                   </label>
 
                   <label className="drawer-toggle">
@@ -1762,7 +2001,7 @@ export default function BrowserWorkspace({
                         await onStateRefresh();
                       }}
                     />
-                    <span>要求 Bearer Token 鉴权</span>
+                    <span>{t('要求 Bearer Token 鉴权', 'Require Bearer Token authentication')}</span>
                   </label>
 
                   {aiSettings.requireAuth ? (
@@ -1778,7 +2017,7 @@ export default function BrowserWorkspace({
                         className="btn btn-secondary btn-sm"
                         onClick={async () => {
                           await copyText(aiSettings.authToken);
-                          ui.notify('已复制 Token', 'success');
+                          ui.notify(t('已复制 Token', 'Token copied'), 'success');
                         }}
                       >
                         <CopyIcon size={12} />
@@ -1788,7 +2027,7 @@ export default function BrowserWorkspace({
 
                   <div className="ai-port-row">
                     <label>
-                      <span>API 端口</span>
+                      <span>{t('API 端口', 'API Port')}</span>
                       <input
                         value={aiPortDraft}
                         onChange={(e) => setAiPortDraft(e.target.value)}
@@ -1796,7 +2035,7 @@ export default function BrowserWorkspace({
                       />
                     </label>
                     <label>
-                      <span>CDP 端口</span>
+                      <span>{t('CDP 端口', 'CDP Port')}</span>
                       <input
                         value={cdpPortDraft}
                         onChange={(e) => setCdpPortDraft(e.target.value)}
@@ -1815,7 +2054,13 @@ export default function BrowserWorkspace({
                             cdpPort: Number(cdpPortDraft) || 9222,
                           });
                           await onStateRefresh();
-                          ui.notify('AI 端口配置已更新（CDP 端口变更将在下次重启生效）', 'success');
+                          ui.notify(
+                            t(
+                              'AI 端口配置已更新（CDP 端口变更将在下次重启生效）',
+                              'AI port settings updated (CDP port changes take effect after the next restart)',
+                            ),
+                            'success',
+                          );
                         } catch (err) {
                           ui.notify(errorMessage(err), 'error');
                         } finally {
@@ -1823,7 +2068,7 @@ export default function BrowserWorkspace({
                         }
                       }}
                     >
-                      应用
+                      {t('应用', 'Apply')}
                     </button>
                   </div>
                 </div>
@@ -1831,7 +2076,7 @@ export default function BrowserWorkspace({
                 {mcpInfo ? (
                   <div className="drawer-box">
                     <div className="kv-row">
-                      <span>MCP / Agent 接入配置</span>
+                      <span>{t('MCP / Agent 接入配置', 'MCP / Agent Connection Config')}</span>
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
@@ -1855,14 +2100,14 @@ export default function BrowserWorkspace({
                             2
                           );
                           await copyText(cfg);
-                          ui.notify('已复制 MCP Server JSON 配置', 'success');
+                          ui.notify(t('已复制 MCP Server JSON 配置', 'MCP Server JSON config copied'), 'success');
                         }}
                       >
                         <CopyIcon size={12} />
-                        <span>复制 MCP 配置</span>
+                        <span>{t('复制 MCP 配置', 'Copy MCP Config')}</span>
                       </button>
                     </div>
-                    <pre className="ai-code-block">{`# HTTP API (任意 Agent / Python / curl)
+                    <pre className="ai-code-block">{`# HTTP API (${t('任意 Agent / Python / curl', 'any Agent / Python / curl')})
 curl ${mcpInfo.apiUrl}/api/v1/tabs/active/snapshot
 
 # Playwright / Puppeteer CDP
@@ -1874,19 +2119,21 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
                 ) : null}
 
                 <div className="kv-row" style={{ marginTop: 4 }}>
-                  <strong>实时 AI 操作日志 ({agentLogs.length})</strong>
+                  <strong>{t(`实时 AI 操作日志 (${agentLogs.length})`, `Live AI Action Logs (${agentLogs.length})`)}</strong>
                   {agentLogs.length > 0 ? (
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
                       onClick={() => void onClearAgentLogs()}
                     >
-                      清空
+                      {t('清空', 'Clear')}
                     </button>
                   ) : null}
                 </div>
                 {agentLogs.length === 0 ? (
-                  <div className="empty-inline">等待外部 Agent 通过 HTTP API 或 MCP 接入…</div>
+                  <div className="empty-inline">
+                    {t('等待外部 Agent 通过 HTTP API 或 MCP 接入…', 'Waiting for an external Agent to connect via HTTP API or MCP…')}
+                  </div>
                 ) : (
                   <div className="ai-log-list">
                     {agentLogs.slice(0, 40).map((entry) => (
@@ -1907,11 +2154,11 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
           ) : rightPanel === 'bookmarks' ? (
             <>
               <div className="drawer-head">
-                <h3>收藏夹 ({bookmarks.length})</h3>
+                <h3>{t(`收藏夹 (${bookmarks.length})`, `Bookmarks (${bookmarks.length})`)}</h3>
                 <button
                   type="button"
                   className="icon-btn"
-                  title="关闭"
+                  title={t('关闭', 'Close')}
                   onClick={() => onSetRightPanel(null)}
                 >
                   <CloseIcon size={15} />
@@ -1919,7 +2166,9 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
               </div>
               <div className="drawer-body">
                 {bookmarks.length === 0 ? (
-                  <div className="empty-inline">点击地址栏右侧 ☆ 即可收藏当前网页。</div>
+                  <div className="empty-inline">
+                    {t('点击地址栏右侧 ☆ 即可收藏当前网页。', 'Click ☆ on the right side of the address bar to bookmark the current page.')}
+                  </div>
                 ) : (
                   <div className="drawer-list">
                     {bookmarks.map((item) => (
@@ -1935,7 +2184,7 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
                         <button
                           type="button"
                           className="icon-btn"
-                          title="在新标签页打开"
+                          title={t('在新标签页打开', 'Open in new tab')}
                           onClick={() => void onCreateTab(activeTab?.nodeId, item.url)}
                         >
                           <PlusIcon size={13} />
@@ -1943,7 +2192,7 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
                         <button
                           type="button"
                           className="icon-btn"
-                          title="删除"
+                          title={t('删除', 'Delete')}
                           onClick={() => void api.removeBookmark(item.id).then(onStateRefresh)}
                         >
                           <TrashIcon size={13} />
@@ -1957,7 +2206,7 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
           ) : rightPanel === 'history' ? (
             <>
               <div className="drawer-head">
-                <h3>历史记录 ({history.length})</h3>
+                <h3>{t(`历史记录 (${history.length})`, `History (${history.length})`)}</h3>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   {history.length > 0 ? (
                     <button
@@ -1965,13 +2214,13 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
                       className="btn btn-ghost btn-sm"
                       onClick={() => void api.clearHistory().then(onStateRefresh)}
                     >
-                      清空
+                      {t('清空', 'Clear')}
                     </button>
                   ) : null}
                   <button
                     type="button"
                     className="icon-btn"
-                    title="关闭"
+                    title={t('关闭', 'Close')}
                     onClick={() => onSetRightPanel(null)}
                   >
                     <CloseIcon size={15} />
@@ -1980,7 +2229,7 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
               </div>
               <div className="drawer-body">
                 {history.length === 0 ? (
-                  <div className="empty-inline">暂无浏览历史记录。</div>
+                  <div className="empty-inline">{t('暂无浏览历史记录。', 'No browsing history yet.')}</div>
                 ) : (
                   <div className="drawer-list">
                     {history.map((item) => (
@@ -1998,7 +2247,7 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
                         <button
                           type="button"
                           className="icon-btn"
-                          title="在新标签页打开"
+                          title={t('在新标签页打开', 'Open in new tab')}
                           onClick={() => void onCreateTab(activeTab?.nodeId, item.url)}
                         >
                           <PlusIcon size={13} />
@@ -2012,7 +2261,7 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
           ) : (
             <>
               <div className="drawer-head">
-                <h3>下载内容 ({downloads.length})</h3>
+                <h3>{t(`下载内容 (${downloads.length})`, `Downloads (${downloads.length})`)}</h3>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   {downloads.length > 0 ? (
                     <button
@@ -2020,13 +2269,13 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
                       className="btn btn-ghost btn-sm"
                       onClick={() => void api.clearDownloads().then(onDownloadsRefresh)}
                     >
-                      清空
+                      {t('清空', 'Clear')}
                     </button>
                   ) : null}
                   <button
                     type="button"
                     className="icon-btn"
-                    title="关闭"
+                    title={t('关闭', 'Close')}
                     onClick={() => onSetRightPanel(null)}
                   >
                     <CloseIcon size={15} />
@@ -2035,7 +2284,7 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
               </div>
               <div className="drawer-body">
                 {downloads.length === 0 ? (
-                  <div className="empty-inline">暂无下载文件记录。</div>
+                  <div className="empty-inline">{t('暂无下载文件记录。', 'No download history yet.')}</div>
                 ) : (
                   <div className="drawer-list">
                     {downloads.map((d) => (
@@ -2044,10 +2293,16 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
                           <span className="panel-list-title">{truncate(d.filename, 26)}</span>
                           <span className="panel-list-sub">
                             {d.state === 'progressing'
-                              ? `下载中 ${d.totalBytes > 0 ? Math.round((d.receivedBytes / d.totalBytes) * 100) : 0}%`
+                              ? t(
+                                  `下载中 ${d.totalBytes > 0 ? Math.round((d.receivedBytes / d.totalBytes) * 100) : 0}%`,
+                                  `Downloading ${d.totalBytes > 0 ? Math.round((d.receivedBytes / d.totalBytes) * 100) : 0}%`,
+                                )
                               : d.state === 'completed'
-                                ? `已完成 (${Math.max(1, Math.round(d.totalBytes / 1024))} KB)`
-                                : '已取消 / 失败'}
+                                ? t(
+                                    `已完成 (${Math.max(1, Math.round(d.totalBytes / 1024))} KB)`,
+                                    `Completed (${Math.max(1, Math.round(d.totalBytes / 1024))} KB)`,
+                                  )
+                                : t('已取消 / 失败', 'Canceled / failed')}
                           </span>
                         </div>
                         {d.state === 'completed' ? (
@@ -2057,14 +2312,14 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
                               className="btn btn-secondary btn-sm"
                               onClick={() => void api.openDownload(d.id)}
                             >
-                              打开
+                              {t('打开', 'Open')}
                             </button>
                             <button
                               type="button"
                               className="btn btn-ghost btn-sm"
                               onClick={() => void api.showDownloadInFolder(d.id)}
                             >
-                              目录
+                              {t('目录', 'Folder')}
                             </button>
                           </>
                         ) : null}

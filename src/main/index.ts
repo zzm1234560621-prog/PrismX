@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, screen, session, shell } from 'electron';
 
+import { parseAndMergeAppRules, serializeAppRules } from '../shared/appRulesCodec';
 import { extractCountryCode, resolveTargetNode } from '../shared/countryGroups';
 import type {
   AgentActionLogEntry,
@@ -30,6 +31,7 @@ import type {
   SkillRunResult,
   SkillRunTargetResult,
   Subscription,
+  SubscriptionRefreshNotice,
   TunSettings,
   ViewportBounds,
 } from '../shared/types';
@@ -51,12 +53,17 @@ import {
 import { ExtensionManager } from './browser/extensionManager';
 import { HOME_URL, TabManager } from './browser/tabManager';
 import type { DetachedTab } from './browser/tabManager';
+import { ClashApiClient } from './core/clashApiClient';
 import {
   CountryHealthMonitor,
   computeResolvedTunSignature,
 } from './core/countryHealthMonitor';
 import { lookupNodeExitIp, testProxyNode, testProxyNodes } from './core/nodeTester';
 import { SingboxManager } from './core/singboxManager';
+import {
+  SubscriptionAutoRefresher,
+  computeSubscriptionNodeDiff,
+} from './core/subscriptionRefresher';
 import {
   disableSystemProxy,
   getSystemProxyStatus,
@@ -165,6 +172,8 @@ let isShuttingDown = false;
 let activeTestAbort: AbortController | null = null;
 let healthMonitor: CountryHealthMonitor | null = null;
 let startupHealthTimer: NodeJS.Timeout | null = null;
+let clashApiClient: ClashApiClient | null = null;
+let subAutoRefresher: SubscriptionAutoRefresher | null = null;
 let cachedInstalledApps: InstalledAppInfo[] | null = null;
 let pendingAppScan: Promise<InstalledAppInfo[]> | null = null;
 const pendingExitLookups = new Map<string, Promise<ProxyNode | null>>();
@@ -410,7 +419,7 @@ async function runSkillAcrossTargets(
     mergedVars[k] = v;
   }
 
-  const targets = [...new Set((rawTargets.length > 0 ? rawTargets : ['direct']).map((t) => t.trim()).filter(Boolean))].slice(0, 6);
+  const targets = [...new Set((rawTargets.length > 0 ? rawTargets : ['direct']).map((t) => t.trim()).filter(Boolean))].slice(0, 12);
   const startedAt = Date.now();
   const ctx = getPreferredWindowContext();
   if (!ctx) throw new Error('没有可用的浏览器窗口');
@@ -996,6 +1005,102 @@ function initHealthMonitor(): void {
   startupHealthTimer.unref?.();
 }
 
+async function refreshSingleSubscription(
+  subId: string,
+  auto: boolean
+): Promise<{
+  subscription: Subscription;
+  added: number;
+  errors: string[];
+  notice: SubscriptionRefreshNotice;
+}> {
+  const subs = store.getSubscriptions();
+  const sub = subs.find((s) => s.id === subId);
+  if (!sub) {
+    throw new Error('订阅不存在');
+  }
+
+  const allNodes = store.getNodes();
+  const prevSubNodes = allNodes.filter((n) => n.subscriptionId === subId);
+  const keptNodes = allNodes.filter((n) => n.subscriptionId !== subId);
+
+  try {
+    const payload = await fetchSubscriptionPayload(sub.url);
+    const usedPorts = new Set(keptNodes.map((n) => n.localPort));
+    const parsed = parseProxyInput(payload, usedPorts, subId);
+    const now = Date.now();
+    const diff = computeSubscriptionNodeDiff(prevSubNodes, parsed.nodes);
+
+    const updatedSub: Subscription = {
+      ...sub,
+      updatedAt: now,
+      nodeCount: parsed.nodes.length,
+      lastError: parsed.nodes.length === 0 && parsed.errors.length > 0 ? parsed.errors[0] : undefined,
+      lastDiff: { ...diff, at: now },
+    };
+
+    store.setSubscriptions(store.getSubscriptions().map((s) => (s.id === subId ? updatedSub : s)));
+    store.setNodes([...keptNodes, ...parsed.nodes]);
+    await syncBrowserCoreAndTabs();
+
+    const notice: SubscriptionRefreshNotice = {
+      subId: updatedSub.id,
+      subName: updatedSub.name,
+      total: parsed.nodes.length,
+      added: diff.added,
+      removed: diff.removed,
+      unchanged: diff.unchanged,
+      error: updatedSub.lastError,
+      auto,
+      timestamp: now,
+    };
+    appendAppLog(
+      'info',
+      `${auto ? '[自动刷新]' : '[订阅刷新]'} ${updatedSub.name}：共 ${parsed.nodes.length} 个节点（新增 +${diff.added}，移除 -${diff.removed}）`
+    );
+    sendToAllWindows('events:subscriptionRefreshed', notice);
+
+    return { subscription: updatedSub, added: parsed.nodes.length, errors: parsed.errors, notice };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const now = Date.now();
+    const updatedSub: Subscription = { ...sub, lastError: msg };
+    store.setSubscriptions(store.getSubscriptions().map((s) => (s.id === subId ? updatedSub : s)));
+    broadcastState();
+
+    const notice: SubscriptionRefreshNotice = {
+      subId: updatedSub.id,
+      subName: updatedSub.name,
+      total: prevSubNodes.length,
+      added: 0,
+      removed: 0,
+      unchanged: prevSubNodes.length,
+      error: msg,
+      auto,
+      timestamp: now,
+    };
+    appendAppLog('warn', `${auto ? '[自动刷新失败]' : '[订阅刷新失败]'} ${updatedSub.name}: ${msg}`);
+    sendToAllWindows('events:subscriptionRefreshed', notice);
+
+    return { subscription: updatedSub, added: 0, errors: [msg], notice };
+  }
+}
+
+function initSubscriptionAutoRefresher(): void {
+  subAutoRefresher?.stop();
+  subAutoRefresher = new SubscriptionAutoRefresher({
+    getIntervalMinutes: () => store.getBrowserSettings().subscriptionAutoRefreshMinutes ?? 0,
+    getSubscriptions: () => store.getSubscriptions(),
+    refreshOne: async (subId, auto) => {
+      await refreshSingleSubscription(subId, auto);
+    },
+    onError: (err) => {
+      appendAppLog('warn', `订阅定时刷新异常: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
+  subAutoRefresher.start();
+}
+
 async function getInstalledApps(forceRefresh = false): Promise<InstalledAppInfo[]> {
   if (!forceRefresh && cachedInstalledApps) {
     return cachedInstalledApps;
@@ -1374,37 +1479,33 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('subs:refresh', async (_event, subId: string) => {
+    const res = await refreshSingleSubscription(subId, false);
+    return { subscription: res.subscription, added: res.added, errors: res.errors };
+  });
+
+  ipcMain.handle('subs:refreshAll', async () => {
     const subs = store.getSubscriptions();
-    const sub = subs.find((s) => s.id === subId);
-    if (!sub) {
-      throw new Error('订阅不存在');
+    const notices: SubscriptionRefreshNotice[] = [];
+    for (const sub of subs) {
+      try {
+        const res = await refreshSingleSubscription(sub.id, false);
+        notices.push(res.notice);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        notices.push({
+          subId: sub.id,
+          subName: sub.name,
+          total: sub.nodeCount,
+          added: 0,
+          removed: 0,
+          unchanged: sub.nodeCount,
+          error: msg,
+          auto: false,
+          timestamp: Date.now(),
+        });
+      }
     }
-
-    try {
-      const payload = await fetchSubscriptionPayload(sub.url);
-      const keptNodes = store.getNodes().filter((n) => n.subscriptionId !== subId);
-      const usedPorts = new Set(keptNodes.map((n) => n.localPort));
-      const parsed = parseProxyInput(payload, usedPorts, subId);
-
-      const updatedSub: Subscription = {
-        ...sub,
-        updatedAt: Date.now(),
-        nodeCount: parsed.nodes.length,
-        lastError: parsed.nodes.length === 0 && parsed.errors.length > 0 ? parsed.errors[0] : undefined,
-      };
-
-      store.setSubscriptions(subs.map((s) => (s.id === subId ? updatedSub : s)));
-      store.setNodes([...keptNodes, ...parsed.nodes]);
-      await syncBrowserCoreAndTabs();
-
-      return { subscription: updatedSub, added: parsed.nodes.length, errors: parsed.errors };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const updatedSub: Subscription = { ...sub, lastError: msg };
-      store.setSubscriptions(subs.map((s) => (s.id === subId ? updatedSub : s)));
-      broadcastState();
-      return { subscription: updatedSub, added: 0, errors: [msg] };
-    }
+    return notices;
   });
 
   ipcMain.handle('subs:delete', async (_event, subId: string, deleteNodes = true) => {
@@ -1469,6 +1570,12 @@ function registerIpcHandlers(): void {
       await getWindowContext(event)?.tabManager.setTabNode(tabId, nodeId, reloadAfter);
       ensureTargetExitIpInBackground(nodeId);
       ensureTargetFreshInBackground(nodeId);
+    }
+  );
+  ipcMain.handle(
+    'tabs:setFingerprint',
+    async (event, tabId: string, enabled: boolean, reloadAfter?: boolean) => {
+      await getWindowContext(event)?.tabManager.setTabFingerprint(tabId, enabled, reloadAfter);
     }
   );
   ipcMain.handle('tabs:clearData', (event, tabId: string) =>
@@ -1600,10 +1707,11 @@ function registerIpcHandlers(): void {
     const otherWindows = [...windows.values()].filter(
       (candidate) => candidate !== ctx && !candidate.win.isDestroyed()
     );
+    const isEn = store.getBrowserSettings().uiLanguage === 'en-US';
 
     const template: Electron.MenuItemConstructorOptions[] = [
       {
-        label: '移至新窗口',
+        label: isEn ? 'Move to New Window' : '移至新窗口',
         enabled: state.tabs.length > 1,
         click: () => {
           const detached = ctx.tabManager.detachTab(tabId);
@@ -1618,7 +1726,9 @@ function registerIpcHandlers(): void {
         },
       },
       ...otherWindows.map((targetCtx, idx) => ({
-        label: `移至窗口 #${targetCtx.id || idx + 1}`,
+        label: isEn
+          ? `Move to Window #${targetCtx.id || idx + 1}`
+          : `移至窗口 #${targetCtx.id || idx + 1}`,
         click: () => {
           const detached = ctx.tabManager.detachTab(tabId);
           if (!detached) return;
@@ -1631,7 +1741,7 @@ function registerIpcHandlers(): void {
         },
       })),
       {
-        label: '复制标签页',
+        label: isEn ? 'Duplicate Tab' : '复制标签页',
         click: () => {
           void ctx.tabManager.createTab({
             url: tab.url,
@@ -1641,14 +1751,14 @@ function registerIpcHandlers(): void {
         },
       },
       {
-        label: '重新加载',
+        label: isEn ? 'Reload' : '重新加载',
         enabled: tab.url !== 'about:home',
         click: () => {
           ctx.tabManager.reload(tabId);
         },
       },
       {
-        label: '分屏显示',
+        label: isEn ? 'Split View' : '分屏显示',
         enabled: state.tabs.length > 1,
         click: () => {
           if (state.activeTabId === tabId) {
@@ -1661,7 +1771,7 @@ function registerIpcHandlers(): void {
       },
       { type: 'separator' },
       {
-        label: '关闭标签页',
+        label: isEn ? 'Close Tab' : '关闭标签页',
         click: () => {
           ctx.tabManager.closeTab(tabId);
           if (ctx.tabManager.getTabsState().tabs.length === 0 && windows.size > 1) {
@@ -1670,7 +1780,7 @@ function registerIpcHandlers(): void {
         },
       },
       {
-        label: '关闭其他标签页',
+        label: isEn ? 'Close Other Tabs' : '关闭其他标签页',
         enabled: state.tabs.length > 1,
         click: () => {
           for (const t of state.tabs) {
@@ -2098,6 +2208,81 @@ function registerIpcHandlers(): void {
     broadcastState();
   });
 
+  ipcMain.handle('apps:exportRules', async (event) => {
+    const win = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
+    const rules = store.getAppRules();
+    const nodes = store.getNodes();
+    const dialogOpts: Electron.SaveDialogOptions = {
+      title: '导出软件分流规则',
+      defaultPath: `prismx-app-rules-${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: 'JSON 规则文件', extensions: ['json'] }],
+    };
+    const res = win
+      ? await dialog.showSaveDialog(win, dialogOpts)
+      : await dialog.showSaveDialog(dialogOpts);
+    if (res.canceled || !res.filePath) {
+      return { canceled: true, count: 0 };
+    }
+    fs.writeFileSync(res.filePath, serializeAppRules(rules, nodes), 'utf8');
+    appendAppLog('info', `已导出 ${rules.length} 条软件分流规则至 ${res.filePath}`);
+    return { savedPath: res.filePath, count: rules.length };
+  });
+
+  ipcMain.handle('apps:importRules', async (event, mode: 'merge' | 'replace' = 'merge') => {
+    const win = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
+    const dialogOpts: Electron.OpenDialogOptions = {
+      title: '导入软件分流规则',
+      properties: ['openFile'],
+      filters: [{ name: 'JSON 规则文件', extensions: ['json'] }],
+    };
+    const res = win
+      ? await dialog.showOpenDialog(win, dialogOpts)
+      : await dialog.showOpenDialog(dialogOpts);
+    if (res.canceled || !res.filePaths[0]) {
+      return { canceled: true, added: 0, updated: 0, skipped: 0, warnings: [] };
+    }
+    const rawJson = fs.readFileSync(res.filePaths[0], 'utf8');
+    const merged = parseAndMergeAppRules(rawJson, store.getAppRules(), store.getNodes(), mode);
+    store.setAppRules(merged.rules);
+    if (singbox.getStatus().tunRunning) {
+      await singbox.reloadTun(store.getNodes(), store.getAppRules(), store.getTunSettings());
+    }
+    broadcastState();
+    appendAppLog(
+      'info',
+      `导入软件规则：新增 ${merged.added}，更新 ${merged.updated}，跳过 ${merged.skipped}`
+    );
+    return {
+      added: merged.added,
+      updated: merged.updated,
+      skipped: merged.skipped,
+      warnings: merged.warnings,
+    };
+  });
+
+  ipcMain.handle('traffic:getSnapshot', async () => {
+    if (!clashApiClient) {
+      clashApiClient = new ClashApiClient();
+    }
+    return await clashApiClient.fetchSnapshot(
+      singbox.getClashApiEndpoints(),
+      store.getAppRules(),
+      store.getNodes()
+    );
+  });
+
+  ipcMain.handle(
+    'traffic:closeConnection',
+    async (_event, source: 'browser' | 'tun', connId?: string) => {
+      if (!clashApiClient) {
+        clashApiClient = new ClashApiClient();
+      }
+      const endpoints = singbox.getClashApiEndpoints();
+      const target = source === 'tun' ? endpoints.tun : endpoints.browser;
+      await clashApiClient.closeConnection(target, connId);
+    }
+  );
+
   ipcMain.handle('tun:updateSettings', async (_event, patch: Partial<TunSettings>) => {
     const next = store.setTunSettings(patch);
     if (patch.autoHealthCheckMinutes !== undefined) {
@@ -2143,6 +2328,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('systemProxy:restore', () => restoreSystemProxy());
   ipcMain.handle('browser:updateSettings', async (_event, patch: Partial<BrowserSettings>) => {
     const next = store.setBrowserSettings(patch);
+    if (patch.subscriptionAutoRefreshMinutes !== undefined) {
+      subAutoRefresher?.updateInterval(next.subscriptionAutoRefreshMinutes ?? 0);
+    }
     await Promise.all(
       [...windows.values()]
         .filter((ctx) => !ctx.win.isDestroyed())
@@ -2594,6 +2782,7 @@ async function initApp(): Promise<void> {
     await agentServer.start();
   }
 
+  clashApiClient = new ClashApiClient();
   registerIpcHandlers();
   await createBrowserWindow({ initialTab: { url: 'about:home', nodeId: 'direct' } });
 
@@ -2602,6 +2791,7 @@ async function initApp(): Promise<void> {
   }
 
   initHealthMonitor();
+  initSubscriptionAutoRefresher();
   void getInstalledApps(false).catch(() => {});
   broadcastState();
 }
@@ -2776,6 +2966,7 @@ app.on('before-quit', (event) => {
         startupHealthTimer = null;
       }
       healthMonitor?.stop();
+      subAutoRefresher?.stop();
       store?.flush();
       for (const ctx of windows.values()) {
         ctx.tabManager.destroy();

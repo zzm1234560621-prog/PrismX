@@ -34,6 +34,13 @@ export interface ProxyNode {
   createdAt: number;
 }
 
+export interface SubscriptionRefreshDiff {
+  added: number;
+  removed: number;
+  unchanged: number;
+  at: number;
+}
+
 export interface Subscription {
   id: string;
   name: string;
@@ -41,6 +48,7 @@ export interface Subscription {
   updatedAt?: number;
   nodeCount: number;
   lastError?: string;
+  lastDiff?: SubscriptionRefreshDiff;
 }
 
 export interface AppRouteRule {
@@ -64,6 +72,7 @@ export interface BrowserTabState {
   partition: string;
   incognito?: boolean;
   zoomFactor?: number;
+  fingerprintProtection?: boolean;
   createdAt: number;
 }
 
@@ -317,6 +326,7 @@ export interface TunSettings {
   defaultOutbound: string; // 'direct' | nodeId
   strictRoute: boolean;
   stack?: TunStack;
+  stackMigrated?: boolean;
   autoHealthCheckMinutes?: number;
   ipv4OnlyDns?: boolean;
 }
@@ -336,6 +346,87 @@ export interface CoreStatus {
   tunElevated: boolean;
   tunError?: string;
   isProcessAdmin: boolean;
+}
+
+export interface ClashApiEndpoint {
+  port: number;
+  secret: string;
+}
+
+export interface CoreTrafficSummary {
+  available: boolean;
+  uploadTotal: number;
+  downloadTotal: number;
+  upSpeedBps: number;
+  downSpeedBps: number;
+  activeCount: number;
+}
+
+export interface OutboundTrafficStats {
+  upSpeedBps: number;
+  downSpeedBps: number;
+  uploadTotal: number;
+  downloadTotal: number;
+  activeCount: number;
+}
+
+export interface RuleTrafficStats extends OutboundTrafficStats {
+  actualOutbounds: string[];
+}
+
+export interface LiveConnectionItem {
+  id: string;
+  source: 'browser' | 'tun';
+  host: string;
+  destination: string;
+  network: string;
+  processName: string;
+  processPath: string;
+  inbound: string;
+  outbound: string;
+  outboundLabel: string;
+  rule: string;
+  upload: number;
+  download: number;
+  upSpeedBps: number;
+  downSpeedBps: number;
+  start: string;
+  matchedRuleId?: string;
+}
+
+export interface TrafficSnapshot {
+  updatedAt: number;
+  browser: CoreTrafficSummary;
+  tun: CoreTrafficSummary;
+  byOutbound: Record<string, OutboundTrafficStats>;
+  byRuleId: Record<string, RuleTrafficStats>;
+  connections: LiveConnectionItem[];
+}
+
+export interface SubscriptionRefreshNotice {
+  subId: string;
+  subName: string;
+  total: number;
+  added: number;
+  removed: number;
+  unchanged: number;
+  error?: string;
+  auto: boolean;
+  timestamp: number;
+}
+
+export interface AppRulesImportResult {
+  added: number;
+  updated: number;
+  skipped: number;
+  warnings: string[];
+  canceled?: boolean;
+}
+
+export interface AppRulesExportResult {
+  savedPath?: string;
+  count: number;
+  canceled?: boolean;
 }
 
 export interface RunningProcessInfo {
@@ -370,10 +461,15 @@ export interface LogEntry {
 
 export type SearchEngineId = 'bing' | 'google' | 'duckduckgo' | 'baidu' | 'custom';
 
+export type UiLanguage = 'zh-CN' | 'en-US';
+
 export interface BrowserSettings {
   searchEngine: SearchEngineId;
   customSearchUrl?: string;
   alignLocaleWithExit?: boolean;
+  subscriptionAutoRefreshMinutes?: number;
+  fingerprintProtectionByDefault?: boolean;
+  uiLanguage?: UiLanguage;
 }
 
 export interface AppStateSnapshot {
@@ -427,6 +523,7 @@ export interface ElectronAPI {
   cancelTestAll: () => Promise<void>;
   addSubscription: (name: string, url: string) => Promise<{ subscription: Subscription; added: number; errors: string[] }>;
   refreshSubscription: (subId: string) => Promise<{ subscription: Subscription; added: number; errors: string[] }>;
+  refreshAllSubscriptions: () => Promise<SubscriptionRefreshNotice[]>;
   deleteSubscription: (subId: string, deleteNodes?: boolean) => Promise<void>;
 
   // Browser Tabs & Edge Tools
@@ -440,6 +537,7 @@ export interface ElectronAPI {
   reloadTab: (tabId: string) => Promise<void>;
   stopTab: (tabId: string) => Promise<void>;
   setTabNode: (tabId: string, nodeId: string, reloadAfter?: boolean) => Promise<void>;
+  setTabFingerprint: (tabId: string, enabled: boolean, reloadAfter?: boolean) => Promise<void>;
   clearTabData: (tabId: string) => Promise<void>;
   openTabDevTools: (tabId: string) => Promise<void>;
   setTabZoom: (tabId: string, zoomFactor: number) => Promise<number>;
@@ -503,6 +601,8 @@ export interface ElectronAPI {
   addAppRule: (rule: Omit<AppRouteRule, 'id'>) => Promise<AppRouteRule>;
   updateAppRule: (rule: AppRouteRule) => Promise<void>;
   deleteAppRule: (ruleId: string) => Promise<void>;
+  exportAppRules: () => Promise<AppRulesExportResult>;
+  importAppRules: (mode?: 'merge' | 'replace') => Promise<AppRulesImportResult>;
   updateTunSettings: (settings: Partial<TunSettings>) => Promise<TunSettings>;
   updateBrowserSettings: (settings: Partial<BrowserSettings>) => Promise<BrowserSettings>;
   startTun: () => Promise<CoreStatus>;
@@ -511,6 +611,8 @@ export interface ElectronAPI {
   getSystemProxyStatus: () => Promise<SystemProxyStatus>;
   disableSystemProxy: () => Promise<SystemProxyStatus>;
   restoreSystemProxy: () => Promise<SystemProxyStatus>;
+  getTrafficSnapshot: () => Promise<TrafficSnapshot>;
+  closeTrafficConnection: (source: 'browser' | 'tun', connId?: string) => Promise<void>;
 
   // Window controls (frameless Edge/Chrome title bar)
   createNewWindow: (options?: { url?: string; nodeId?: string; incognito?: boolean }) => Promise<void>;
@@ -530,4 +632,5 @@ export interface ElectronAPI {
   onFindResult: (cb: (result: FindResultPayload) => void) => () => void;
   onAgentLogAppended: (cb: (entry: AgentActionLogEntry) => void) => () => void;
   onTabDropHighlight: (cb: (highlighted: boolean) => void) => () => void;
+  onSubscriptionRefreshed: (cb: (notice: SubscriptionRefreshNotice) => void) => () => void;
 }

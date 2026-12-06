@@ -11,6 +11,7 @@ import type {
 import { api, DIRECT_NODE_ID } from '../lib/api';
 import { copyText } from '../lib/clipboard';
 import { errorMessage, formatClock, truncate } from '../lib/format';
+import { useI18n } from '../lib/i18n';
 import {
   BotIcon,
   CheckIcon,
@@ -55,23 +56,24 @@ export default function AiHubView({
   onBackToBrowser,
 }: AiHubViewProps) {
   const ui = useUi();
+  const { t, countryName } = useI18n();
   const [section, setSection] = useState<HubSection>('home');
   const [mcpInfo, setMcpInfo] = useState<McpServerInfo | null>(null);
 
   const countryGroups = useMemo(() => groupNodesByCountry(snapshot.nodes), [snapshot.nodes]);
   const availableTargets = useMemo(() => {
     const items: Array<{ id: string; label: string; sub: string }> = [
-      { id: DIRECT_NODE_ID, label: '直连', sub: '本机 IP' },
+      { id: DIRECT_NODE_ID, label: t('直连', 'Direct'), sub: t('本机 IP', 'Local IP') },
     ];
-    for (const g of countryGroups.slice(0, 8)) {
+    for (const g of countryGroups.slice(0, 16)) {
       items.push({
         id: makeCountryTargetId(g.code),
-        label: `${g.code} ${g.name}`,
-        sub: g.fastestNode?.exitIp || `${g.nodes.length} 节点`,
+        label: `${g.code} ${countryName(g.code, g.name)}`,
+        sub: g.fastestNode?.exitIp || t(`${g.nodes.length} 节点`, `${g.nodes.length} node(s)`),
       });
     }
     return items;
-  }, [countryGroups]);
+  }, [countryGroups, t, countryName]);
 
   const [selectedTargets, setSelectedTargets] = useState<string[]>([DIRECT_NODE_ID]);
   const [selectedSkillId, setSelectedSkillId] = useState<string>(
@@ -115,8 +117,8 @@ export default function AiHubView({
       if (prev.includes(targetId)) {
         return prev.length > 1 ? prev.filter((x) => x !== targetId) : prev;
       }
-      if (prev.length >= 6) {
-        ui.notify('单次最多同时并发 6 路 IP', 'info');
+      if (prev.length >= 12) {
+        ui.notify(t('单次最多同时并发 12 路 IP', 'Up to 12 IPs can run concurrently at once'), 'info');
         return prev;
       }
       return [...prev, targetId];
@@ -135,11 +137,14 @@ export default function AiHubView({
       await Promise.all([onRefresh(), onTabsRefresh()]);
       const okCount = res.results.filter((r) => r.ok).length;
       ui.notify(
-        `技能「${skill.name}」执行完成：${okCount}/${res.results.length} 路 IP 成功`,
+        t(
+          `技能「${skill.name}」执行完成：${okCount}/${res.results.length} 路 IP 成功`,
+          `Skill "${skill.name}" finished: ${okCount}/${res.results.length} IP route(s) succeeded`,
+        ),
         okCount > 0 ? 'success' : 'error',
       );
     } catch (err) {
-      ui.notify(`运行失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`运行失败：${errorMessage(err)}`, `Run failed: ${errorMessage(err)}`), 'error');
     } finally {
       setRunningSkillId(null);
     }
@@ -149,21 +154,21 @@ export default function AiHubView({
     try {
       const created = await api.makeSkillFromTask(taskId);
       await onRefresh();
-      ui.notify(`已存为可复用技能：${created.name}`, 'success');
+      ui.notify(t(`已存为可复用技能：${created.name}`, `Saved as reusable skill: ${created.name}`), 'success');
     } catch (err) {
-      ui.notify(`保存失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`保存失败：${errorMessage(err)}`, `Save failed: ${errorMessage(err)}`), 'error');
     }
   };
 
   const handleCreateSkill = async () => {
     if (!newSkillName.trim() || !newSkillUrl.trim()) {
-      ui.notify('请填写技能名称与目标网址', 'error');
+      ui.notify(t('请填写技能名称与目标网址', 'Enter a skill name and target URL'), 'error');
       return;
     }
     try {
       const created = await api.saveAiSkill({
         name: newSkillName.trim(),
-        description: newSkillDesc.trim() || '自定义多 IP 自动化技能',
+        description: newSkillDesc.trim() || t('自定义多 IP 自动化技能', 'Custom multi-IP automation skill'),
         defaultTargets: selectedTargets,
         steps: [
           { type: 'navigate', url: newSkillUrl.trim() },
@@ -175,9 +180,9 @@ export default function AiHubView({
       setNewSkillOpen(false);
       setNewSkillName('');
       setNewSkillDesc('');
-      ui.notify(`已创建技能：${created.name}`, 'success');
+      ui.notify(t(`已创建技能：${created.name}`, `Skill created: ${created.name}`), 'success');
     } catch (err) {
-      ui.notify(`创建失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`创建失败：${errorMessage(err)}`, `Create failed: ${errorMessage(err)}`), 'error');
     }
   };
 
@@ -202,7 +207,7 @@ export default function AiHubView({
       2,
     );
     await copyText(cfg);
-    ui.notify('已复制 MCP Server JSON 配置到剪贴板', 'success');
+    ui.notify(t('已复制 MCP Server JSON 配置到剪贴板', 'MCP Server JSON config copied to clipboard'), 'success');
   };
 
   const selectedSkill = aiSkills.find((s) => s.id === selectedSkillId) ?? aiSkills[0];
@@ -216,19 +221,24 @@ export default function AiHubView({
             <BotIcon size={18} />
           </div>
           <div>
-            <div className="aihub-brand-title">PrismX 棱镜 AI</div>
-            <div className="aihub-brand-sub">{countryGroups.length} 国家 · {snapshot.nodes.length} 节点</div>
+            <div className="aihub-brand-title">{t('PrismX 棱镜 AI', 'PrismX AI')}</div>
+            <div className="aihub-brand-sub">
+              {t(
+                `${countryGroups.length} 国家 · ${snapshot.nodes.length} 节点`,
+                `${countryGroups.length} countr${countryGroups.length === 1 ? 'y' : 'ies'} · ${snapshot.nodes.length} node(s)`,
+              )}
+            </div>
           </div>
         </div>
 
-        <nav className="aihub-nav" aria-label="AI 工作台导航">
+        <nav className="aihub-nav" aria-label={t('AI 工作台导航', 'AI workbench navigation')}>
           <button
             type="button"
             className={`aihub-nav-item${section === 'home' ? ' is-active' : ''}`}
             onClick={() => setSection('home')}
           >
             <HomeIcon size={15} />
-            <span>概览 Home</span>
+            <span>{t('概览 Home', 'Overview')}</span>
           </button>
           <button
             type="button"
@@ -236,7 +246,7 @@ export default function AiHubView({
             onClick={() => setSection('skills')}
           >
             <SparkIcon size={15} />
-            <span>多 IP 技能 ({aiSkills.length})</span>
+            <span>{t(`多 IP 技能 (${aiSkills.length})`, `Multi-IP Skills (${aiSkills.length})`)}</span>
           </button>
           <button
             type="button"
@@ -244,7 +254,7 @@ export default function AiHubView({
             onClick={() => setSection('agents')}
           >
             <ZapIcon size={15} />
-            <span>已连接 Agent ({connectedAgents.length})</span>
+            <span>{t(`已连接 Agent (${connectedAgents.length})`, `Connected Agents (${connectedAgents.length})`)}</span>
           </button>
           <button
             type="button"
@@ -252,7 +262,7 @@ export default function AiHubView({
             onClick={() => setSection('history')}
           >
             <HistoryIcon size={15} />
-            <span>任务历史 ({aiTasks.length})</span>
+            <span>{t(`任务历史 (${aiTasks.length})`, `Task History (${aiTasks.length})`)}</span>
           </button>
           <button
             type="button"
@@ -260,7 +270,7 @@ export default function AiHubView({
             onClick={() => setSection('settings')}
           >
             <SettingsIcon size={15} />
-            <span>接口设置</span>
+            <span>{t('接口设置', 'API Settings')}</span>
           </button>
         </nav>
 
@@ -275,7 +285,7 @@ export default function AiHubView({
             }}
           >
             {agentStatus.paused ? <PlayIcon size={13} /> : <PauseIcon size={13} />}
-            <span>{agentStatus.paused ? '恢复 AI 控制' : '暂停 AI 控制'}</span>
+            <span>{agentStatus.paused ? t('恢复 AI 控制', 'Resume AI Control') : t('暂停 AI 控制', 'Pause AI Control')}</span>
           </button>
 
           <button
@@ -288,7 +298,7 @@ export default function AiHubView({
               <span className="aihub-mini-dot" style={{ background: '#0d9488' }} />
               <span className="aihub-mini-dot" style={{ background: '#d97706' }} />
             </span>
-            <span>{connectedAgents.length} 个 Agent 接口就绪</span>
+            <span>{t(`${connectedAgents.length} 个 Agent 接口就绪`, `${connectedAgents.length} Agent interface(s) ready`)}</span>
           </button>
 
           <button
@@ -297,7 +307,7 @@ export default function AiHubView({
             style={{ width: '100%' }}
             onClick={onBackToBrowser}
           >
-            返回网页视图
+            {t('返回网页视图', 'Back to Browser')}
           </button>
         </div>
       </aside>

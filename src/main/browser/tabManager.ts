@@ -13,12 +13,17 @@ import type {
 } from '../../shared/types';
 import { resolveTargetNode } from '../../shared/countryGroups';
 import { resolveLocaleForTarget, type CountryLocaleProfile } from '../../shared/countryLocale';
+import {
+  buildFingerprintInjectionScript,
+  deriveFingerprintProfile,
+} from '../../shared/fingerprintProfile';
 import { buildSearchUrl } from '../../shared/searchEngines';
 
 export const HOME_URL = 'about:home';
 export const HOME_TITLE = '新标签页';
 
 const DIRECT_NODE_ID = 'direct';
+const DEFAULT_ACCEPT_LANGUAGE = 'en-US,en;q=0.9';
 
 export interface TabsChangedPayload {
   tabs: BrowserTabState[];
@@ -32,6 +37,7 @@ export interface CreateTabOptions {
   incognito?: boolean;
   partition?: string;
   background?: boolean;
+  fingerprintProtection?: boolean;
 }
 
 export interface TabManagerCallbacks {
@@ -48,6 +54,10 @@ export interface DetachedTab {
   readonly view: WebContentsView;
   readonly ses: Session;
   readonly appliedPort: number | null;
+  readonly fingerprintScriptId?: string;
+  readonly fingerprintScriptRegistered?: boolean;
+  readonly userAgentOverridden?: boolean;
+  readonly defaultUserAgent?: string;
 }
 
 interface ManagedTab {
@@ -57,6 +67,10 @@ interface ManagedTab {
   appliedPort: number | null;
   consoleLogs: TabConsoleEntry[];
   disposeListeners: () => void;
+  fingerprintScriptId?: string;
+  fingerprintScriptRegistered?: boolean;
+  userAgentOverridden?: boolean;
+  defaultUserAgent?: string;
 }
 
 function splitHost(value: string): string {
@@ -169,6 +183,9 @@ export class TabManager {
     const nodeId = options.nodeId?.trim() || DIRECT_NODE_ID;
     const url = normalizeUrl(options.url ?? '', this.callbacks.getBrowserSettings?.());
     const ses = session.fromPartition(partition);
+    const fingerprintProtection =
+      options.fingerprintProtection ??
+      Boolean(this.callbacks.getBrowserSettings?.().fingerprintProtectionByDefault);
 
     this.bindDownloadsForSession(ses);
     this.bindLocaleHeadersForSession(ses);
@@ -201,6 +218,7 @@ export class TabManager {
       partition,
       incognito,
       zoomFactor: 1,
+      fingerprintProtection,
       createdAt: Date.now(),
     };
 
@@ -386,6 +404,19 @@ export class TabManager {
     if (reloadAfter && tab.state.url !== HOME_URL) {
       const wc = tab.view.webContents;
       if (!wc.isDestroyed()) wc.reload();
+    }
+  }
+
+  async setTabFingerprint(tabId: string, enabled: boolean, reloadAfter = false): Promise<void> {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return;
+
+    tab.state.fingerprintProtection = Boolean(enabled);
+    await this.applyLocaleEmulation(tab);
+    this.emitTabs();
+
+    if (reloadAfter && tab.state.url !== HOME_URL && !tab.view.webContents.isDestroyed()) {
+      tab.view.webContents.reload();
     }
   }
 
@@ -656,6 +687,10 @@ export class TabManager {
       view: tab.view,
       ses: tab.ses,
       appliedPort: tab.appliedPort,
+      fingerprintScriptId: tab.fingerprintScriptId,
+      fingerprintScriptRegistered: tab.fingerprintScriptRegistered,
+      userAgentOverridden: tab.userAgentOverridden,
+      defaultUserAgent: tab.defaultUserAgent,
     };
   }
 
@@ -669,6 +704,10 @@ export class TabManager {
       appliedPort: detached.appliedPort,
       consoleLogs: [],
       disposeListeners: () => {},
+      fingerprintScriptId: detached.fingerprintScriptId,
+      fingerprintScriptRegistered: detached.fingerprintScriptRegistered,
+      userAgentOverridden: detached.userAgentOverridden,
+      defaultUserAgent: detached.defaultUserAgent,
     };
     this.tabs.set(tab.state.id, tab);
     tab.disposeListeners = this.wireTabEvents(tab);
@@ -831,8 +870,13 @@ export class TabManager {
     await Promise.all([...this.tabs.values()].map((tab) => this.applyLocaleEmulation(tab)));
   }
 
-  private resolveTabLocale(nodeId: string): CountryLocaleProfile | null {
-    if (!this.callbacks.getBrowserSettings?.().alignLocaleWithExit) return null;
+  private resolveTabLocale(
+    nodeId: string,
+    forceForFingerprint = false,
+  ): CountryLocaleProfile | null {
+    if (!forceForFingerprint && !this.callbacks.getBrowserSettings?.().alignLocaleWithExit) {
+      return null;
+    }
     return resolveLocaleForTarget(this.getNodes(), nodeId);
   }
 
@@ -841,24 +885,44 @@ export class TabManager {
     this.localeBoundSessions.add(ses);
 
     ses.webRequest.onBeforeSendHeaders((details, callback) => {
-      let profile: CountryLocaleProfile | null = null;
-      for (const tab of this.tabs.values()) {
-        if (tab.ses === ses) {
-          profile = this.resolveTabLocale(tab.state.nodeId);
+      const passthrough = () => callback({ requestHeaders: details.requestHeaders });
+
+      let tab: ManagedTab | undefined;
+      for (const candidate of this.tabs.values()) {
+        if (candidate.ses === ses) {
+          tab = candidate;
           break;
         }
       }
-      if (!profile) {
-        callback({ requestHeaders: details.requestHeaders });
+      if (!tab) {
+        passthrough();
         return;
       }
+
+      const fpEnabled = Boolean(tab.state.fingerprintProtection);
+      const alignEnabled = Boolean(this.callbacks.getBrowserSettings?.().alignLocaleWithExit);
+      if (!fpEnabled && !alignEnabled) {
+        passthrough();
+        return;
+      }
+
+      const profile = this.resolveTabLocale(tab.state.nodeId, fpEnabled);
+      // Fingerprint protection always speaks a locale (matching the UA); alignment
+      // alone only rewrites headers when the exit node actually resolves.
+      const acceptLanguage =
+        profile?.acceptLanguage ?? (fpEnabled ? DEFAULT_ACCEPT_LANGUAGE : null);
+      if (!acceptLanguage) {
+        passthrough();
+        return;
+      }
+
       const nextHeaders: Record<string, string | string[]> = {};
       for (const [k, v] of Object.entries(details.requestHeaders)) {
         if (k.toLowerCase() !== 'accept-language') {
           nextHeaders[k] = v;
         }
       }
-      nextHeaders['Accept-Language'] = profile.acceptLanguage;
+      nextHeaders['Accept-Language'] = acceptLanguage;
       callback({ requestHeaders: nextHeaders });
     });
   }
@@ -867,17 +931,96 @@ export class TabManager {
     const wc = tab.view.webContents;
     if (wc.isDestroyed() || wc.isDevToolsOpened()) return;
 
-    const profile = this.resolveTabLocale(tab.state.nodeId);
+    const fpEnabled = Boolean(tab.state.fingerprintProtection);
+    const localeProfile = this.resolveTabLocale(tab.state.nodeId, fpEnabled);
+
     try {
-      if (profile) {
+      if (fpEnabled) {
+        const fp = deriveFingerprintProfile(tab.state.partition, localeProfile, process.platform);
+
+        if (!wc.debugger.isAttached()) {
+          wc.debugger.attach('1.3');
+        }
+        try {
+          await wc.debugger.sendCommand('Page.enable');
+        } catch {
+          // Page domain may already be enabled; that is not fatal.
+        }
+
+        if (tab.fingerprintScriptId) {
+          const previousId = tab.fingerprintScriptId;
+          tab.fingerprintScriptId = undefined;
+          tab.fingerprintScriptRegistered = false;
+          try {
+            await wc.debugger.sendCommand('Page.removeScriptToEvaluateOnNewDocument', {
+              identifier: previousId,
+            });
+          } catch {
+            // Script already gone (new document/renderer); nothing to remove.
+          }
+        }
+
+        const result = (await wc.debugger.sendCommand(
+          'Page.addScriptToEvaluateOnNewDocument',
+          { source: buildFingerprintInjectionScript(fp) },
+        )) as { identifier?: string } | undefined;
+        tab.fingerprintScriptId =
+          typeof result?.identifier === 'string' ? result.identifier : undefined;
+        tab.fingerprintScriptRegistered = Boolean(tab.fingerprintScriptId);
+
+        if (!tab.defaultUserAgent) {
+          tab.defaultUserAgent = wc.getUserAgent() || undefined;
+        }
+        await wc.debugger.sendCommand('Emulation.setUserAgentOverride', {
+          userAgent: fp.userAgent,
+          acceptLanguage: fp.acceptLanguage,
+          platform: fp.platform,
+        });
+        wc.setUserAgent(fp.userAgent);
+        tab.userAgentOverridden = true;
+
+        await wc.debugger.sendCommand('Emulation.setTimezoneOverride', {
+          timezoneId: fp.timezone ?? '',
+        });
+        await wc.debugger.sendCommand('Emulation.setLocaleOverride', { locale: fp.locale });
+        return;
+      }
+
+      if (tab.fingerprintScriptId) {
+        const previousId = tab.fingerprintScriptId;
+        tab.fingerprintScriptId = undefined;
+        tab.fingerprintScriptRegistered = false;
+        if (wc.debugger.isAttached()) {
+          try {
+            await wc.debugger.sendCommand('Page.removeScriptToEvaluateOnNewDocument', {
+              identifier: previousId,
+            });
+          } catch {
+            // Script already gone; the webContents UA is still restored below.
+          }
+        }
+      }
+
+      if (tab.userAgentOverridden) {
+        const defaultUserAgent = tab.defaultUserAgent || '';
+        wc.setUserAgent(defaultUserAgent);
+        tab.userAgentOverridden = false;
+        if (wc.debugger.isAttached()) {
+          await wc.debugger.sendCommand('Emulation.setUserAgentOverride', {
+            userAgent: defaultUserAgent,
+          });
+        }
+      }
+
+      if (localeProfile) {
         if (!wc.debugger.isAttached()) {
           wc.debugger.attach('1.3');
         }
         await wc.debugger.sendCommand('Emulation.setTimezoneOverride', {
-          timezoneId: profile.timezone,
+          timezoneId: localeProfile.timezone,
         });
         await wc.debugger.sendCommand('Emulation.setLocaleOverride', {
-          locale: profile.locale,
+          locale: localeProfile.locale,
         });
       } else if (wc.debugger.isAttached()) {
         await wc.debugger.sendCommand('Emulation.setTimezoneOverride', { timezoneId: '' });
@@ -885,7 +1028,8 @@ export class TabManager {
         wc.debugger.detach();
       }
     } catch {
-      // Debugger can fail if DevTools attaches concurrently or target closes mid-call.
+      // Debugger/emulation can fail if DevTools attaches concurrently or the
+      // target closes mid-call; never let that break tab lifecycle.
     }
   }
 
@@ -934,6 +1078,7 @@ export class TabManager {
         url: popupUrl,
         nodeId: tab.state.nodeId,
         incognito: Boolean(tab.state.incognito),
+        fingerprintProtection: tab.state.fingerprintProtection,
       });
       return { action: 'deny' };
     });

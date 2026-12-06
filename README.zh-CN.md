@@ -17,11 +17,11 @@
   <img src="https://img.shields.io/badge/内核-sing--box%20v1.14-6366F1?style=flat-square" alt="sing-box v1.14" />
   <img src="https://img.shields.io/badge/MCP-21%20个内置工具-10B981?style=flat-square" alt="MCP 21 Tools" />
   <img src="https://img.shields.io/badge/平台-Windows%20%7C%20macOS%20%7C%20Linux-0078D6?style=flat-square" alt="Windows | macOS | Linux" />
-  <a href="https://github.com/zzm1234560621-prog/multiroute-browser/stargazers">
-    <img src="https://img.shields.io/github/stars/zzm1234560621-prog/multiroute-browser?style=flat-square" alt="GitHub Stars" />
+  <a href="https://github.com/zzm1234560621-prog/PrismX/stargazers">
+    <img src="https://img.shields.io/github/stars/zzm1234560621-prog/PrismX?style=flat-square" alt="GitHub Stars" />
   </a>
-  <a href="https://github.com/zzm1234560621-prog/multiroute-browser/commits/main">
-    <img src="https://img.shields.io/github/last-commit/zzm1234560621-prog/multiroute-browser?style=flat-square" alt="Last Commit" />
+  <a href="https://github.com/zzm1234560621-prog/PrismX/commits/main">
+    <img src="https://img.shields.io/github/last-commit/zzm1234560621-prog/PrismX?style=flat-square" alt="Last Commit" />
   </a>
 </p>
 
@@ -52,15 +52,16 @@
 
 ### 1. 多 IP 隔离 Chromium 工作台
 - **每标签页独立 IP 与存储隔离**：每个标签页拥有独立的 Chromium `Session`（`persist:tab-*` 或无痕 `incognito-*`），各自绑定专属的 `127.0.0.1:<localPort>` `sing-box` `mixed` 入口（`21001+`），Cookie、LocalStorage 与缓存完全隔离。
-- **防泄漏默认开启**：启动强制注入 WebRTC `disable_non_proxied_udp`，网页 DNS 解析统一经由对应标签页代理出口远端解析。
-- **Edge / Chrome 级日常体验**：无边框窗口、浅色/深色主题、可隐藏的左右分屏、书签（`Ctrl+D` / `Ctrl+Shift+O`）、历史记录（`Ctrl+H`）、下载管理（`Ctrl+J`）、页内查找（`Ctrl+F`）、页面缩放（`50%–200%`）、全屏（`F11`）、整页截图（`Ctrl+Shift+S`）、打印（`Ctrl+P`）及分类清理数据（`Ctrl+Shift+Delete`）。
+- **防泄漏与指纹一致加固**：默认禁用非代理 UDP（WebRTC），支持**随出口国家自动对齐网页语言与时区**（`Accept-Language` / 时区），并可为高敏感标签页一键开启 **Canvas / WebGL / User-Agent / Platform 强防关联保护**。
+- **Edge / Chrome 级体验与中英双语**：无边框窗口（macOS 原生交通灯）、**一键切换简体中文 / English 界面**、浅色/深色主题、左右分屏、书签（`Ctrl+D` / `Ctrl+Shift+O`）、历史记录、下载管理、页内查找、页面缩放、全屏、截图、打印及数据清理。
 - **标签页跨窗口拖拽**：向上下左右拉出标签栏即可拆成独立窗口，拖回另一窗口顶部标签栏自动无缝合并。
 
 ### 2. Windows 本机软件精准 TUN 分流（`PrismXTUN`）
 - **`gvisor` 协议栈 + 系统代理冲突防护**：通过独立提权助手 `scripts/tun-helper.cjs` 启动 `sing-box` 原生 Windows TUN（`PrismXTUN`，默认 `gvisor` 栈、MTU `1500`，彻底规避 Windows 11 `system` 栈 TCP 死锁）。开启时自动检测第三方系统代理（如 `127.0.0.1:10808`），支持**一键临时关闭**并在关闭 TUN 或退出 PrismX 时自动还原。
 - **零误伤原则**：`route.final` 默认保持 `direct`，`dns.final` 默认为 `local-dns`，没有配置规则的任何本机软件**不会**被强行代理。
 - **同程序多开路径隔离（`process_path` 优先）**：自动扫描已安装及运行中的软件后，新规则优先按**完整可执行文件路径（`process_path`）**生成并排在 `process_name` 之前，确保不同目录安装的同名程序互相独立；同时自动豁免 `sing-box.exe`（浏览器内核）防回环。
-- **页内直测软件规则延迟与真实 IP**：在「软件分流」卡片内即可直接「全部测速」「测速已配置规则」或单行「测速」，实时看到当前生效节点延迟、出口 IP 与测速新鲜度。
+- **Clash API 实时流量与活跃连接监控**：双核均内置仅限本机回环访问的 `experimental.clash_api`，在「软件分流」和标签页抽屉实时展示上下行速率、累计流量、真实命中出站与直连泄露告警，并支持单条或批量断开连接。
+- **规则导入导出与仅 IPv4 DNS**：支持将软件分流规则导出/导入为 JSON（跨设备按节点名自动匹配），并支持 IPv4 节点专用的 `ipv4_only` DNS 策略开关。
 
 ### 3. 按国家自动最快与后台故障自愈（`CountryHealthMonitor`）
 - **国家自动最快（`country:<CODE>`）**：节点按国家/地区自动归类（日本、美国、新加坡、香港、马来西亚、德国等），标签页或软件规则选定 `日本 (最快)` 即动态指向当前延迟最低的健康节点。
@@ -74,7 +75,7 @@
 
 ### 5. Chrome 扩展插件支持与全能代理导入
 - **Chrome 扩展（`.zip` / `.crx` / 解压目录）**：支持拖放或导入 `.zip`、`.crx`（CRX2 / CRX3）及解压目录，内置 Zip-Slip 路径安全校验与 `_locales` 多语言清单解析，工具栏显示扩展图标并支持独立弹窗与选项页。
-- **全格式导入**：支持单条 **SOCKS5 / HTTP / HTTPS**、批量 `ip:port(:user:pass)`、**Clash / Mihomo YAML**（`proxies:`）、**WireGuard `.conf`**、`vmess://`、`vless://`（含 Reality）、`trojan://`、`ss://`、`hysteria2://`、Base64 订阅及 JSON 配置。
+- **订阅定时自动刷新与变更提示**：支持按小时/天（`1 / 6 / 12 / 24 小时`）后台自动刷新或一键「全部刷新」，在状态提示和订阅列表实时显示 `+新增 / -移除` 节点数。
 
 ---
 
@@ -164,7 +165,7 @@ npm.cmd start
   "mcpServers": {
     "prismx": {
       "command": "node",
-      "args": ["C:/path/to/multiroute-browser/dist/mcp/server.cjs"]
+      "args": ["C:/path/to/PrismX/dist/mcp/server.cjs"]
     }
   }
 }
@@ -227,7 +228,7 @@ Invoke-RestMethod -Uri "http://127.0.0.1:19222/api/v1/tabs/$($tab.tab.id)/snapsh
 ## 📁 项目结构
 
 ```text
-multiroute-browser/
+PrismX/
 ├── docs/assets/
 │   └── prismx-logo.svg              # PrismX 几何视觉标识 SVG
 ├── scripts/
@@ -265,8 +266,9 @@ multiroute-browser/
 
 - [x] GitHub Actions Windows / macOS / Linux 三端自动化构建 CI（`.github/workflows/build.yml`）
 - [x] macOS & Linux 平台 TUN、进程扫描与提权守护适配（`utun`、`prismx0`、`.app` / `/proc`）
-- [ ] 可选按出口国家自动对齐的时区 / 语言 / 指纹隔离预设
-- [ ] 接入 `sing-box` Clash API 实时展示每条分流规则流量统计
+- [x] 可选按出口国家自动对齐的时区 / 语言 / Canvas / WebGL / UA 防关联保护
+- [x] 接入 `sing-box` Clash API 实时展示每条分流规则与标签页流量/活跃连接
+- [x] 订阅定时自动刷新、软件分流规则导入导出与中英双语界面
 
 ---
 

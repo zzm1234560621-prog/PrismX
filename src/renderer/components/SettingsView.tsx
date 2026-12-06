@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
-import type { AppStateSnapshot, LogEntry, SearchEngineId } from '../../shared/types';
+import type { AppStateSnapshot, LogEntry, SearchEngineId, UiLanguage } from '../../shared/types';
 import { SEARCH_ENGINE_PRESETS } from '../../shared/searchEngines';
 import { api } from '../lib/api';
 import { errorMessage } from '../lib/format';
 import { FolderIcon, ReloadIcon, ServerIcon, TerminalIcon, ZapIcon } from '../lib/Icons';
+import { useI18n } from '../lib/i18n';
 import { useUi } from '../lib/ui';
 import LogsView from './LogsView';
 import NodesView from './NodesView';
@@ -30,6 +31,7 @@ export default function SettingsView({
   onOpenTabWithNode,
 }: SettingsViewProps) {
   const ui = useUi();
+  const { t, lang, setLang } = useI18n();
   const [restarting, setRestarting] = useState(false);
   const { coreStatus, nodes, subscriptions, browserSettings } = snapshot;
   const [customUrlDraft, setCustomUrlDraft] = useState(browserSettings?.customSearchUrl ?? '');
@@ -38,28 +40,79 @@ export default function SettingsView({
     setCustomUrlDraft(browserSettings?.customSearchUrl ?? '');
   }, [browserSettings?.customSearchUrl]);
 
+  const engineLabel = (engine: SearchEngineId): string => {
+    switch (engine) {
+      case 'bing':
+        return t('Bing（必应）', 'Bing');
+      case 'google':
+        return t('Google（Chrome 默认）', 'Google (Chrome default)');
+      case 'duckduckgo':
+        return 'DuckDuckGo';
+      case 'baidu':
+        return t('百度', 'Baidu');
+      case 'custom':
+        return t('自定义搜索引擎', 'Custom search engine');
+      default:
+        return String(engine);
+    }
+  };
+
+  const handleLanguageChange = async (next: UiLanguage) => {
+    setLang(next);
+    try {
+      await api.updateBrowserSettings({ uiLanguage: next });
+      await onRefresh();
+      ui.notify(
+        next === 'en-US'
+          ? 'Interface language switched to English · 界面语言已切换为英文'
+          : '界面语言已切换为简体中文 · Interface language switched to Simplified Chinese',
+        'success',
+      );
+    } catch (err) {
+      ui.notify(
+        next === 'en-US'
+          ? `Failed to save language setting: ${errorMessage(err)} · 保存语言设置失败`
+          : `保存语言设置失败：${errorMessage(err)} · Failed to save language setting`,
+        'error',
+      );
+    }
+  };
+
   const handleEngineChange = async (engine: SearchEngineId) => {
     try {
       await api.updateBrowserSettings({ searchEngine: engine });
       await onRefresh();
-      ui.notify(`默认搜索引擎已切换为：${SEARCH_ENGINE_PRESETS[engine].label}`, 'success');
+      const label = engineLabel(engine);
+      ui.notify(
+        t(`默认搜索引擎已切换为：${label}`, `Default search engine switched to: ${label}`),
+        'success',
+      );
     } catch (err) {
-      ui.notify(`保存搜索引擎失败：${errorMessage(err)}`, 'error');
+      ui.notify(
+        t(`保存搜索引擎失败：${errorMessage(err)}`, `Failed to save search engine: ${errorMessage(err)}`),
+        'error',
+      );
     }
   };
 
   const handleSaveCustomUrl = async () => {
     const trimmed = customUrlDraft.trim();
     if (!/^https?:\/\/.+/i.test(trimmed)) {
-      ui.notify('请输入以 http:// 或 https:// 开头的搜索模板（可用 %s 代表关键词）', 'error');
+      ui.notify(
+        t(
+          '请输入以 http:// 或 https:// 开头的搜索模板（可用 %s 代表关键词）',
+          'Enter a search template starting with http:// or https:// (%s represents the query)',
+        ),
+        'error',
+      );
       return;
     }
     try {
       await api.updateBrowserSettings({ searchEngine: 'custom', customSearchUrl: trimmed });
       await onRefresh();
-      ui.notify('自定义搜索引擎已保存', 'success');
+      ui.notify(t('自定义搜索引擎已保存', 'Custom search engine saved'), 'success');
     } catch (err) {
-      ui.notify(`保存失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`保存失败：${errorMessage(err)}`, `Save failed: ${errorMessage(err)}`), 'error');
     }
   };
 
@@ -69,9 +122,9 @@ export default function SettingsView({
     try {
       await api.restartBrowserCore();
       await onRefresh();
-      ui.notify('浏览器代理内核已重启', 'success');
+      ui.notify(t('浏览器代理内核已重启', 'Browser proxy core restarted'), 'success');
     } catch (err) {
-      ui.notify(`重启内核失败：${errorMessage(err)}`, 'error');
+      ui.notify(t(`重启内核失败：${errorMessage(err)}`, `Failed to restart core: ${errorMessage(err)}`), 'error');
     } finally {
       setRestarting(false);
     }
@@ -81,11 +134,16 @@ export default function SettingsView({
     <div className="view">
       <header className="view-header">
         <div>
-          <h1>代理与系统设置</h1>
-          <p>管理代理节点、订阅链接、sing-box 内核状态与运行日志。</p>
+          <h1>{t('代理与系统设置', 'Proxy & System Settings')}</h1>
+          <p>
+            {t(
+              '管理代理节点、订阅链接、sing-box 内核状态与运行日志。',
+              'Manage proxy nodes, subscription links, sing-box core status and runtime logs.',
+            )}
+          </p>
         </div>
 
-        <div className="seg-tabs" role="tablist" aria-label="设置分类">
+        <div className="seg-tabs" role="tablist" aria-label={t('设置分类', 'Settings categories')}>
           <button
             type="button"
             role="tab"
@@ -93,7 +151,7 @@ export default function SettingsView({
             className={`seg-tab${activeTab === 'nodes' ? ' is-active' : ''}`}
             onClick={() => onTabChange('nodes')}
           >
-            <ServerIcon size={14} /> 代理节点 ({nodes.length})
+            <ServerIcon size={14} /> {t('代理节点', 'Proxy Nodes')} ({nodes.length})
           </button>
           <button
             type="button"
@@ -102,7 +160,7 @@ export default function SettingsView({
             className={`seg-tab${activeTab === 'subs' ? ' is-active' : ''}`}
             onClick={() => onTabChange('subs')}
           >
-            <FolderIcon size={14} /> 订阅管理 ({subscriptions.length})
+            <FolderIcon size={14} /> {t('订阅管理', 'Subscriptions')} ({subscriptions.length})
           </button>
           <button
             type="button"
@@ -111,7 +169,7 @@ export default function SettingsView({
             className={`seg-tab${activeTab === 'core' ? ' is-active' : ''}`}
             onClick={() => onTabChange('core')}
           >
-            <TerminalIcon size={14} /> 通用与内核
+            <TerminalIcon size={14} /> {t('通用与内核', 'General & Core')}
           </button>
         </div>
       </header>
@@ -121,23 +179,44 @@ export default function SettingsView({
           <section className="card">
             <div className="card-head">
               <div>
-                <h2>浏览器与默认搜索引擎</h2>
-                <p className="card-sub">设置地址栏与新标签页搜索框的默认搜索引擎，切换后立即生效。</p>
+                <h2>{t('浏览器与默认搜索引擎', 'Browser & Default Search Engine')}</h2>
+                <p className="card-sub">
+                  {t(
+                    '设置地址栏与新标签页搜索框的默认搜索引擎，切换后立即生效。',
+                    'Choose the default search engine for the address bar and new-tab search box. Changes take effect immediately.',
+                  )}
+                </p>
               </div>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>默认搜索引擎：</span>
+                <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>
+                  {t('界面语言：', 'UI Language:')}
+                </span>
+                <select
+                  className="select"
+                  value={lang}
+                  onChange={(e) => void handleLanguageChange(e.target.value as UiLanguage)}
+                >
+                  <option value="zh-CN">简体中文</option>
+                  <option value="en-US">English</option>
+                </select>
+              </label>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>
+                  {t('默认搜索引擎：', 'Default search engine:')}
+                </span>
                 <select
                   className="select"
                   value={browserSettings?.searchEngine ?? 'bing'}
                   onChange={(e) => void handleEngineChange(e.target.value as SearchEngineId)}
                 >
-                  <option value="bing">{SEARCH_ENGINE_PRESETS.bing.label}</option>
-                  <option value="google">{SEARCH_ENGINE_PRESETS.google.label}</option>
-                  <option value="duckduckgo">{SEARCH_ENGINE_PRESETS.duckduckgo.label}</option>
-                  <option value="baidu">{SEARCH_ENGINE_PRESETS.baidu.label}</option>
-                  <option value="custom">{SEARCH_ENGINE_PRESETS.custom.label}</option>
+                  <option value="bing">{engineLabel('bing')}</option>
+                  <option value="google">{engineLabel('google')}</option>
+                  <option value="duckduckgo">{engineLabel('duckduckgo')}</option>
+                  <option value="baidu">{engineLabel('baidu')}</option>
+                  <option value="custom">{engineLabel('custom')}</option>
                 </select>
               </label>
 
@@ -155,7 +234,7 @@ export default function SettingsView({
                     className="btn btn-sm btn-primary"
                     onClick={() => void handleSaveCustomUrl()}
                   >
-                    保存模板
+                    {t('保存模板', 'Save Template')}
                   </button>
                 </div>
               ) : null}
@@ -171,7 +250,31 @@ export default function SettingsView({
                       .then(onRefresh)
                   }
                 />
-                <span>随出口国家自动对齐网页语言与时区（Accept-Language / Timezone）</span>
+                <span>
+                  {t(
+                    '随出口国家自动对齐网页语言与时区（Accept-Language / Timezone）',
+                    'Align page language and timezone with the exit country (Accept-Language / Timezone)',
+                  )}
+                </span>
+              </label>
+            </div>
+            <div style={{ marginTop: 8 }}>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  checked={Boolean(browserSettings?.fingerprintProtectionByDefault)}
+                  onChange={(e) =>
+                    void api
+                      .updateBrowserSettings({ fingerprintProtectionByDefault: e.target.checked })
+                      .then(onRefresh)
+                  }
+                />
+                <span>
+                  {t(
+                    '新标签页默认启用强防关联指纹保护（Canvas / WebGL / UA 一致性）',
+                    'Enable strong anti-correlation fingerprint protection by default in new tabs (Canvas / WebGL / UA consistency)',
+                  )}
+                </span>
               </label>
             </div>
           </section>
@@ -179,8 +282,13 @@ export default function SettingsView({
           <section className="card">
             <div className="card-head">
               <div>
-                <h2>sing-box 运行内核</h2>
-                <p className="card-sub">本地浏览器多端口代理与 TUN 软件分流均由 sing-box 内核驱动。</p>
+                <h2>{t('sing-box 运行内核', 'sing-box Runtime Core')}</h2>
+                <p className="card-sub">
+                  {t(
+                    '本地浏览器多端口代理与 TUN 软件分流均由 sing-box 内核驱动。',
+                    'The local multi-port browser proxy and TUN per-app routing are both powered by the sing-box core.',
+                  )}
+                </p>
               </div>
               <button
                 type="button"
@@ -189,27 +297,44 @@ export default function SettingsView({
                 onClick={() => void handleRestartBrowserCore()}
               >
                 {restarting ? <span className="spinner spinner-xs" /> : <ReloadIcon size={13} />}
-                重启浏览器内核
+                {t('重启浏览器内核', 'Restart Browser Core')}
               </button>
             </div>
             <div className="hub-status-strip">
               <span className={`chip ${coreStatus.singboxAvailable ? 'chip-ok' : 'chip-bad'}`}>
                 <ZapIcon size={12} />
-                内核：{coreStatus.singboxAvailable ? `sing-box ${coreStatus.singboxVersion ?? ''}` : '未找到 sing-box 内核'}
+                {t('内核：', 'Core: ')}
+                {coreStatus.singboxAvailable
+                  ? `sing-box ${coreStatus.singboxVersion ?? ''}`
+                  : t('未找到 sing-box 内核', 'sing-box core not found')}
               </span>
               <span className={`chip ${coreStatus.browserCoreRunning ? 'chip-ok' : ''}`}>
-                浏览器内核：{coreStatus.browserCoreRunning ? '运行中' : '未运行'}
+                {t('浏览器内核：', 'Browser core: ')}
+                {coreStatus.browserCoreRunning ? t('运行中', 'Running') : t('未运行', 'Stopped')}
               </span>
               <span className={`chip ${coreStatus.tunRunning ? 'chip-ok' : ''}`}>
-                TUN 分流：{coreStatus.tunRunning ? (coreStatus.tunElevated ? '运行中（已提权）' : '运行中') : '未启动'}
+                {t('TUN 分流：', 'TUN routing: ')}
+                {coreStatus.tunRunning
+                  ? coreStatus.tunElevated
+                    ? t('运行中（已提权）', 'Running (elevated)')
+                    : t('运行中', 'Running')
+                  : t('未启动', 'Not started')}
               </span>
-              {coreStatus.isProcessAdmin ? <span className="chip chip-accent">当前以管理员运行</span> : null}
+              {coreStatus.isProcessAdmin ? (
+                <span className="chip chip-accent">{t('当前以管理员运行', 'Running as administrator')}</span>
+              ) : null}
             </div>
             {coreStatus.browserCoreError ? (
-              <div className="inline-alert error">{coreStatus.browserCoreError}</div>
+              <div className="inline-alert error">
+                {t('浏览器内核错误：', 'Browser core error: ')}
+                {coreStatus.browserCoreError}
+              </div>
             ) : null}
             {coreStatus.tunError ? (
-              <div className="inline-alert error">{coreStatus.tunError}</div>
+              <div className="inline-alert error">
+                {t('TUN 错误：', 'TUN error: ')}
+                {coreStatus.tunError}
+              </div>
             ) : null}
           </section>
 

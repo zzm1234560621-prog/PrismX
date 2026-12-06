@@ -17,11 +17,11 @@
   <img src="https://img.shields.io/badge/Core-sing--box%20v1.14-6366F1?style=flat-square" alt="sing-box v1.14" />
   <img src="https://img.shields.io/badge/MCP-21%20Tools-10B981?style=flat-square" alt="MCP 21 Tools" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6?style=flat-square" alt="Windows | macOS | Linux" />
-  <a href="https://github.com/zzm1234560621-prog/multiroute-browser/stargazers">
-    <img src="https://img.shields.io/github/stars/zzm1234560621-prog/multiroute-browser?style=flat-square" alt="GitHub Stars" />
+  <a href="https://github.com/zzm1234560621-prog/PrismX/stargazers">
+    <img src="https://img.shields.io/github/stars/zzm1234560621-prog/PrismX?style=flat-square" alt="GitHub Stars" />
   </a>
-  <a href="https://github.com/zzm1234560621-prog/multiroute-browser/commits/main">
-    <img src="https://img.shields.io/github/last-commit/zzm1234560621-prog/multiroute-browser?style=flat-square" alt="Last Commit" />
+  <a href="https://github.com/zzm1234560621-prog/PrismX/commits/main">
+    <img src="https://img.shields.io/github/last-commit/zzm1234560621-prog/PrismX?style=flat-square" alt="Last Commit" />
   </a>
 </p>
 
@@ -52,15 +52,16 @@ Traditional proxy clients force your entire operating system—or every browser 
 
 ### 1. Multi-IP Isolated Chromium Browser
 - **Strict Per-Tab Isolation**: Every tab runs in its own Chromium `Session` (`persist:tab-*` or `incognito-*`) pinned to a dedicated `127.0.0.1:<localPort>` `sing-box` `mixed` inbound (`21001+`). Cookies, cache, localStorage, and IP identities never leak across tabs.
-- **WebRTC & DNS Leak Hardening**: Enforces `disable_non_proxied_udp` at the Chromium CLI level and routes tab DNS resolution through each tab's assigned proxy outbound.
-- **Familiar Edge / Chrome Workflow**: Frameless window, `about:home` hub with quick-route cards, dark/light themes, split view, bookmarks (`Ctrl+D` / `Ctrl+Shift+O`), history (`Ctrl+H`), downloads (`Ctrl+J`), find-in-page (`Ctrl+F`), zoom (`50%–200%`), fullscreen (`F11`), screenshot capture (`Ctrl+Shift+S`), print (`Ctrl+P`), and selective data clearing (`Ctrl+Shift+Delete`).
+- **WebRTC, Fingerprint & DNS Leak Hardening**: Enforces `disable_non_proxied_udp`, routes tab DNS through each tab's proxy outbound, supports automatic **exit-country language & timezone alignment** (`Accept-Language`, `Intl` locale, CDP timezone), and provides optional **per-tab Canvas / WebGL / User-Agent / Platform anti-association protection**.
+- **Edge / Chrome Workflow & Bilingual UI**: Frameless window (Windows/Linux) or native traffic-light `hiddenInset` titlebar (macOS), **Chinese / English UI switcher**, `about:home` quick-route hub, light/dark themes, split view, bookmarks, history, downloads, find-in-page, zoom, fullscreen, screenshots, and printing.
 - **Natural Tab Tear-Off & Merging**: Drag any tab out past the strip to spawn an independent window, or drag a tab back onto another window's tab bar to merge it seamlessly.
 
 ### 2. Surgical Windows Per-App TUN Router (`PrismXTUN`)
 - **`gvisor` Stack + Auto System-Proxy Guard**: Runs an elevated Windows helper (`scripts/tun-helper.cjs`) spawning `sing-box` TUN (`PrismXTUN`, `gvisor` stack, MTU `1500`). Automatically detects active Windows Internet Settings proxies (e.g., third-party `127.0.0.1:10808`), lets you temporarily disable them in one click to avoid TUN bypass, and restores them automatically on stop or app exit.
 - **Zero Collateral Routing**: `route.final` is `direct` (unless customized) and `dns.final` is `local-dns` — applications without a matching rule continue using your normal local connection unaffected.
 - **Multi-Install Safe (`process_path` Priority)**: Rules created from the auto-scanned app list match by full executable path (`process_path`) before `process_name`, keeping two installations of the same binary (e.g., two Slack/Discord/Python builds) on independent routes, while built-in loop prevention keeps `sing-box.exe` (`browser-core`) traffic direct.
-- **Live Rule Speed Testing**: Test individual rules or all configured app rules directly inside the Software Routing view with real-time latency chips, exit IPs, and freshness timestamps.
+- **Live Clash API Traffic & Active Connections**: Both `browser-core` and `tun-core` expose authenticated loopback Clash API endpoints (`experimental.clash_api`) so you can inspect per-rule and per-tab real-time upload/download throughput, hit outbounds (catching any accidental direct leaks), and disconnect active connections.
+- **JSON Rule Import / Export & IPv4-Only DNS**: Export/import per-app routing rules across devices with node-name fallback, and toggle `ipv4_only` DNS strategy when using IPv4-only nodes.
 
 ### 3. Country Auto-Fastest Grouping & Self-Healing Failover
 - **Country Buckets (`country:<CODE>`)**: Nodes are automatically grouped by country/region (`JP`, `US`, `SG`, `HK`, `MY`, `DE`, etc.). Assigning `country:JP` to a tab or app automatically resolves to the lowest-latency healthy node in Japan.
@@ -74,7 +75,7 @@ Traditional proxy clients force your entire operating system—or every browser 
 
 ### 5. Chrome Extensions & Universal Node Importer
 - **`.zip` / `.crx` / Unpacked Extensions**: Drag-and-drop `.zip`, `.crx` (CRX2/CRX3), or unpacked extension folders with Zip-Slip path sanitization, `_locales` (`__MSG_*__`) manifest localization, toolbar action badges, floating popup windows, and options pages.
-- **Universal Parser**: Import single `SOCKS5 / HTTP / HTTPS`, bulk `ip:port` / `ip:port:user:pass`, **Clash / Mihomo YAML**, **WireGuard `.conf`**, `vmess://`, `vless://` (including Reality), `trojan://`, `ss://`, `hysteria2://`, Base64 subscriptions, and JSON configs.
+- **Scheduled Subscription Auto-Refresh**: Refresh individual or all subscriptions manually or automatically (`1h / 6h / 12h / 24h`), with node `+added / -removed` diff badges and toast alerts.
 
 ---
 
@@ -164,7 +165,7 @@ In **PrismX AI Mode -> Interface Settings**, click **Copy MCP JSON** to copy you
   "mcpServers": {
     "prismx": {
       "command": "node",
-      "args": ["C:/path/to/multiroute-browser/dist/mcp/server.cjs"]
+      "args": ["C:/path/to/PrismX/dist/mcp/server.cjs"]
     }
   }
 }
@@ -227,7 +228,7 @@ Connect Playwright, Puppeteer, or Chrome DevTools directly to `http://127.0.0.1:
 ## 📁 Project Structure
 
 ```text
-multiroute-browser/
+PrismX/
 ├── docs/assets/
 │   └── prismx-logo.svg              # PrismX geometric SVG logo
 ├── scripts/
@@ -265,8 +266,9 @@ multiroute-browser/
 
 - [x] GitHub Actions CI matrix across Windows, macOS & Linux (`.github/workflows/build.yml`)
 - [x] macOS & Linux TUN / helper parity (`utun`, `prismx0`, `.app` / `/proc` scanner, `osascript` / `pkexec` elevation)
-- [ ] Optional per-tab Canvas / Timezone / Language fingerprint presets aligned to exit country
-- [ ] Built-in traffic & per-rule bandwidth metrics from `sing-box` Clash API
+- [x] Opt-in per-tab Canvas / WebGL / UA / Timezone / Language fingerprint presets aligned to exit country
+- [x] Built-in live traffic, active connections & per-rule bandwidth metrics from `sing-box` Clash API
+- [x] Scheduled subscription auto-refresh, JSON app-rule import/export & Chinese/English UI switcher
 
 ---
 

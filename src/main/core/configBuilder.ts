@@ -5,7 +5,9 @@ import { resolveTargetNode } from '../../shared/countryGroups';
  * sing-box v1.14 configuration builder.
  *
  * Schema notes (v1.14):
- *  - DNS servers are typed objects: `{ tag, type: "local" }` / `{ tag, type: "udp", server, detour }`.
+ *  - DNS servers are typed objects: `{ tag, type: "local" }`, `{ tag, type: "https", server, detour }`
+ *    (DoH over TCP/443 so proxy nodes without UDP forwarding still resolve), and `{ tag, type: "fakeip", ... }`
+ *    to bypass Windows `svchost.exe` DNS cache poisoning in TUN mode.
  *    The legacy `address` field is gone and MUST NOT be emitted.
  *  - Inbound `sniff` fields are gone; sniffing is a `route.rules` action: `{ "action": "sniff" }`.
  *  - `route.default_domain_resolver` must point at a DNS server tag.
@@ -13,6 +15,9 @@ import { resolveTargetNode } from '../../shared/countryGroups';
  */
 
 export const LOCAL_DNS_TAG = 'local-dns';
+export const FAKEIP_DNS_TAG = 'fakeip-dns';
+export const FAKEIP_INET4_RANGE = '198.18.0.0/15';
+export const FAKEIP_INET6_RANGE = 'fc00::/18';
 export const DIRECT_OUTBOUND_TAG = 'direct';
 export const TUN_INBOUND_TAG = 'tun-in';
 export const TUN_INTERFACE_NAME = 'PrismXTUN';
@@ -40,7 +45,8 @@ export interface DnsServerConfig {
 }
 
 export interface DnsRuleConfig {
-  server: string;
+  server?: string;
+  action?: string;
   [key: string]: unknown;
 }
 
@@ -88,6 +94,21 @@ export interface RouteConfig {
   [key: string]: unknown;
 }
 
+/** Clash-compatible control API exposed by sing-box `experimental.clash_api`. */
+export interface SingboxClashApiOptions {
+  externalController: string;
+  secret?: string;
+}
+
+export interface SingboxClashApiConfig {
+  external_controller: string;
+  secret?: string;
+}
+
+export interface SingboxExperimentalConfig {
+  clash_api?: SingboxClashApiConfig;
+}
+
 export interface SingboxConfig {
   log: SingboxLogConfig;
   dns: DnsConfig;
@@ -95,6 +116,7 @@ export interface SingboxConfig {
   endpoints?: OutboundConfig[];
   outbounds: OutboundConfig[];
   route: RouteConfig;
+  experimental?: SingboxExperimentalConfig;
   [key: string]: unknown;
 }
 
@@ -164,21 +186,34 @@ interface EmittedRuleMatch {
   match: RouteRuleConfig;
 }
 
+export interface DedicatedAppDirPrefix {
+  /** Directory prefix including the trailing separator, e.g. `C:\Apps\Foo\` or `/Applications/Foo.app/`. */
+  prefix: string;
+  /** Original directory length, used for longest-prefix precedence. */
+  prefixLen: number;
+  /** Windows install dirs are matched case-insensitively by sing-box's `(?i)` regex. */
+  caseInsensitive: boolean;
+}
+
 /**
  * When a rule pins an app by its full `process_path` inside a dedicated install
  * folder or macOS `.app` bundle, match helper subprocesses inside that folder
  * too (e.g. Electron workers or `resources\bin\language_server.exe`), while
  * refusing shared system/temp/package-manager roots.
+ *
+ * Exported so the live connection matcher in `clashApiClient` can apply the
+ * exact same tier-1 precedence without duplicating the (subtle) directory rules.
  */
-function extractDedicatedAppDirRegex(exePath: string): { regex: string; prefixLen: number } | null {
+export function extractDedicatedAppDirPrefix(exePath: string): DedicatedAppDirPrefix | null {
+  if (!exePath) return null;
+
   if (/^[a-zA-Z]:[\\/]/.test(exePath)) {
     const normalized = exePath.replace(/\//g, '\\');
     const lastSep = normalized.lastIndexOf('\\');
     if (lastSep <= 2) return null;
     const dir = normalized.slice(0, lastSep).replace(/\\+$/, '');
     if (!dir || GENERIC_SHARED_DIRS_RE.test(dir)) return null;
-    const escapedPrefix = `${dir}\\`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return { regex: `(?i)^${escapedPrefix}`, prefixLen: dir.length };
+    return { prefix: `${dir}\\`, prefixLen: dir.length, caseInsensitive: true };
   }
 
   if (exePath.startsWith('/')) {
@@ -186,8 +221,7 @@ function extractDedicatedAppDirRegex(exePath: string): { regex: string; prefixLe
     const appIdx = normalized.toLowerCase().indexOf('.app/');
     if (appIdx > 0) {
       const bundleRoot = normalized.slice(0, appIdx + 4);
-      const escapedPrefix = `${bundleRoot}/`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      return { regex: `^${escapedPrefix}`, prefixLen: bundleRoot.length };
+      return { prefix: `${bundleRoot}/`, prefixLen: bundleRoot.length, caseInsensitive: false };
     }
     const lastSlash = normalized.lastIndexOf('/');
     if (lastSlash <= 0) return null;
@@ -196,8 +230,85 @@ function extractDedicatedAppDirRegex(exePath: string): { regex: string; prefixLe
     if (!/^\/(?:opt|usr\/lib|usr\/libexec|snap|home\/[^/]+\/(?:\.local\/share|Applications|opt)|Users\/[^/]+\/Applications)\/[^/]+/i.test(dir)) {
       return null;
     }
-    const escapedPrefix = `${dir}/`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return { regex: `^${escapedPrefix}`, prefixLen: dir.length };
+    return { prefix: `${dir}/`, prefixLen: dir.length, caseInsensitive: false };
+  }
+
+  return null;
+}
+
+function extractDedicatedAppDirRegex(exePath: string): { regex: string; prefixLen: number } | null {
+  const info = extractDedicatedAppDirPrefix(exePath);
+  if (!info) return null;
+  const escapedPrefix = info.prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return {
+    regex: info.caseInsensitive ? `(?i)^${escapedPrefix}` : `^${escapedPrefix}`,
+    prefixLen: info.prefixLen,
+  };
+}
+
+/** Helper subprocesses that belong to a well-known app (matched by `process_name`). */
+export function companionProcessNames(matchValue: string): string[] {
+  const lower = (matchValue ?? '').trim().toLowerCase();
+  if (!lower) return [];
+  return COMPANION_PROCESS_NAMES[lower] ?? [];
+}
+
+export interface RuleProcessMatch {
+  tier: 0 | 1 | 2;
+  prefixLen: number;
+}
+
+function processBasename(value: string): string {
+  const normalized = value.replace(/\\/g, '/');
+  const lastSlash = normalized.lastIndexOf('/');
+  return lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
+}
+
+/**
+ * Pure single-rule matcher that mirrors the emitted sing-box precedence:
+ *   tier 0: exact `process_path` (raw path plus the lower-case alias used for Windows)
+ *   tier 1: dedicated install-dir prefix from `process_path`
+ *   tier 2: `process_name` plus companion helper names (case-insensitive)
+ *
+ * Callers that evaluate a whole rule list must pick the best result with the same
+ * ordering as `buildTunConfig`: tier ascending, then tier-1 prefix length descending.
+ */
+export function matchRuleToProcess(
+  rule: AppRouteRule,
+  processPath: string,
+  processName: string
+): RuleProcessMatch | null {
+  if (!rule || rule.enabled === false) return null;
+  const raw = (rule.matchValue ?? '').trim();
+  if (!raw) return null;
+  const path = (processPath ?? '').trim();
+  const name = (processName ?? '').trim();
+
+  if (rule.matchType === 'process_name') {
+    const candidate = processBasename(name).toLowerCase();
+    if (!candidate) return null;
+    const values = new Set<string>([raw.toLowerCase()]);
+    for (const companion of companionProcessNames(raw)) {
+      values.add(companion.toLowerCase());
+    }
+    if (values.has(candidate)) return { tier: 2, prefixLen: 0 };
+    return null;
+  }
+
+  if (rule.matchType !== 'process_path') return null;
+
+  // Tier 0: the exact path values emitted by `buildRuleMatches`.
+  const isWinPath = /^[a-zA-Z]:[\\/]/.test(raw) || process.platform === 'win32';
+  const lowerRaw = raw.toLowerCase();
+  if (path === raw) return { tier: 0, prefixLen: raw.length };
+  if (isWinPath && lowerRaw !== raw && path === lowerRaw) return { tier: 0, prefixLen: raw.length };
+
+  // Tier 1: helper binaries inside the same dedicated install directory.
+  const dir = extractDedicatedAppDirPrefix(raw);
+  if (dir && path) {
+    const candidate = dir.caseInsensitive ? path.replace(/\//g, '\\').toLowerCase() : path;
+    const prefix = dir.caseInsensitive ? dir.prefix.toLowerCase() : dir.prefix;
+    if (candidate.startsWith(prefix)) return { tier: 1, prefixLen: dir.prefixLen };
   }
 
   return null;
@@ -207,7 +318,7 @@ function buildRuleMatches(rule: AppRouteRule): EmittedRuleMatch[] {
   const raw = (rule.matchValue ?? '').trim();
   if (rule.matchType === 'process_name') {
     const lower = raw.toLowerCase();
-    const companions = COMPANION_PROCESS_NAMES[lower] ?? [];
+    const companions = companionProcessNames(raw);
     const seen = new Set<string>();
     const values: string[] = [];
     for (const candidate of [raw, lower, ...companions]) {
@@ -237,11 +348,30 @@ function buildRuleMatches(rule: AppRouteRule): EmittedRuleMatch[] {
   return matches;
 }
 
+function buildExperimentalConfig(options?: {
+  clashApi?: SingboxClashApiOptions;
+}): Pick<SingboxConfig, 'experimental'> {
+  const externalController = options?.clashApi?.externalController?.trim();
+  if (!externalController) return {};
+  const secret = options?.clashApi?.secret;
+  return {
+    experimental: {
+      clash_api: {
+        external_controller: externalController,
+        ...(secret ? { secret } : {}),
+      },
+    },
+  };
+}
+
 /**
  * Browser-core config: one `mixed` inbound per node, each pinned to its own outbound.
  * Browsers point their per-profile proxy at 127.0.0.1:<localPort> to get a stable per-tab IP.
  */
-export function buildBrowserConfig(nodes: ProxyNode[]): SingboxConfig {
+export function buildBrowserConfig(
+  nodes: ProxyNode[],
+  options?: { clashApi?: SingboxClashApiOptions }
+): SingboxConfig {
   const safeNodes = Array.isArray(nodes) ? nodes : [];
 
   const inbounds: InboundConfig[] = safeNodes.map((node) => ({
@@ -262,6 +392,7 @@ export function buildBrowserConfig(nodes: ProxyNode[]): SingboxConfig {
   ];
 
   return {
+    ...buildExperimentalConfig(options),
     log: buildLogConfig(),
     dns: {
       servers: [{ tag: LOCAL_DNS_TAG, type: 'local' }],
@@ -287,7 +418,8 @@ export function buildTunConfig(
   nodes: ProxyNode[],
   rules: AppRouteRule[],
   tunSettings: TunSettings,
-  targetPlatform: NodeJS.Platform = process.platform
+  targetPlatform: NodeJS.Platform = process.platform,
+  options?: { clashApi?: SingboxClashApiOptions }
 ): SingboxConfig {
   const safeNodes = Array.isArray(nodes) ? nodes : [];
   const safeRules = Array.isArray(rules) ? rules : [];
@@ -393,13 +525,22 @@ export function buildTunConfig(
   });
 
   // --- dns -------------------------------------------------------------------
+  const ipv4OnlyDns = Boolean(tunSettings?.ipv4OnlyDns);
   const dnsServers: DnsServerConfig[] = [{ tag: LOCAL_DNS_TAG, type: 'local' }];
   for (const node of referenced) {
     dnsServers.push({
       tag: `dns-${node.id}`,
-      type: 'udp',
+      type: 'https',
       server: '1.1.1.1',
       detour: `out-${node.id}`,
+    });
+  }
+  if (referenced.length > 0) {
+    dnsServers.push({
+      tag: FAKEIP_DNS_TAG,
+      type: 'fakeip',
+      inet4_range: FAKEIP_INET4_RANGE,
+      ...(!ipv4OnlyDns ? { inet6_range: FAKEIP_INET6_RANGE } : {}),
     });
   }
 
@@ -407,6 +548,10 @@ export function buildTunConfig(
     // Prevent browser-core sing-box DNS queries from looping back through a proxy outbound
     { process_name: ['sing-box.exe', 'sing-box'], server: LOCAL_DNS_TAG },
   ];
+  if (ipv4OnlyDns) {
+    // Return empty NOERROR for AAAA queries so apps never stall dialing IPv6 on IPv4-only proxies
+    dnsRules.push({ query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' });
+  }
   for (const item of expandedRules) {
     if (item.targetId === DIRECT_OUTBOUND_TAG) {
       dnsRules.push({ ...item.match, server: LOCAL_DNS_TAG });
@@ -414,11 +559,23 @@ export function buildTunConfig(
       dnsRules.push({ ...item.match, server: `dns-${item.resolvedId}` });
     }
   }
+  if (referenced.length > 0) {
+    dnsRules.push({
+      domain_suffix: ['.local', '.lan', '.home.arpa', '.internal', '.localhost', '.ts.net'],
+      server: LOCAL_DNS_TAG,
+    });
+    // Catch system DNS resolvers (e.g. Windows svchost.exe) with FakeIP so poisoned
+    // ISP answers never reach proxy outbounds (`sing-box` maps FakeIPs back to domains).
+    dnsRules.push({
+      query_type: ipv4OnlyDns ? ['A'] : ['A', 'AAAA'],
+      server: FAKEIP_DNS_TAG,
+    });
+  }
 
   const dns: DnsConfig = {
     servers: dnsServers,
     rules: dnsRules,
-    ...(tunSettings?.ipv4OnlyDns ? { strategy: 'ipv4_only' } : {}),
+    ...(ipv4OnlyDns ? { strategy: 'ipv4_only' } : {}),
     final: defaultNode ? `dns-${defaultNode.id}` : LOCAL_DNS_TAG,
   };
 
@@ -442,6 +599,7 @@ export function buildTunConfig(
   }
 
   return {
+    ...buildExperimentalConfig(options),
     // The TUN log is written to disk by the elevated helper and every re-captured
     // connection used to emit several lines at `info` (a busy browser core can
     // produce tens of MB per hour), so keep the file at `warn`.

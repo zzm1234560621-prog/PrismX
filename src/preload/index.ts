@@ -12,6 +12,7 @@ import type {
   ElectronAPI,
   FindResultPayload,
   LogEntry,
+  SubscriptionRefreshNotice,
   TunSettings,
   ViewportBounds,
 } from '../shared/types';
@@ -47,6 +48,7 @@ const api: ElectronAPI = {
   cancelTestAll: () => ipcRenderer.invoke('nodes:cancelTestAll'),
   addSubscription: (name: string, url: string) => ipcRenderer.invoke('subs:add', name, url),
   refreshSubscription: (subId: string) => ipcRenderer.invoke('subs:refresh', subId),
+  refreshAllSubscriptions: () => ipcRenderer.invoke('subs:refreshAll'),
   deleteSubscription: (subId: string, deleteNodes?: boolean) =>
     ipcRenderer.invoke('subs:delete', subId, deleteNodes),
 
@@ -63,6 +65,8 @@ const api: ElectronAPI = {
   stopTab: (tabId: string) => ipcRenderer.invoke('tabs:stop', tabId),
   setTabNode: (tabId: string, nodeId: string, reloadAfter?: boolean) =>
     ipcRenderer.invoke('tabs:setNode', tabId, nodeId, reloadAfter),
+  setTabFingerprint: (tabId: string, enabled: boolean, reloadAfter?: boolean) =>
+    ipcRenderer.invoke('tabs:setFingerprint', tabId, enabled, reloadAfter),
   clearTabData: (tabId: string) => ipcRenderer.invoke('tabs:clearData', tabId),
   openTabDevTools: (tabId: string) => ipcRenderer.invoke('tabs:openDevTools', tabId),
   setTabZoom: (tabId: string, zoomFactor: number) => ipcRenderer.invoke('tabs:setZoom', tabId, zoomFactor),
@@ -136,6 +140,11 @@ const api: ElectronAPI = {
   addAppRule: (rule: Omit<AppRouteRule, 'id'>) => ipcRenderer.invoke('apps:addRule', rule),
   updateAppRule: (rule: AppRouteRule) => ipcRenderer.invoke('apps:updateRule', rule),
   deleteAppRule: (ruleId: string) => ipcRenderer.invoke('apps:deleteRule', ruleId),
+  exportAppRules: () => ipcRenderer.invoke('apps:exportRules'),
+  importAppRules: (mode?: 'merge' | 'replace') => ipcRenderer.invoke('apps:importRules', mode),
+  getTrafficSnapshot: () => ipcRenderer.invoke('traffic:getSnapshot'),
+  closeTrafficConnection: (source: 'browser' | 'tun', connId?: string) =>
+    ipcRenderer.invoke('traffic:closeConnection', source, connId),
   updateTunSettings: (settings: Partial<TunSettings>) => ipcRenderer.invoke('tun:updateSettings', settings),
   updateBrowserSettings: (settings: Partial<BrowserSettings>) => ipcRenderer.invoke('browser:updateSettings', settings),
   startTun: () => ipcRenderer.invoke('tun:start'),
@@ -168,6 +177,8 @@ const api: ElectronAPI = {
     subscribe('events:agentLogAppended', cb),
   onTabDropHighlight: (cb: (highlighted: boolean) => void) =>
     subscribe('events:tabDropHighlight', cb),
+  onSubscriptionRefreshed: (cb: (notice: SubscriptionRefreshNotice) => void) =>
+    subscribe('events:subscriptionRefreshed', cb),
 };
 
 contextBridge.exposeInMainWorld('api', api);

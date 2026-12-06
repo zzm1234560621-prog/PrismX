@@ -25,6 +25,7 @@ import SettingsView from './components/SettingsView';
 import type { SettingsTab } from './components/SettingsView';
 import { api, DIRECT_NODE_ID, HOME_TITLE, HOME_URL, hasApi } from './lib/api';
 import { errorMessage, formatLatency, nodeAccent, truncate } from './lib/format';
+import { useI18n } from './lib/i18n';
 import {
   AlertIcon,
   ArrowLeftIcon,
@@ -93,6 +94,7 @@ function TabFavicon({ tab }: { tab: BrowserTabState }) {
 }
 
 export default function App() {
+  const { lang, setLang, t, countryName } = useI18n();
   const [snapshot, setSnapshot] = useState<AppStateSnapshot | null>(null);
   const [tabs, setTabs] = useState<BrowserTabState[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
@@ -185,7 +187,7 @@ export default function App() {
 
   const loadAll = useCallback(async () => {
     if (!hasApi()) {
-      setLoadError('未检测到 Electron window.api，请使用 npm.cmd start 启动。');
+      setLoadError(t('未检测到 Electron window.api，请使用 npm.cmd start 启动。', 'Electron window.api was not detected. Please launch via npm.cmd start.'));
       return;
     }
     try {
@@ -198,6 +200,9 @@ export default function App() {
         api.windowIsMaximized().catch(() => false),
       ]);
       setSnapshot(state);
+      if (state.browserSettings?.uiLanguage) {
+        setLang(state.browserSettings.uiLanguage);
+      }
       setTabs(tabsPayload.tabs);
       setActiveTabId(tabsPayload.activeTabId);
       setSplitTabId(tabsPayload.splitTabId);
@@ -235,7 +240,12 @@ export default function App() {
       setActiveTabId(payload.activeTabId);
       setSplitTabId(payload.splitTabId);
     });
-    const offState = api.onStateUpdated((next) => setSnapshot(next));
+    const offState = api.onStateUpdated((next) => {
+      setSnapshot(next);
+      if (next.browserSettings?.uiLanguage) {
+        setLang(next.browserSettings.uiLanguage);
+      }
+    });
     const offLogs = api.onLogAppended((entry) => {
       setLogs((prev) => [...prev.slice(-(MAX_LOGS - 1)), entry]);
     });
@@ -248,6 +258,29 @@ export default function App() {
     const offDownloads = api.onDownloadsUpdated((items) => setDownloads(items));
     const offFind = api.onFindResult((res) => setFindResult(res));
     const offMax = api.onWindowMaximized((max) => setIsMaximized(max));
+    const offSubRefreshed = api.onSubscriptionRefreshed?.((notice) => {
+      void api.getState().then(setSnapshot).catch(() => {});
+      if (notice.error) {
+        notify(
+          notice.auto
+            ? t(`订阅自动刷新失败 (${notice.subName})：${notice.error}`, `Subscription auto-refresh failed (${notice.subName}): ${notice.error}`)
+            : t(`订阅刷新失败 (${notice.subName})：${notice.error}`, `Subscription refresh failed (${notice.subName}): ${notice.error}`),
+          'error',
+        );
+      } else if (notice.auto) {
+        const diffText =
+          notice.added > 0 || notice.removed > 0
+            ? t(`（+${notice.added} 新增，-${notice.removed} 移除）`, ` (+${notice.added} added, -${notice.removed} removed)`)
+            : t('（节点无变化）', ' (no changes)');
+        notify(
+          t(
+            `订阅「${notice.subName}」已自动更新 · 共 ${notice.total} 个节点${diffText}`,
+            `Subscription "${notice.subName}" auto-updated · ${notice.total} nodes${diffText}`
+          ),
+          'info',
+        );
+      }
+    });
     return () => {
       offTabs();
       offState();
@@ -257,8 +290,9 @@ export default function App() {
       offDownloads();
       offFind();
       offMax();
+      offSubRefreshed?.();
     };
-  }, []);
+  }, [notify]);
 
   const overlayOpen = overlays.length > 0;
   useEffect(() => {
@@ -320,37 +354,40 @@ export default function App() {
   );
 
   const activeRoutePillText = useMemo(() => {
-    if (!activeTab || activeTab.nodeId === DIRECT_NODE_ID) return '直连';
+    if (!activeTab || activeTab.nodeId === DIRECT_NODE_ID) return t('直连', 'Direct');
     const cCode = extractCountryCode(activeTab.nodeId);
     if (cCode) {
       const info = getCountryInfoByCode(cCode);
       const lat =
         activeResolvedNode && !activeResolvedNode.testError && typeof activeResolvedNode.latencyMs === 'number'
-          ? ` ${formatLatency(activeResolvedNode.latencyMs)}`
+          ? ` ${formatLatency(activeResolvedNode.latencyMs, lang)}`
           : '';
-      return `${info.code} ${info.name}${lat}`;
+      return `${info.code} ${countryName(info.code, info.name)}${lat}`;
     }
-    return truncate(activeResolvedNode?.name ?? '节点失效', 14);
-  }, [activeResolvedNode, activeTab]);
+    return truncate(activeResolvedNode?.name ?? t('节点失效', 'Missing'), 14);
+  }, [activeResolvedNode, activeTab, countryName, lang, t]);
 
   const activeRouteHoverTitle = useMemo(() => {
     if (!activeTab || activeTab.nodeId === DIRECT_NODE_ID) {
-      return '当前出口：直连 (本机 IP) — 点击切换或测速';
+      return t('当前出口：直连 (本机 IP) — 点击切换或测速', 'Exit: Direct (Local IP) — Click to switch or test');
     }
     if (!activeResolvedNode) {
-      return '当前绑定节点已失效，请重新选择';
+      return t('当前绑定节点已失效，请重新选择', 'Bound node is missing, please choose another');
     }
-    const parts = [`节点: ${activeResolvedNode.name}`];
+    const parts = [t(`节点: ${activeResolvedNode.name}`, `Node: ${activeResolvedNode.name}`)];
     if (typeof activeResolvedNode.latencyMs === 'number') {
-      parts.push(`延迟: ${formatLatency(activeResolvedNode.latencyMs)}`);
+      parts.push(t(`延迟: ${formatLatency(activeResolvedNode.latencyMs, lang)}`, `Latency: ${formatLatency(activeResolvedNode.latencyMs, lang)}`));
     }
     parts.push(
       activeResolvedNode.exitIp
-        ? `出口 IP: ${activeResolvedNode.exitIp}${activeResolvedNode.exitLocation ? ` (${activeResolvedNode.exitLocation})` : ''}`
-        : '出口 IP: 正在查询或点击探测',
+        ? t(
+            `出口 IP: ${activeResolvedNode.exitIp}${activeResolvedNode.exitLocation ? ` (${activeResolvedNode.exitLocation})` : ''}`,
+            `Exit IP: ${activeResolvedNode.exitIp}${activeResolvedNode.exitLocation ? ` (${activeResolvedNode.exitLocation})` : ''}`
+          )
+        : t('出口 IP: 正在查询或点击探测', 'Exit IP: probing or click to check'),
     );
     return parts.join(' | ');
-  }, [activeResolvedNode, activeTab]);
+  }, [activeResolvedNode, activeTab, lang, t]);
 
   const createTab = useCallback(
     async (nodeId?: string, url?: string, incognito?: boolean) => {
@@ -363,10 +400,10 @@ export default function App() {
         setView('browser');
         await refreshTabs();
       } catch (err) {
-        notify(`新建标签页失败：${errorMessage(err)}`, 'error');
+        notify(t(`新建标签页失败：${errorMessage(err)}`, `Failed to create tab: ${errorMessage(err)}`), 'error');
       }
     },
-    [notify, refreshTabs],
+    [notify, refreshTabs, t],
   );
 
   const closeTab = useCallback(
@@ -423,22 +460,22 @@ export default function App() {
 
   const toggleBookmark = useCallback(async () => {
     if (!activeTab || activeTab.url === HOME_URL) {
-      notify('新标签页无需加入收藏夹', 'info');
+      notify(t('新标签页无需加入收藏夹', 'Start page does not need to be bookmarked'), 'info');
       return;
     }
     try {
       if (isBookmarked) {
         await api.removeBookmark(activeTab.url);
-        notify('已移出收藏夹', 'info');
+        notify(t('已移出收藏夹', 'Removed from bookmarks'), 'info');
       } else {
         await api.addBookmark(activeTab.title || activeTab.url, activeTab.url);
-        notify('已添加到收藏夹', 'success');
+        notify(t('已添加到收藏夹', 'Added to bookmarks'), 'success');
       }
       await refreshState();
     } catch (err) {
-      notify(`收藏操作失败：${errorMessage(err)}`, 'error');
+      notify(t(`收藏操作失败：${errorMessage(err)}`, `Bookmark action failed: ${errorMessage(err)}`), 'error');
     }
-  }, [activeTab, isBookmarked, notify, refreshState]);
+  }, [activeTab, isBookmarked, notify, refreshState, t]);
 
   const toggleSplitView = useCallback(async () => {
     setView('browser');
@@ -471,41 +508,42 @@ export default function App() {
 
   const handleCaptureScreenshot = useCallback(async () => {
     if (!activeTab || activeTab.url === HOME_URL) {
-      notify('请先打开网页再进行截图', 'info');
+      notify(t('请先打开网页再进行截图', 'Open a webpage before capturing a screenshot'), 'info');
       return;
     }
     try {
       const res = await api.captureTabScreenshot(activeTab.id);
       if (res.savedPath) {
-        notify(`截图已复制并保存到：${res.savedPath}`, 'success');
+        notify(t(`截图已复制并保存到：${res.savedPath}`, `Screenshot copied and saved to: ${res.savedPath}`), 'success');
       } else if (res.copied) {
-        notify('网页截图已复制到剪贴板', 'success');
+        notify(t('网页截图已复制到剪贴板', 'Screenshot copied to clipboard'), 'success');
       }
     } catch (err) {
-      notify(`截图失败：${errorMessage(err)}`, 'error');
+      notify(t(`截图失败：${errorMessage(err)}`, `Screenshot failed: ${errorMessage(err)}`), 'error');
     }
-  }, [activeTab, notify]);
+  }, [activeTab, notify, t]);
 
   const handlePrint = useCallback(async () => {
     if (!activeTab || activeTab.url === HOME_URL) {
-      notify('请先打开网页再打印', 'info');
+      notify(t('请先打开网页再打印', 'Open a webpage before printing'), 'info');
       return;
     }
     try {
       await api.printTab(activeTab.id);
     } catch (err) {
-      notify(`打印失败：${errorMessage(err)}`, 'error');
+      notify(t(`打印失败：${errorMessage(err)}`, `Print failed: ${errorMessage(err)}`), 'error');
     }
-  }, [activeTab, notify]);
+  }, [activeTab, notify, t]);
 
   const handleTranslatePage = useCallback(async () => {
     if (!activeTab || activeTab.url === HOME_URL) {
-      notify('请先打开需要翻译的网页', 'info');
+      notify(t('请先打开需要翻译的网页', 'Open a webpage to translate'), 'info');
       return;
     }
-    const targetUrl = `https://translate.google.com/translate?sl=auto&tl=zh-CN&u=${encodeURIComponent(activeTab.url)}`;
+    const targetLang = lang === 'en-US' ? 'en' : 'zh-CN';
+    const targetUrl = `https://translate.google.com/translate?sl=auto&tl=${targetLang}&u=${encodeURIComponent(activeTab.url)}`;
     await navigate(targetUrl);
-  }, [activeTab, navigate, notify]);
+  }, [activeTab, lang, navigate, notify, t]);
 
   const isMac =
     (hasApi() ? api.platform : undefined) === 'darwin' ||
@@ -514,7 +552,7 @@ export default function App() {
 
   const openFindBar = useCallback(() => {
     if (!activeTab || activeTab.url === HOME_URL) {
-      notify(`当前是新标签页，打开网页后可使用 ${modLabel}+F 查找`, 'info');
+      notify(t(`当前是新标签页，打开网页后可使用 ${modLabel}+F 查找`, `Open a webpage to search with ${modLabel}+F`), 'info');
       return;
     }
     setView('browser');
@@ -639,14 +677,14 @@ export default function App() {
   const handleClearLogs = useCallback(async () => {
     await api.clearLogs();
     setLogs([]);
-    notify('日志已清空', 'success');
-  }, [notify]);
+    notify(t('日志已清空', 'Logs cleared'), 'success');
+  }, [notify, t]);
 
   const handleClearAgentLogs = useCallback(async () => {
     await api.clearAgentLogs();
     setAgentLogs([]);
-    notify('AI 操作日志已清空', 'success');
-  }, [notify]);
+    notify(t('AI 操作日志已清空', 'AI action logs cleared'), 'success');
+  }, [notify, t]);
 
   const handleDragPointerMove = useCallback((e: PointerEvent) => {
     const drag = dragRef.current;
@@ -754,10 +792,10 @@ export default function App() {
       if (clearOpts.downloads) {
         setDownloads(await api.getDownloads().catch(() => []));
       }
-      notify('已清除所选浏览数据', 'success');
+      notify(t('已清除所选浏览数据', 'Selected browsing data cleared'), 'success');
       setClearDataOpen(false);
     } catch (err) {
-      notify(`清除失败：${errorMessage(err)}`, 'error');
+      notify(t(`清除失败：${errorMessage(err)}`, `Failed to clear data: ${errorMessage(err)}`), 'error');
     } finally {
       setClearingData(false);
     }
@@ -778,13 +816,13 @@ export default function App() {
       <div className="boot-screen">
         <div className="boot-card">
           {loadError ? <AlertIcon size={24} /> : <span className="spinner spinner-lg" />}
-          <h1>{loadError ? '启动失败' : '正在打开浏览器…'}</h1>
+          <h1>{loadError ? t('启动失败', 'Startup Failed') : t('正在打开浏览器…', 'Launching PrismX…')}</h1>
           <p className={loadError ? 'boot-error' : undefined}>
-            {loadError ?? '正在初始化多 IP 引擎与代理内核'}
+            {loadError ?? t('正在初始化多 IP 引擎与代理内核', 'Initializing multi-IP engine and sing-box core')}
           </p>
           {loadError && hasApi() ? (
             <button type="button" className="btn btn-primary" onClick={() => void loadAll()}>
-              重试
+              {t('重试', 'Retry')}
             </button>
           ) : null}
         </div>
@@ -821,11 +859,23 @@ export default function App() {
   const core = snapshot.coreStatus;
   const agentStatus = snapshot.agentStatus;
 
+  const handleToggleLanguage = async () => {
+    const next = lang === 'zh-CN' ? 'en-US' : 'zh-CN';
+    setLang(next);
+    try {
+      await api.updateBrowserSettings({ uiLanguage: next });
+      await refreshState();
+      notify(next === 'en-US' ? 'Switched UI language to English' : '已切换为简体中文界面', 'success');
+    } catch (err) {
+      notify(errorMessage(err), 'error');
+    }
+  };
+
   return (
     <UiContext.Provider value={uiApi}>
       <div className={`app-shell${isMac ? ' is-darwin' : ''}${dropHighlight ? ' is-drop-target' : ''}`}>
         {dropHighlight ? (
-          <div className="window-drop-banner">松开鼠标将标签页合并到此窗口</div>
+          <div className="window-drop-banner">{t('松开鼠标将标签页合并到此窗口', 'Drop to merge tab into this window')}</div>
         ) : null}
 
         {dragUi ? (
@@ -838,14 +888,16 @@ export default function App() {
           >
             <div className="tab-drag-ghost-title">{truncate(dragUi.title, 20)}</div>
             <div className="tab-drag-ghost-sub">
-              {dragUi.detaching ? '松开弹出独立窗口 / 拖到他窗口合并' : `排序中 · ${dragUi.badgeLabel}`}
+              {dragUi.detaching
+                ? t('松开弹出独立窗口 / 拖到他窗口合并', 'Release to detach window / drag to merge')
+                : t(`排序中 · ${dragUi.badgeLabel}`, `Reordering · ${dragUi.badgeLabel}`)}
             </div>
           </div>
         ) : null}
 
         {/* Edge / Chrome Row 1: Tab Strip + Native Window Controls */}
         <header className="edge-tabstrip">
-          <div ref={tabsScrollRef} className="edge-tabs-scroll" role="tablist" aria-label="标签页">
+          <div ref={tabsScrollRef} className="edge-tabs-scroll" role="tablist" aria-label={t('标签页', 'Tabs')}>
             {tabs.map((tab, tabIdx) => {
               const isCur = view === 'browser' && tab.id === activeTab?.id;
               const isDragging = dragUi?.tabId === tab.id;
@@ -854,11 +906,16 @@ export default function App() {
               const cCode = extractCountryCode(tab.nodeId);
               const badgeLabel =
                 tab.nodeId === DIRECT_NODE_ID
-                  ? '直连'
+                  ? t('直连', 'Direct')
                   : cCode
-                    ? `${getCountryInfoByCode(cCode).code} ${getCountryInfoByCode(cCode).name}`
-                    : truncate(resolveTargetNode(nodes, tab.nodeId)?.name ?? '失效', 7);
+                    ? `${getCountryInfoByCode(cCode).code} ${countryName(cCode, getCountryInfoByCode(cCode).name)}`
+                    : truncate(resolveTargetNode(nodes, tab.nodeId)?.name ?? t('失效', 'Missing'), 7);
               const accent = nodeAccent(tab.nodeId);
+              const defaultTabTitle = tab.url === HOME_URL
+                ? tab.incognito
+                  ? t('无痕新标签页', 'Private New Tab')
+                  : t('新标签页', 'New Tab')
+                : tab.title || t('新标签页', 'New Tab');
 
               return (
                 <div
@@ -883,15 +940,15 @@ export default function App() {
                       void closeTab(tab.id);
                     }
                   }}
-                  title={tab.incognito ? `[隐私模式] ${tab.title || HOME_TITLE}` : tab.title || HOME_TITLE}
+                  title={tab.incognito ? `[${t('隐私模式', 'Private')}] ${defaultTabTitle}` : defaultTabTitle}
                 >
                   <TabFavicon tab={tab} />
                   <span className="edge-tab-title">
-                    {tab.incognito ? '隐私 · ' : ''}
-                    {tab.title || HOME_TITLE}
+                    {tab.incognito ? t('隐私 · ', 'Private · ') : ''}
+                    {defaultTabTitle}
                   </span>
                   {isAiControlled ? (
-                    <span className="tab-ai-badge" title="AI Agent 最近操作过此标签页">
+                    <span className="tab-ai-badge" title={t('AI Agent 最近操作过此标签页', 'Recently controlled by AI Agent')}>
                       AI
                     </span>
                   ) : null}
@@ -908,7 +965,7 @@ export default function App() {
                   <button
                     type="button"
                     className="tab-close"
-                    aria-label="关闭标签页"
+                    aria-label={t('关闭标签页', 'Close tab')}
                     onClick={(e) => {
                       e.stopPropagation();
                       void closeTab(tab.id);
@@ -923,7 +980,7 @@ export default function App() {
             <button
               type="button"
               className="edge-newtab-btn"
-              title={`新建标签页 (${modLabel}+T)`}
+              title={t(`新建标签页 (${modLabel}+T)`, `New Tab (${modLabel}+T)`)}
               onClick={() => void createTab()}
             >
               <PlusIcon size={15} />
@@ -935,7 +992,7 @@ export default function App() {
               <button
                 type="button"
                 className="win-ctrl-btn"
-                title="最小化"
+                title={t('最小化', 'Minimize')}
                 onClick={() => void api.windowMinimize()}
               >
                 ─
@@ -943,7 +1000,7 @@ export default function App() {
               <button
                 type="button"
                 className="win-ctrl-btn"
-                title={isMaximized ? '向下还原' : '最大化'}
+                title={isMaximized ? t('向下还原', 'Restore') : t('最大化', 'Maximize')}
                 onClick={() => void api.windowToggleMaximize().then(setIsMaximized)}
               >
                 {isMaximized ? '❐' : '□'}
@@ -951,7 +1008,7 @@ export default function App() {
               <button
                 type="button"
                 className="win-ctrl-btn is-close"
-                title="关闭"
+                title={t('关闭', 'Close')}
                 onClick={() => void api.windowClose()}
               >
                 ✕
@@ -967,7 +1024,7 @@ export default function App() {
               type="button"
               className="icon-btn"
               disabled={view !== 'browser' || !activeTab?.canGoBack}
-              title="后退"
+              title={t('后退', 'Back')}
               onClick={() => activeTab && void api.goBack(activeTab.id).then(refreshTabs)}
             >
               <ArrowLeftIcon size={16} />
@@ -976,7 +1033,7 @@ export default function App() {
               type="button"
               className="icon-btn"
               disabled={view !== 'browser' || !activeTab?.canGoForward}
-              title="前进"
+              title={t('前进', 'Forward')}
               onClick={() => activeTab && void api.goForward(activeTab.id).then(refreshTabs)}
             >
               <ArrowRightIcon size={16} />
@@ -985,7 +1042,7 @@ export default function App() {
               type="button"
               className="icon-btn"
               disabled={view !== 'browser' || !activeTab || activeTab.url === HOME_URL}
-              title={activeTab?.isLoading ? '停止' : `刷新 (${modLabel}+R)`}
+              title={activeTab?.isLoading ? t('停止', 'Stop') : t(`刷新 (${modLabel}+R)`, `Reload (${modLabel}+R)`)}
               onClick={() => void reloadOrStop()}
             >
               {activeTab?.isLoading ? <StopIcon size={15} /> : <ReloadIcon size={15} />}
@@ -993,7 +1050,7 @@ export default function App() {
             <button
               type="button"
               className="icon-btn"
-              title="主页 / 新标签页"
+              title={t('主页 / 新标签页', 'Home / New Tab')}
               onClick={() => void goHome()}
             >
               <HomeIcon size={15} />
@@ -1014,14 +1071,21 @@ export default function App() {
               ref={addressRef}
               value={draftUrl}
               onChange={(e) => setDraftUrl(e.target.value)}
-              placeholder={`在 ${searchDisplay.name} 上搜索，或者输入网址 (${modLabel}+L)`}
+              placeholder={t(
+                `在 ${searchDisplay.name} 上搜索，或者输入网址 (${modLabel}+L)`,
+                `Search on ${searchDisplay.name}, or enter URL (${modLabel}+L)`
+              )}
               spellCheck={false}
             />
             {activeTab && activeTab.url !== HOME_URL ? (
               <button
                 type="button"
                 className={`omnibox-star${isBookmarked ? ' is-starred' : ''}`}
-                title={isBookmarked ? `取消收藏 (${modLabel}+D)` : `添加到收藏夹 (${modLabel}+D)`}
+                title={
+                  isBookmarked
+                    ? t(`取消收藏 (${modLabel}+D)`, `Remove bookmark (${modLabel}+D)`)
+                    : t(`添加到收藏夹 (${modLabel}+D)`, `Bookmark this tab (${modLabel}+D)`)
+                }
                 onClick={() => void toggleBookmark()}
               >
                 <StarIcon size={14} filled={isBookmarked} />
@@ -1048,7 +1112,11 @@ export default function App() {
                 key={ext.id}
                 type="button"
                 className="ext-quick-btn"
-                title={ext.popupPath ? `${ext.name} — 点击打开扩展弹窗` : `${ext.name} — 点击打开扩展`}
+                title={
+                  ext.popupPath
+                    ? t(`${ext.name} — 点击打开扩展弹窗`, `${ext.name} — Open extension popup`)
+                    : t(`${ext.name} — 点击打开扩展`, `${ext.name} — Open extension`)
+                }
                 onClick={async () => {
                   try {
                     if (ext.popupPath || ext.optionsPath) {
@@ -1073,22 +1141,22 @@ export default function App() {
               type="button"
               data-nav="extensions"
               className={`tool-pill-btn${view === 'browser' && rightPanel === 'extensions' ? ' is-active' : ''}`}
-              title="管理 Chrome 扩展程序 (.zip / .crx)"
+              title={t('管理 Chrome 扩展程序 (.zip / .crx)', 'Manage Chrome Extensions (.zip / .crx)')}
               onClick={() => togglePanel('extensions')}
             >
               <PuzzleIcon size={15} />
-              <span>扩展{extensions.length > 0 ? ` (${extensions.length})` : ''}</span>
+              <span>{t('扩展', 'Extensions')}{extensions.length > 0 ? ` (${extensions.length})` : ''}</span>
             </button>
 
             <button
               type="button"
               data-nav="ai"
               className={`tool-pill-btn${view === 'ai' ? ' is-active' : ''}`}
-              title="AI 多 IP 工作台 · 技能 / 已连接 Agent / 历史 / MCP"
+              title={t('AI 多 IP 工作台 · 技能 / 已连接 Agent / 历史 / MCP', 'AI Multi-IP Hub · Skills / Agents / History / MCP')}
               onClick={() => setView((v) => (v === 'ai' ? 'browser' : 'ai'))}
             >
               <BotIcon size={15} />
-              <span>AI 模式</span>
+              <span>{t('AI 模式', 'AI Mode')}</span>
               <span
                 className={`ai-dot${
                   !agentStatus?.running ? ' is-off' : agentStatus.paused ? ' is-paused' : ''
@@ -1100,11 +1168,11 @@ export default function App() {
               type="button"
               data-nav="routing"
               className={`tool-pill-btn${view === 'routing' ? ' is-active' : ''}`}
-              title="其他软件分流设置 (TUN 虚拟网卡)"
+              title={t('其他软件分流设置 (TUN 虚拟网卡)', 'App Traffic Routing (TUN)')}
               onClick={() => setView((v) => (v === 'routing' ? 'browser' : 'routing'))}
             >
               <RouteIcon size={15} />
-              <span>软件分流</span>
+              <span>{t('软件分流', 'App Routing')}</span>
               {core.tunRunning ? <span className="tun-dot" /> : null}
             </button>
 
@@ -1112,18 +1180,31 @@ export default function App() {
               type="button"
               data-nav="settings"
               className={`tool-pill-btn${view === 'settings' ? ' is-active' : ''}`}
-              title="导入节点、订阅、测速与内核设置"
+              title={t('导入节点、订阅、测速与内核设置', 'Nodes, Subscriptions, Speedtest & Core Settings')}
               onClick={() => setView((v) => (v === 'settings' ? 'browser' : 'settings'))}
             >
               <SettingsIcon size={15} />
-              <span>设置 ({nodes.length})</span>
+              <span>{t('设置', 'Settings')} ({nodes.length})</span>
+            </button>
+
+            <button
+              type="button"
+              className="tool-pill-btn"
+              title={t('切换语言 (中文 / English)', 'Switch Language (中文 / English)')}
+              onClick={() => void handleToggleLanguage()}
+            >
+              <span>{lang === 'zh-CN' ? 'EN' : '中'}</span>
             </button>
 
             <button
               type="button"
               className="icon-btn"
-              title={theme === 'light' ? '切换到深色模式' : '切换到浅色模式'}
-              onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+              title={
+                theme === 'light'
+                  ? t('切换到深色模式', 'Switch to Dark Mode')
+                  : t('切换到浅色模式', 'Switch to Light Mode')
+              }
+              onClick={() => setTheme((cur) => (cur === 'light' ? 'dark' : 'light'))}
             >
               {theme === 'light' ? '🌙' : '☀️'}
             </button>
@@ -1132,7 +1213,7 @@ export default function App() {
               type="button"
               className="icon-btn"
               disabled={view !== 'browser' || !activeTab || activeTab.url === HOME_URL}
-              title="开发者工具"
+              title={t('开发者工具', 'Developer Tools')}
               onClick={() => activeTab && void api.openTabDevTools(activeTab.id)}
             >
               <CodeIcon size={15} />
@@ -1142,7 +1223,7 @@ export default function App() {
               type="button"
               data-edge-menu="true"
               className={`icon-btn${view === 'browser' && rightPanel === 'menu' ? ' is-active' : ''}`}
-              title="设置及其他 (Edge 菜单)"
+              title={t('设置及其他 (Edge 菜单)', 'Settings and more')}
               onClick={() => togglePanel('menu')}
             >
               <MoreHorizontalIcon size={16} />
@@ -1224,8 +1305,11 @@ export default function App() {
         {clearDataOpen ? (
           <Modal
             id="clear-data-modal"
-            title="删除浏览数据"
-            subtitle="清理多 IP 浏览器的缓存、Cookie、浏览历史和下载记录（不影响已导入节点）。"
+            title={t('删除浏览数据', 'Clear Browsing Data')}
+            subtitle={t(
+              '清理多 IP 浏览器的缓存、Cookie、浏览历史和下载记录（不影响已导入节点）。',
+              'Clear cache, cookies, browsing history, and download records (proxy nodes are kept).'
+            )}
             size="md"
             onClose={() => setClearDataOpen(false)}
             footer={
@@ -1235,7 +1319,7 @@ export default function App() {
                   className="btn btn-secondary"
                   onClick={() => setClearDataOpen(false)}
                 >
-                  取消
+                  {t('取消', 'Cancel')}
                 </button>
                 <button
                   type="button"
@@ -1243,7 +1327,7 @@ export default function App() {
                   disabled={clearingData}
                   onClick={() => void handleConfirmClearData()}
                 >
-                  {clearingData ? '清理中…' : '立即清除'}
+                  {clearingData ? t('清理中…', 'Clearing…') : t('立即清除', 'Clear Now')}
                 </button>
               </div>
             }
@@ -1255,7 +1339,7 @@ export default function App() {
                   checked={clearOpts.cache}
                   onChange={(e) => setClearOpts((o) => ({ ...o, cache: e.target.checked }))}
                 />
-                <span>缓存的图片与页面文件</span>
+                <span>{t('缓存的图片与页面文件', 'Cached images and files')}</span>
               </label>
               <label className="drawer-toggle">
                 <input
@@ -1263,7 +1347,7 @@ export default function App() {
                   checked={clearOpts.cookies}
                   onChange={(e) => setClearOpts((o) => ({ ...o, cookies: e.target.checked }))}
                 />
-                <span>所有标签页的 Cookie 与站点存储 (LocalStorage / IndexedDB)</span>
+                <span>{t('所有标签页的 Cookie 与站点存储 (LocalStorage / IndexedDB)', 'Cookies and site storage (LocalStorage / IndexedDB) across all tabs')}</span>
               </label>
               <label className="drawer-toggle">
                 <input
@@ -1271,7 +1355,7 @@ export default function App() {
                   checked={clearOpts.history}
                   onChange={(e) => setClearOpts((o) => ({ ...o, history: e.target.checked }))}
                 />
-                <span>浏览历史记录 ({history.length} 条)</span>
+                <span>{t(`浏览历史记录 (${history.length} 条)`, `Browsing history (${history.length})`)}</span>
               </label>
               <label className="drawer-toggle">
                 <input
@@ -1279,7 +1363,7 @@ export default function App() {
                   checked={clearOpts.downloads}
                   onChange={(e) => setClearOpts((o) => ({ ...o, downloads: e.target.checked }))}
                 />
-                <span>下载列表记录 ({downloads.length} 条，不删除本地文件)</span>
+                <span>{t(`下载列表记录 (${downloads.length} 条，不删除本地文件)`, `Download history (${downloads.length}, local files are kept)`)}</span>
               </label>
             </div>
           </Modal>
