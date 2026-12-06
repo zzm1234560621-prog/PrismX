@@ -2380,6 +2380,16 @@ async function runSmokeTest(): Promise<void> {
   }
 }
 
+function resolveAppIconPath(): string | undefined {
+  const candidates = [
+    path.join(process.resourcesPath || '', 'prismx.ico'),
+    path.join(path.dirname(process.execPath), 'PrismX.ico'),
+    path.join(app.getAppPath(), 'docs', 'assets', 'prismx.ico'),
+    path.join(process.cwd(), 'docs', 'assets', 'prismx.ico'),
+  ];
+  return candidates.find((p) => p && fs.existsSync(p));
+}
+
 async function createBrowserWindow(options?: {
   x?: number;
   y?: number;
@@ -2401,10 +2411,12 @@ async function createBrowserWindow(options?: {
     winY = Math.max(workArea.y, Math.min(Math.round(options.y), workArea.y + workArea.height - 200));
   }
 
+  const iconPath = resolveAppIconPath();
   const win = new BrowserWindow({
     width,
     height,
     ...(typeof winX === 'number' && typeof winY === 'number' ? { x: winX, y: winY } : {}),
+    ...(iconPath ? { icon: iconPath } : {}),
     minWidth: 980,
     minHeight: 620,
     show: options?.show ?? true,

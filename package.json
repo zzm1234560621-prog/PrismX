@@ -11,7 +11,8 @@
     "start": "npm.cmd run build && electron .",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/run-tests.mjs",
-    "package:win": "npm.cmd run build && node scripts/package-win.mjs"
+    "package:win": "npm.cmd run build && node scripts/package-win.mjs",
+    "package:installer": "npm.cmd run package:win && node scripts/build-installer.mjs"
   },
   "dependencies": {
     "react": "^19.0.0",

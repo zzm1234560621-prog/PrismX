@@ -85,5 +85,11 @@ fs.copyFileSync(
   path.join(scriptsDir, 'mcp-server.cjs')
 );
 
+const icoSrc = path.join(root, 'docs', 'assets', 'prismx.ico');
+if (fs.existsSync(icoSrc)) {
+  fs.copyFileSync(icoSrc, path.join(outDir, 'PrismX.ico'));
+  fs.copyFileSync(icoSrc, path.join(outDir, 'resources', 'prismx.ico'));
+}
+
 const exeSizeMb = (fs.statSync(exePath).size / 1024 / 1024).toFixed(1);
 console.log(`Packaged standalone app: ${exePath} (${exeSizeMb} MB)`);
