@@ -27,6 +27,8 @@ function subscribe<T>(channel: string, cb: (payload: T) => void): () => void {
 }
 
 const api: ElectronAPI = {
+  platform: process.platform,
+
   // State & Core
   getState: () => ipcRenderer.invoke('app:getState'),
   getLogs: () => ipcRenderer.invoke('app:getLogs'),

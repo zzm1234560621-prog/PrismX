@@ -12,6 +12,7 @@ import type {
   ViewportBounds,
 } from '../../shared/types';
 import { resolveTargetNode } from '../../shared/countryGroups';
+import { resolveLocaleForTarget, type CountryLocaleProfile } from '../../shared/countryLocale';
 import { buildSearchUrl } from '../../shared/searchEngines';
 
 export const HOME_URL = 'about:home';
@@ -120,6 +121,7 @@ export class TabManager {
 
   private readonly tabs = new Map<string, ManagedTab>();
   private readonly downloadBoundSessions = new WeakSet<Session>();
+  private readonly localeBoundSessions = new WeakSet<Session>();
   private activeTabId: string | null = null;
   private splitTabId: string | null = null;
   private attachedTabIds = new Set<string>();
@@ -169,6 +171,7 @@ export class TabManager {
     const ses = session.fromPartition(partition);
 
     this.bindDownloadsForSession(ses);
+    this.bindLocaleHeadersForSession(ses);
     await this.callbacks.onSessionCreated?.(ses);
 
     let appliedPort: number | null = null;
@@ -213,6 +216,7 @@ export class TabManager {
     tab.disposeListeners = this.wireTabEvents(tab);
 
     view.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+    void this.applyLocaleEmulation(tab);
 
     // Give every WebContentsView logical viewport bounds immediately so background
     // or parallel multi-IP tabs never stay at 0x0 before their first attachment.
@@ -376,6 +380,7 @@ export class TabManager {
       console.warn('[TabManager] failed to close tab connections:', err);
     }
 
+    await this.applyLocaleEmulation(tab);
     this.emitTabs();
 
     if (reloadAfter && tab.state.url !== HOME_URL) {
@@ -501,6 +506,7 @@ export class TabManager {
             tab.appliedPort = nextPort;
             await tab.ses.closeAllConnections();
           }
+          await this.applyLocaleEmulation(tab);
         } catch (err) {
           console.warn('[TabManager] failed to refresh proxy for tab:', err);
         }
@@ -655,6 +661,7 @@ export class TabManager {
 
   adoptTab(detached: DetachedTab, activate = true): BrowserTabState {
     this.bindDownloadsForSession(detached.ses);
+    this.bindLocaleHeadersForSession(detached.ses);
     const tab: ManagedTab = {
       state: detached.state,
       view: detached.view,
@@ -665,6 +672,7 @@ export class TabManager {
     };
     this.tabs.set(tab.state.id, tab);
     tab.disposeListeners = this.wireTabEvents(tab);
+    void this.applyLocaleEmulation(tab);
 
     if (!detached.view.webContents.isDestroyed()) {
       try {
@@ -816,6 +824,68 @@ export class TabManager {
       this.callbacks.onTabsChanged(this.getTabsState());
     } catch (err) {
       console.warn('[TabManager] onTabsChanged handler threw:', err);
+    }
+  }
+
+  async refreshLocaleAlignment(): Promise<void> {
+    await Promise.all([...this.tabs.values()].map((tab) => this.applyLocaleEmulation(tab)));
+  }
+
+  private resolveTabLocale(nodeId: string): CountryLocaleProfile | null {
+    if (!this.callbacks.getBrowserSettings?.().alignLocaleWithExit) return null;
+    return resolveLocaleForTarget(this.getNodes(), nodeId);
+  }
+
+  private bindLocaleHeadersForSession(ses: Session): void {
+    if (this.localeBoundSessions.has(ses)) return;
+    this.localeBoundSessions.add(ses);
+
+    ses.webRequest.onBeforeSendHeaders((details, callback) => {
+      let profile: CountryLocaleProfile | null = null;
+      for (const tab of this.tabs.values()) {
+        if (tab.ses === ses) {
+          profile = this.resolveTabLocale(tab.state.nodeId);
+          break;
+        }
+      }
+      if (!profile) {
+        callback({ requestHeaders: details.requestHeaders });
+        return;
+      }
+      const nextHeaders: Record<string, string | string[]> = {};
+      for (const [k, v] of Object.entries(details.requestHeaders)) {
+        if (k.toLowerCase() !== 'accept-language') {
+          nextHeaders[k] = v;
+        }
+      }
+      nextHeaders['Accept-Language'] = profile.acceptLanguage;
+      callback({ requestHeaders: nextHeaders });
+    });
+  }
+
+  private async applyLocaleEmulation(tab: ManagedTab): Promise<void> {
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed() || wc.isDevToolsOpened()) return;
+
+    const profile = this.resolveTabLocale(tab.state.nodeId);
+    try {
+      if (profile) {
+        if (!wc.debugger.isAttached()) {
+          wc.debugger.attach('1.3');
+        }
+        await wc.debugger.sendCommand('Emulation.setTimezoneOverride', {
+          timezoneId: profile.timezone,
+        });
+        await wc.debugger.sendCommand('Emulation.setLocaleOverride', {
+          locale: profile.locale,
+        });
+      } else if (wc.debugger.isAttached()) {
+        await wc.debugger.sendCommand('Emulation.setTimezoneOverride', { timezoneId: '' });
+        await wc.debugger.sendCommand('Emulation.setLocaleOverride', { locale: '' });
+        wc.debugger.detach();
+      }
+    } catch {
+      // Debugger can fail if DevTools attaches concurrently or target closes mid-call.
     }
   }
 

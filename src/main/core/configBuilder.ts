@@ -418,6 +418,7 @@ export function buildTunConfig(
   const dns: DnsConfig = {
     servers: dnsServers,
     rules: dnsRules,
+    ...(tunSettings?.ipv4OnlyDns ? { strategy: 'ipv4_only' } : {}),
     final: defaultNode ? `dns-${defaultNode.id}` : LOCAL_DNS_TAG,
   };
 

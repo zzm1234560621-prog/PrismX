@@ -2141,8 +2141,13 @@ function registerIpcHandlers(): void {
   ipcMain.handle('systemProxy:status', () => getSystemProxyStatus());
   ipcMain.handle('systemProxy:disable', () => disableSystemProxy());
   ipcMain.handle('systemProxy:restore', () => restoreSystemProxy());
-  ipcMain.handle('browser:updateSettings', (_event, patch: Partial<BrowserSettings>) => {
+  ipcMain.handle('browser:updateSettings', async (_event, patch: Partial<BrowserSettings>) => {
     const next = store.setBrowserSettings(patch);
+    await Promise.all(
+      [...windows.values()]
+        .filter((ctx) => !ctx.win.isDestroyed())
+        .map((ctx) => ctx.tabManager.refreshLocaleAlignment()),
+    );
     broadcastState();
     return next;
   });
@@ -2462,7 +2467,14 @@ async function createBrowserWindow(options?: {
     minWidth: 980,
     minHeight: 620,
     show: options?.show ?? true,
-    frame: false,
+    ...(process.platform === 'darwin'
+      ? {
+          titleBarStyle: 'hiddenInset' as const,
+          trafficLightPosition: { x: 14, y: 12 },
+        }
+      : {
+          frame: false,
+        }),
     backgroundColor: '#e8eaed',
     title: 'PrismX — 棱镜工作台',
     autoHideMenuBar: true,

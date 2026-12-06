@@ -47,6 +47,8 @@ jobs:
         run: npm ci
 
       - name: Download sing-box v1.14 kernel
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npm run download:singbox
 
       - name: Typecheck
@@ -64,6 +66,23 @@ jobs:
       - name: Run Windows smoke test
         if: matrix.platform == 'win32'
         run: .\release\PrismX-win-x64\PrismX.exe --smoke-test
+
+      - name: Verify macOS bundle
+        if: matrix.platform == 'darwin'
+        run: |
+          test -x release/PrismX-darwin-arm64/PrismX.app/Contents/MacOS/PrismX
+          test -x release/PrismX-darwin-arm64/PrismX.app/Contents/Resources/bin/sing-box
+          ./release/PrismX-darwin-arm64/PrismX.app/Contents/Resources/bin/sing-box version
+
+      - name: Verify Linux bundle
+        if: matrix.platform == 'linux'
+        run: |
+          test -x release/PrismX-linux-x64/prismx
+          test -x release/PrismX-linux-x64/prismx-launch.sh
+          bash -n release/PrismX-linux-x64/prismx-launch.sh
+          test -f release/PrismX-linux-x64/prismx.desktop
+          test -x release/PrismX-linux-x64/resources/bin/sing-box
+          ./release/PrismX-linux-x64/resources/bin/sing-box version
 
       - name: Upload packaged build
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')

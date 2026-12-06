@@ -123,6 +123,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   -webkit-app-region: drag;
 }
 
+.app-shell.is-darwin .edge-tabstrip {
+  padding-left: 78px;
+}
+
 .edge-tabs-scroll {
   display: flex;
   align-items: flex-end;

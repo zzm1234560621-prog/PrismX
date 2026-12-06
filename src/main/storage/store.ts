@@ -49,6 +49,7 @@ export function createDefaultTunSettings(): TunSettings {
     strictRoute: false,
     stack: 'gvisor',
     autoHealthCheckMinutes: 5,
+    ipv4OnlyDns: false,
   };
 }
 
@@ -126,6 +127,7 @@ export function createDefaultBrowserSettings(): BrowserSettings {
   return {
     searchEngine: 'bing',
     customSearchUrl: '',
+    alignLocaleWithExit: false,
   };
 }
 
@@ -214,6 +216,8 @@ function sanitizeTunSettings(value: unknown): TunSettings {
       typeof value['strictRoute'] === 'boolean' ? value['strictRoute'] : defaults.strictRoute,
     stack,
     autoHealthCheckMinutes,
+    ipv4OnlyDns:
+      typeof value['ipv4OnlyDns'] === 'boolean' ? value['ipv4OnlyDns'] : defaults.ipv4OnlyDns,
   };
 }
 
@@ -256,7 +260,11 @@ function sanitizeBrowserSettings(value: unknown): BrowserSettings {
     typeof value['customSearchUrl'] === 'string'
       ? value['customSearchUrl'].trim()
       : defaults.customSearchUrl;
-  return { searchEngine, customSearchUrl };
+  const alignLocaleWithExit =
+    typeof value['alignLocaleWithExit'] === 'boolean'
+      ? value['alignLocaleWithExit']
+      : defaults.alignLocaleWithExit;
+  return { searchEngine, customSearchUrl, alignLocaleWithExit };
 }
 
 function sanitizeAiStats(value: unknown): AiUsageStats {

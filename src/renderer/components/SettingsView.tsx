@@ -160,6 +160,20 @@ export default function SettingsView({
                 </div>
               ) : null}
             </div>
+            <div style={{ marginTop: 12 }}>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  checked={Boolean(browserSettings?.alignLocaleWithExit)}
+                  onChange={(e) =>
+                    void api
+                      .updateBrowserSettings({ alignLocaleWithExit: e.target.checked })
+                      .then(onRefresh)
+                  }
+                />
+                <span>随出口国家自动对齐网页语言与时区（Accept-Language / Timezone）</span>
+              </label>
+            </div>
           </section>
 
           <section className="card">
@@ -181,7 +195,7 @@ export default function SettingsView({
             <div className="hub-status-strip">
               <span className={`chip ${coreStatus.singboxAvailable ? 'chip-ok' : 'chip-bad'}`}>
                 <ZapIcon size={12} />
-                内核：{coreStatus.singboxAvailable ? `sing-box ${coreStatus.singboxVersion ?? ''}` : '未找到 sing-box.exe'}
+                内核：{coreStatus.singboxAvailable ? `sing-box ${coreStatus.singboxVersion ?? ''}` : '未找到 sing-box 内核'}
               </span>
               <span className={`chip ${coreStatus.browserCoreRunning ? 'chip-ok' : ''}`}>
                 浏览器内核：{coreStatus.browserCoreRunning ? '运行中' : '未运行'}

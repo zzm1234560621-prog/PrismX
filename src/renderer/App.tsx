@@ -507,9 +507,14 @@ export default function App() {
     await navigate(targetUrl);
   }, [activeTab, navigate, notify]);
 
+  const isMac =
+    (hasApi() ? api.platform : undefined) === 'darwin' ||
+    (typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || ''));
+  const modLabel = isMac ? 'Cmd' : 'Ctrl';
+
   const openFindBar = useCallback(() => {
     if (!activeTab || activeTab.url === HOME_URL) {
-      notify('当前是新标签页，打开网页后可使用 Ctrl+F 查找', 'info');
+      notify(`当前是新标签页，打开网页后可使用 ${modLabel}+F 查找`, 'info');
       return;
     }
     setView('browser');
@@ -552,7 +557,7 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey;
+      const mod = isMac ? e.metaKey : e.ctrlKey;
       const k = e.key.toLowerCase();
 
       if (e.key === 'Escape' && findOpen) {
@@ -617,6 +622,7 @@ export default function App() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [
+    isMac,
     activeTab,
     closeFindBar,
     closeTab,
@@ -817,7 +823,7 @@ export default function App() {
 
   return (
     <UiContext.Provider value={uiApi}>
-      <div className={`app-shell${dropHighlight ? ' is-drop-target' : ''}`}>
+      <div className={`app-shell${isMac ? ' is-darwin' : ''}${dropHighlight ? ' is-drop-target' : ''}`}>
         {dropHighlight ? (
           <div className="window-drop-banner">松开鼠标将标签页合并到此窗口</div>
         ) : null}
@@ -917,39 +923,41 @@ export default function App() {
             <button
               type="button"
               className="edge-newtab-btn"
-              title="新建标签页 (Ctrl+T)"
+              title={`新建标签页 (${modLabel}+T)`}
               onClick={() => void createTab()}
             >
               <PlusIcon size={15} />
             </button>
           </div>
 
-          <div className="edge-win-controls">
-            <button
-              type="button"
-              className="win-ctrl-btn"
-              title="最小化"
-              onClick={() => void api.windowMinimize()}
-            >
-              ─
-            </button>
-            <button
-              type="button"
-              className="win-ctrl-btn"
-              title={isMaximized ? '向下还原' : '最大化'}
-              onClick={() => void api.windowToggleMaximize().then(setIsMaximized)}
-            >
-              {isMaximized ? '❐' : '□'}
-            </button>
-            <button
-              type="button"
-              className="win-ctrl-btn is-close"
-              title="关闭"
-              onClick={() => void api.windowClose()}
-            >
-              ✕
-            </button>
-          </div>
+          {!isMac ? (
+            <div className="edge-win-controls">
+              <button
+                type="button"
+                className="win-ctrl-btn"
+                title="最小化"
+                onClick={() => void api.windowMinimize()}
+              >
+                ─
+              </button>
+              <button
+                type="button"
+                className="win-ctrl-btn"
+                title={isMaximized ? '向下还原' : '最大化'}
+                onClick={() => void api.windowToggleMaximize().then(setIsMaximized)}
+              >
+                {isMaximized ? '❐' : '□'}
+              </button>
+              <button
+                type="button"
+                className="win-ctrl-btn is-close"
+                title="关闭"
+                onClick={() => void api.windowClose()}
+              >
+                ✕
+              </button>
+            </div>
+          ) : null}
         </header>
 
         {/* Edge / Chrome Row 2: Navigation Toolbar + Omnibox + Route/Tools/Menu */}
@@ -977,7 +985,7 @@ export default function App() {
               type="button"
               className="icon-btn"
               disabled={view !== 'browser' || !activeTab || activeTab.url === HOME_URL}
-              title={activeTab?.isLoading ? '停止' : '刷新 (Ctrl+R)'}
+              title={activeTab?.isLoading ? '停止' : `刷新 (${modLabel}+R)`}
               onClick={() => void reloadOrStop()}
             >
               {activeTab?.isLoading ? <StopIcon size={15} /> : <ReloadIcon size={15} />}
@@ -1006,14 +1014,14 @@ export default function App() {
               ref={addressRef}
               value={draftUrl}
               onChange={(e) => setDraftUrl(e.target.value)}
-              placeholder={`在 ${searchDisplay.name} 上搜索，或者输入网址 (Ctrl+L)`}
+              placeholder={`在 ${searchDisplay.name} 上搜索，或者输入网址 (${modLabel}+L)`}
               spellCheck={false}
             />
             {activeTab && activeTab.url !== HOME_URL ? (
               <button
                 type="button"
                 className={`omnibox-star${isBookmarked ? ' is-starred' : ''}`}
-                title={isBookmarked ? '取消收藏 (Ctrl+D)' : '添加到收藏夹 (Ctrl+D)'}
+                title={isBookmarked ? `取消收藏 (${modLabel}+D)` : `添加到收藏夹 (${modLabel}+D)`}
                 onClick={() => void toggleBookmark()}
               >
                 <StarIcon size={14} filled={isBookmarked} />

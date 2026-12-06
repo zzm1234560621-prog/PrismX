@@ -318,6 +318,7 @@ export interface TunSettings {
   strictRoute: boolean;
   stack?: TunStack;
   autoHealthCheckMinutes?: number;
+  ipv4OnlyDns?: boolean;
 }
 
 export interface SystemProxyStatus {
@@ -372,6 +373,7 @@ export type SearchEngineId = 'bing' | 'google' | 'duckduckgo' | 'baidu' | 'custo
 export interface BrowserSettings {
   searchEngine: SearchEngineId;
   customSearchUrl?: string;
+  alignLocaleWithExit?: boolean;
 }
 
 export interface AppStateSnapshot {
@@ -405,6 +407,9 @@ export interface ViewportBounds {
 }
 
 export interface ElectronAPI {
+  // Host platform (e.g. 'win32' | 'darwin' | 'linux')
+  readonly platform?: NodeJS.Platform;
+
   // State & Core
   getState: () => Promise<AppStateSnapshot>;
   getLogs: () => Promise<LogEntry[]>;

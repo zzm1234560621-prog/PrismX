@@ -27,6 +27,8 @@ import { describe, test } from 'node:test';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { CountryHealthMonitor, collectActiveTargets, computeResolvedTunSignature } from '../src/main/core/countryHealthMonitor.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
+import { getCountryLocale, resolveLocaleForTarget } from '../src/shared/countryLocale.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildSearchUrl, getSearchEngineDisplay } from '../src/shared/searchEngines.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, stringifySingboxConfig } from '../src/main/core/configBuilder.ts';
@@ -39,6 +41,8 @@ import type { AppRouteRule, ProxyNode, ProxyProtocol, TunSettings } from '../src
 // Environment helpers
 // ---------------------------------------------------------------------------
 
+const SINGBOX_NAME = process.platform === 'win32' ? 'sing-box.exe' : 'sing-box';
+
 /** Locate the repository root from cwd or the entry script path. */
 function resolveRepoRoot(): string {
   const starts: string[] = [process.cwd()];
@@ -48,17 +52,22 @@ function resolveRepoRoot(): string {
   for (const start of starts) {
     let dir = start;
     for (let depth = 0; depth < 8; depth += 1) {
-      if (fs.existsSync(path.join(dir, 'bin', 'sing-box.exe'))) return dir;
+      if (
+        fs.existsSync(path.join(dir, 'bin', SINGBOX_NAME)) ||
+        (fs.existsSync(path.join(dir, 'package.json')) && fs.existsSync(path.join(dir, 'src')))
+      ) {
+        return dir;
+      }
       const parent = path.dirname(dir);
       if (parent === dir) break;
       dir = parent;
     }
   }
-  throw new Error(`Unable to locate repository root (bin/sing-box.exe) from ${process.cwd()}`);
+  throw new Error(`Unable to locate repository root (bin/${SINGBOX_NAME}) from ${process.cwd()}`);
 }
 
 const REPO_ROOT = resolveRepoRoot();
-const SINGBOX_BIN = path.join(REPO_ROOT, 'bin', 'sing-box.exe');
+const SINGBOX_BIN = path.join(REPO_ROOT, 'bin', SINGBOX_NAME);
 const SINGBOX_AVAILABLE = fs.existsSync(SINGBOX_BIN);
 
 const TEST_TIMEOUT_MS = 90_000;
@@ -1298,6 +1307,74 @@ describe('Country auto-fastest grouping', () => {
   });
 });
 
+function createZipFromDirectory(sourceDir: string, zipPath: string): void {
+  if (process.platform === 'win32') {
+    execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        'Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:MR_TEST_SRC, $env:MR_TEST_ZIP)',
+      ],
+      {
+        env: { ...process.env, MR_TEST_SRC: sourceDir, MR_TEST_ZIP: zipPath },
+        windowsHide: true,
+      }
+    );
+    return;
+  }
+
+  execFileSync(
+    'python3',
+    [
+      '-c',
+      [
+        'import os, zipfile',
+        'src, dst = os.environ["MR_TEST_SRC"], os.environ["MR_TEST_ZIP"]',
+        'with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zf:',
+        '  for root, _dirs, files in os.walk(src):',
+        '    for name in files:',
+        '      full = os.path.join(root, name)',
+        '      zf.write(full, os.path.relpath(full, src).replace(os.sep, "/"))',
+      ].join('\n'),
+    ],
+    {
+      env: { ...process.env, MR_TEST_SRC: sourceDir, MR_TEST_ZIP: zipPath },
+    }
+  );
+}
+
+function createZipSlipTestArchive(zipPath: string): void {
+  if (process.platform === 'win32') {
+    execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z = [System.IO.Compression.ZipFile]::Open($env:MR_EVIL_ZIP, "Create"); $e = $z.CreateEntry("../../outside.txt"); $w = New-Object System.IO.StreamWriter($e.Open()); $w.Write("pwn"); $w.Dispose(); $z.Dispose()',
+      ],
+      {
+        env: { ...process.env, MR_EVIL_ZIP: zipPath },
+        windowsHide: true,
+      }
+    );
+    return;
+  }
+
+  execFileSync(
+    'python3',
+    [
+      '-c',
+      'import os, zipfile\nwith zipfile.ZipFile(os.environ["MR_EVIL_ZIP"], "w") as z:\n  z.writestr("../../outside.txt", b"pwn")\n',
+    ],
+    {
+      env: { ...process.env, MR_EVIL_ZIP: zipPath },
+    }
+  );
+}
+
 describe('ExtensionManager (.zip extension import & cleanup)', () => {
   test('installs an extension from a nested-folder .zip, resolves i18n/metadata, and cleans up', async () => {
     const { ExtensionManager } = await import('../src/main/browser/extensionManager');
@@ -1331,23 +1408,7 @@ describe('ExtensionManager (.zip extension import & cleanup)', () => {
       fs.writeFileSync(path.join(srcDir, 'options.html'), '<html>options</html>', 'utf8');
 
       const zipPath = path.join(root, 'demo-ext.zip');
-      execFileSync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          'Compress-Archive -Path $env:MR_TEST_SRC -DestinationPath $env:MR_TEST_ZIP -Force',
-        ],
-        {
-          env: {
-            ...process.env,
-            MR_TEST_SRC: path.join(root, 'src-pkg'),
-            MR_TEST_ZIP: zipPath,
-          },
-          windowsHide: true,
-        }
-      );
+      createZipFromDirectory(path.join(root, 'src-pkg'), zipPath);
 
       const userData = path.join(root, 'userData');
       const manager = new ExtensionManager(userData);
@@ -1392,19 +1453,7 @@ describe('ExtensionManager (.zip extension import & cleanup)', () => {
       fs.writeFileSync(path.join(srcDir, 'popup.html'), '<html>crx3</html>', 'utf8');
 
       const innerZip = path.join(root, 'inner.zip');
-      execFileSync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          'Compress-Archive -Path $env:MR_CRX_SRC -DestinationPath $env:MR_CRX_ZIP -Force',
-        ],
-        {
-          env: { ...process.env, MR_CRX_SRC: path.join(srcDir, '*'), MR_CRX_ZIP: innerZip },
-          windowsHide: true,
-        }
-      );
+      createZipFromDirectory(srcDir, innerZip);
 
       const zipBytes = fs.readFileSync(innerZip);
       const headerPlaceholder = Buffer.from('mock-crx3-protobuf-header');
@@ -1429,19 +1478,7 @@ describe('ExtensionManager (.zip extension import & cleanup)', () => {
 
       // 2. Verify Zip Slip protection
       const evilZip = path.join(root, 'evil.zip');
-      execFileSync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z = [System.IO.Compression.ZipFile]::Open($env:MR_EVIL_ZIP, "Create"); $e = $z.CreateEntry("../../outside.txt"); $w = New-Object System.IO.StreamWriter($e.Open()); $w.Write("pwn"); $w.Dispose(); $z.Dispose()',
-        ],
-        {
-          env: { ...process.env, MR_EVIL_ZIP: evilZip },
-          windowsHide: true,
-        }
-      );
+      createZipSlipTestArchive(evilZip);
       await assert.rejects(
         () => extractZipToDir(evilZip, path.join(root, 'safe-dest')),
         /Unsafe zip entry/i
@@ -2090,10 +2127,16 @@ describe('BrowserSettings & Search Engine presets', () => {
       const store = new StateStore(dir);
       store.load();
       assert.equal(store.getBrowserSettings().searchEngine, 'bing');
-      store.setBrowserSettings({ searchEngine: 'google' });
+      assert.equal(store.getBrowserSettings().alignLocaleWithExit, false);
+      assert.equal(store.getTunSettings().ipv4OnlyDns, false);
+
+      store.setBrowserSettings({ searchEngine: 'google', alignLocaleWithExit: true });
+      store.setTunSettings({ ipv4OnlyDns: true });
       const reloaded = new StateStore(dir);
       reloaded.load();
       assert.equal(reloaded.getBrowserSettings().searchEngine, 'google');
+      assert.equal(reloaded.getBrowserSettings().alignLocaleWithExit, true);
+      assert.equal(reloaded.getTunSettings().ipv4OnlyDns, true);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -2435,5 +2478,28 @@ describe('Cross-platform TUN rule ordering, macOS/Linux builders & process parse
     assert.equal(desktop.name, 'Mozilla Firefox');
     assert.equal(desktop.execRaw, '/usr/lib/firefox/firefox');
     assert.equal(desktop.noDisplay, false);
+  });
+
+  test('resolves exit-country locale profiles and builds valid IPv4-only DNS TUN configs', () => {
+    const usLocale = getCountryLocale('us');
+    assert.equal(usLocale?.locale, 'en-US');
+    assert.equal(usLocale?.timezone, 'America/Los_Angeles');
+    assert.equal(getCountryLocale('uk')?.code, 'GB');
+
+    const parsed = parseProxyInput('socks5://1.1.1.1:1080#新加坡 01\nsocks5://1.1.1.2:1080#东京 BGP');
+    assert.equal(resolveLocaleForTarget(parsed.nodes, 'direct'), null);
+    assert.equal(resolveLocaleForTarget(parsed.nodes, 'country:JP')?.timezone, 'Asia/Tokyo');
+    assert.equal(resolveLocaleForTarget(parsed.nodes, 'country:CH')?.acceptLanguage, 'de-CH,de;q=0.9,en;q=0.8');
+    assert.equal(resolveLocaleForTarget(parsed.nodes, parsed.nodes[0].id)?.locale, 'en-SG');
+
+    const v4Tun = buildTunConfig(
+      parsed.nodes,
+      [],
+      { enabled: true, defaultOutbound: parsed.nodes[0].id, strictRoute: false, ipv4OnlyDns: true }
+    );
+    assert.equal(v4Tun.dns.strategy, 'ipv4_only');
+    if (SINGBOX_AVAILABLE) {
+      assertCheckOk(runSingboxCheck(v4Tun, 'ipv4-only-dns-tun'), 'IPv4-only DNS TUN config');
+    }
   });
 });

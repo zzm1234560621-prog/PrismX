@@ -50,6 +50,8 @@ const UNSET_VALUE = '__unset__';
 export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewProps) {
   const ui = useUi();
   const { nodes, appRules, tunSettings, coreStatus } = snapshot;
+  const hostPlatform = api.platform ?? 'win32';
+  const osLabel = hostPlatform === 'darwin' ? 'macOS' : hostPlatform === 'linux' ? 'Linux' : 'Windows';
 
   const [tunBusy, setTunBusy] = useState(false);
   const countryGroups = useMemo(() => groupNodesByCountry(nodes), [nodes]);
@@ -338,7 +340,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     try {
       const next = await api.disableSystemProxy();
       setSysProxy(next);
-      ui.notify('已临时关闭 Windows 系统代理，关闭 TUN 或退出应用时将自动恢复', 'success');
+      ui.notify(`已临时关闭 ${osLabel} 系统代理，关闭 TUN 或退出应用时将自动恢复`, 'success');
     } catch (err) {
       ui.notify(`关闭系统代理失败：${errorMessage(err)}`, 'error');
     } finally {
@@ -352,7 +354,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     try {
       const next = await api.restoreSystemProxy();
       setSysProxy(next);
-      ui.notify('已恢复原 Windows 系统代理设置', 'info');
+      ui.notify(`已恢复原 ${osLabel} 系统代理设置`, 'info');
     } catch (err) {
       ui.notify(`恢复系统代理失败：${errorMessage(err)}`, 'error');
     } finally {
@@ -433,7 +435,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
       if (!picked) return;
       await api.addAppRule({
         enabled: true,
-        label: picked.name.replace(/\.exe$/i, ''),
+        label: picked.name.replace(/\.(?:exe|app)$/i, ''),
         matchType: 'process_path',
         matchValue: picked.path,
         targetNodeId: nodes[0]?.id ?? DIRECT_NODE_ID,
@@ -545,7 +547,11 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
             <div>
               <h2>虚拟网卡状态与默认出口</h2>
               <p className="card-sub">
-                首次开启会请求一次 Windows 管理员权限创建虚拟网卡 PrismXTUN，之后修改规则可免弹窗热重载，关闭应用自动清理。
+                {hostPlatform === 'win32'
+                  ? '首次开启会请求一次 Windows 管理员权限创建虚拟网卡 PrismXTUN，之后修改规则可免弹窗热重载，关闭应用自动清理。'
+                  : hostPlatform === 'darwin'
+                    ? '首次开启会请求 macOS 管理员授权创建虚拟网卡 utun，之后修改规则可免弹窗热重载，关闭应用自动清理。'
+                    : '首次开启会请求 Linux 管理员权限创建虚拟网卡 prismx0，之后修改规则可免弹窗热重载，关闭应用自动清理。'}
               </p>
             </div>
             <span className={`chip ${coreStatus.tunRunning ? 'chip-ok' : ''}`}>
@@ -601,6 +607,17 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               <span>严格路由 (Strict Route，防止少数软件绕过 TUN)</span>
             </label>
 
+            <label className="toggle-switch">
+              <input
+                type="checkbox"
+                checked={Boolean(tunSettings.ipv4OnlyDns)}
+                onChange={(e) =>
+                  void api.updateTunSettings({ ipv4OnlyDns: e.target.checked }).then(onRefresh)
+                }
+              />
+              <span>仅 IPv4 DNS 解析（适合 IPv4 节点，防 AAAA 超时）</span>
+            </label>
+
             <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>TUN 协议栈：</span>
               <select
@@ -642,7 +659,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
             <div className="inline-alert warn" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
               <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <AlertIcon size={14} />
-                检测到 Windows 系统代理已开启（{sysProxy.server || '已启用'}），这会导致遵循系统代理的软件优先走第三方代理、无法按进程分流。
+                检测到 {osLabel} 系统代理已开启（{sysProxy.server || '已启用'}），这会导致遵循系统代理的软件优先走第三方代理、无法按进程分流。
               </span>
               <button
                 type="button"
@@ -658,7 +675,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
             <div className="inline-alert" style={{ justifyContent: 'space-between', flexWrap: 'wrap', background: 'var(--bg-subtle)', border: '1px solid var(--border)' }}>
               <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <ShieldIcon size={14} />
-                已为你临时关闭原 Windows 系统代理，关闭 TUN 或退出 PrismX 时将自动恢复。
+                已为你临时关闭原 {osLabel} 系统代理，关闭 TUN 或退出 PrismX 时将自动恢复。
               </span>
               <button
                 type="button"
@@ -701,7 +718,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 重新扫描
               </button>
               <button type="button" className="btn btn-sm" onClick={() => void handlePickExe()}>
-                <FolderIcon size={13} /> 选择本地 .exe
+                <FolderIcon size={13} /> {hostPlatform === 'win32' ? '选择本地 .exe' : '选择本地应用'}
               </button>
               <button type="button" className="btn btn-sm" onClick={() => setManualOpen(true)}>
                 <KeyboardIcon size={13} /> 手动输入进程名
@@ -754,7 +771,11 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               <span className="spinner" /> 正在自动扫描电脑已安装及运行中的软件…
             </div>
           ) : filteredApps.length === 0 ? (
-            <div className="empty-state">没有匹配的软件，可切换筛选条件或点击「选择本地 .exe」。</div>
+            <div className="empty-state">
+              {hostPlatform === 'win32'
+                ? '没有匹配的软件，可切换筛选条件或点击「选择本地 .exe」。'
+                : '没有匹配的软件，可切换筛选条件或点击「选择本地应用」。'}
+            </div>
           ) : (
             <div className="app-list">
               {filteredApps.map((appItem) => {
@@ -1038,8 +1059,18 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 value={manualMatch}
                 onChange={(e) => setManualMatch(e.target.value as 'process_name' | 'process_path')}
               >
-                <option value="process_name">进程名（如 Telegram.exe、chrome.exe）</option>
-                <option value="process_path">完整路径（如 C:\Program Files\...\app.exe）</option>
+                <option value="process_name">
+                  {hostPlatform === 'win32'
+                    ? '进程名（如 Telegram.exe、chrome.exe）'
+                    : '进程名（如 Telegram、firefox）'}
+                </option>
+                <option value="process_path">
+                  {hostPlatform === 'win32'
+                    ? '完整路径（如 C:\\Program Files\\...\\app.exe）'
+                    : hostPlatform === 'darwin'
+                      ? '完整路径（如 /Applications/Telegram.app/Contents/MacOS/Telegram）'
+                      : '完整路径（如 /usr/bin/firefox）'}
+                </option>
               </select>
             </label>
             <label className="field">
@@ -1048,7 +1079,17 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 className="input"
                 value={manualValue}
                 onChange={(e) => setManualValue(e.target.value)}
-                placeholder={manualMatch === 'process_name' ? 'Telegram.exe' : 'C:\\path\\to\\app.exe'}
+                placeholder={
+                  manualMatch === 'process_name'
+                    ? hostPlatform === 'win32'
+                      ? 'Telegram.exe'
+                      : 'Telegram'
+                    : hostPlatform === 'win32'
+                      ? 'C:\\path\\to\\app.exe'
+                      : hostPlatform === 'darwin'
+                        ? '/Applications/Telegram.app/Contents/MacOS/Telegram'
+                        : '/usr/bin/firefox'
+                }
                 required
               />
             </label>

@@ -156,14 +156,19 @@ const curlCmd = process.platform === 'win32' ? 'curl.exe' : 'curl';
 let downloadUrl = `https://github.com/SagerNet/sing-box/releases/download/${DEFAULT_VERSION}/${target.fallbackAsset}`;
 
 try {
+  const headers = ['-H', 'User-Agent: prismx-setup'];
+  const githubToken = (process.env.GITHUB_TOKEN || '').trim();
+  if (githubToken) {
+    // Never log the token; only forward it to curl when it is actually set.
+    headers.push('-H', `Authorization: Bearer ${githubToken}`);
+  }
   const apiOut = execFileSync(
     curlCmd,
     [
       '-fsSL',
       '--max-time',
       '15',
-      '-H',
-      'User-Agent: prismx-setup',
+      ...headers,
       'https://api.github.com/repos/SagerNet/sing-box/releases/latest',
     ],
     { encoding: 'utf8' }
@@ -197,22 +202,52 @@ if (fs.existsSync(tempExtract)) {
 fs.mkdirSync(tempExtract, { recursive: true });
 
 if (target.archiveKind === 'zip') {
-  if (process.platform === 'win32') {
-    execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-Command',
-        `Expand-Archive -Path '${tempArchive.replace(/'/g, "''")}' -DestinationPath '${tempExtract.replace(/'/g, "''")}' -Force`,
-      ],
-      { stdio: 'inherit' }
-    );
-  } else {
-    // bsdtar on macOS/Linux can unpack zips too; only relevant if a POSIX host
-    // was asked to prefetch the Windows build.
+  // `tar -xf` unpacks zips natively on Win10+/Server2022 (bsdtar) and on
+  // macOS/Linux, so try it first everywhere.
+  let tarOk = false;
+  try {
     execFileSync('tar', ['-xf', tempArchive, '-C', tempExtract], { stdio: 'inherit' });
+    tarOk = true;
+  } catch {
+    tarOk = false;
+  }
+
+  if (!tarOk || !findBinary(tempExtract, target.binaryName)) {
+    if (process.platform === 'win32') {
+      // Start from a clean directory so .NET never collides with partial tar output.
+      fs.rmSync(tempExtract, { recursive: true, force: true });
+      fs.mkdirSync(tempExtract, { recursive: true });
+      // Explicit 2-arg .NET call (paths passed via env): immune to the PS7
+      // Microsoft.PowerShell.Archive module conflict that can break Expand-Archive.
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:PX_ZIP_SRC, $env:PX_ZIP_DST)',
+        ],
+        {
+          env: { ...process.env, PX_ZIP_SRC: tempArchive, PX_ZIP_DST: tempExtract },
+          stdio: 'inherit',
+        }
+      );
+    } else {
+      // bsdtar on macOS/Linux can unpack zips too, but fall back explicitly when
+      // a POSIX host was asked to prefetch (or cross-package) the Windows build.
+      fs.rmSync(tempExtract, { recursive: true, force: true });
+      fs.mkdirSync(tempExtract, { recursive: true });
+      let unzipOk = false;
+      try {
+        execFileSync('unzip', ['-oq', tempArchive, '-d', tempExtract], { stdio: 'inherit' });
+        unzipOk = true;
+      } catch {
+        unzipOk = false;
+      }
+      if (!unzipOk || !findBinary(tempExtract, target.binaryName)) {
+        execFileSync('python3', ['-m', 'zipfile', '-e', tempArchive, tempExtract], { stdio: 'inherit' });
+      }
+    }
   }
 } else {
   // `tar -xzf` works on macOS, Linux and Windows (bsdtar shipped with Win10+),

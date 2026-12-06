@@ -149,6 +149,27 @@ fs.copyFileSync(path.join(root, 'dist', 'mcp', 'server.cjs'), path.join(scriptsO
 /* desktop entry                                                              */
 /* -------------------------------------------------------------------------- */
 
+// Wrapper launcher: drops to --no-sandbox when chrome-sandbox is missing,
+// not SUID, or not owned by root (the common case for unprivileged installs).
+const launcherPath = path.join(outDir, 'prismx-launch.sh');
+fs.writeFileSync(
+  launcherPath,
+  [
+    '#!/usr/bin/env bash',
+    'set -euo pipefail',
+    'DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+    'SANDBOX="$DIR/chrome-sandbox"',
+    'if [ -f "$SANDBOX" ] && [ -u "$SANDBOX" ] && [ "$(stat -c \'%u\' "$SANDBOX" 2>/dev/null || echo 1)" = "0" ]; then',
+    '  exec "$DIR/prismx" "$@"',
+    'else',
+    '  exec "$DIR/prismx" --no-sandbox "$@"',
+    'fi',
+    '',
+  ].join('\n'),
+  'utf8'
+);
+fs.chmodSync(launcherPath, 0o755);
+
 const desktopEntry = [
   '[Desktop Entry]',
   'Type=Application',
@@ -156,7 +177,7 @@ const desktopEntry = [
   'Name=PrismX',
   'GenericName=Web Browser',
   `Comment=${String(pkg.description || 'PrismX multi-IP browser').split('\n')[0]}`,
-  'Exec=prismx %U',
+  'Exec=prismx-launch.sh %U',
   'Icon=prismx',
   'Terminal=false',
   'Categories=Network;WebBrowser;',
@@ -181,9 +202,10 @@ const singboxMb = (fs.statSync(singboxOut).size / 1024 / 1024).toFixed(1);
 console.log('');
 console.log(`READY: ${rel(outDir)} (linux-${arch})`);
 console.log(`  launcher  : ${rel(prismxBinary)} (${runtimeMb} MB, 0755)`);
+console.log(`  wrapper   : ${rel(launcherPath)} (0755, falls back to --no-sandbox when chrome-sandbox is not setuid-root)`);
 console.log(`  app       : resources/app (package.json + dist)`);
 console.log(`  sidecars  : resources/bin/sing-box (${singboxMb} MB, 0755), resources/scripts/{tun-helper,mcp-server}.cjs`);
-console.log(`  desktop   : ${rel(desktopPath)}`);
+console.log(`  desktop   : ${rel(desktopPath)} (Exec=prismx-launch.sh %U)`);
 if (process.platform !== 'linux') {
   console.log(
     `NOTE: packaged on ${process.platform}; the Linux runtime was not executed here (chrome-sandbox may need root:root 4755 or --no-sandbox).`
