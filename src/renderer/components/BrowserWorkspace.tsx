@@ -8,12 +8,14 @@ import {
   makeCountryTargetId,
   resolveTargetNode,
 } from '../../shared/countryGroups';
+import { getSearchEngineDisplay, SEARCH_ENGINE_PRESETS } from '../../shared/searchEngines';
 import type {
   AgentActionLogEntry,
   AgentPageSnapshot,
   AgentServerStatus,
   AiAgentSettings,
   BookmarkItem,
+  BrowserSettings,
   BrowserTabState,
   DownloadItem,
   FindResultPayload,
@@ -21,6 +23,7 @@ import type {
   InstalledExtension,
   McpServerInfo,
   ProxyNode,
+  SearchEngineId,
   ViewportBounds,
 } from '../../shared/types';
 import { api, DIRECT_NODE_ID, HOME_URL } from '../lib/api';
@@ -82,6 +85,7 @@ export interface BrowserWorkspaceProps {
   history: HistoryItem[];
   downloads: DownloadItem[];
   extensions: InstalledExtension[];
+  browserSettings: BrowserSettings;
   aiSettings: AiAgentSettings;
   agentStatus: AgentServerStatus;
   agentLogs: AgentActionLogEntry[];
@@ -113,11 +117,10 @@ export interface BrowserWorkspaceProps {
   onOpenSettings: (tab?: 'nodes' | 'subs' | 'core') => void;
 }
 
-const QUICK_SITES = [
+const BASE_QUICK_SITES = [
   { title: 'ip.sb 出口检测', subtitle: '查看 IP 与国家城市', url: 'https://api.ip.sb/geoip' },
   { title: 'httpbin IP', subtitle: '轻量对比多标签 IP', url: 'https://httpbin.org/ip' },
   { title: 'Whoer 匿名检测', subtitle: '检测 WebRTC 与指纹', url: 'https://whoer.net/' },
-  { title: 'Bing 搜索', subtitle: '日常网页浏览测试', url: 'https://www.bing.com/' },
 ];
 
 interface HoverCardState {
@@ -147,6 +150,7 @@ export default function BrowserWorkspace({
   history,
   downloads,
   extensions,
+  browserSettings,
   aiSettings,
   agentStatus,
   agentLogs,
@@ -210,6 +214,21 @@ export default function BrowserWorkspace({
 
   const isSplit = Boolean(splitTab && activeTab && splitTab.id !== activeTab.id);
   const isHome = !isSplit && (!activeTab || activeTab.url === HOME_URL);
+  const searchDisplay = useMemo(
+    () => getSearchEngineDisplay(browserSettings),
+    [browserSettings],
+  );
+  const quickSites = useMemo(
+    () => [
+      ...BASE_QUICK_SITES,
+      {
+        title: `${searchDisplay.name} 搜索`,
+        subtitle: '当前默认搜索引擎',
+        url: searchDisplay.homeUrl,
+      },
+    ],
+    [searchDisplay.name, searchDisplay.homeUrl],
+  );
 
   useEffect(() => {
     const off = api.onTestProgress((progress) => setTestProgress(progress));
@@ -618,8 +637,35 @@ export default function BrowserWorkspace({
                     <input
                       value={homeQuery}
                       onChange={(e) => setHomeQuery(e.target.value)}
-                      placeholder="输入网址或搜索内容…"
+                      placeholder={`在 ${searchDisplay.name} 上搜索，或输入网址…`}
                     />
+                    <select
+                      className="select"
+                      aria-label="切换默认搜索引擎"
+                      title="切换默认搜索引擎"
+                      style={{
+                        height: 28,
+                        fontSize: 12,
+                        border: 'none',
+                        background: 'var(--surface-0)',
+                        color: 'var(--text-soft)',
+                        borderRadius: 99,
+                        padding: '0 8px',
+                      }}
+                      value={browserSettings?.searchEngine ?? 'bing'}
+                      onChange={(e) => {
+                        const next = e.target.value as SearchEngineId;
+                        void api.updateBrowserSettings({ searchEngine: next }).then(() => onStateRefresh());
+                      }}
+                    >
+                      <option value="bing">{SEARCH_ENGINE_PRESETS.bing.label}</option>
+                      <option value="google">{SEARCH_ENGINE_PRESETS.google.label}</option>
+                      <option value="duckduckgo">{SEARCH_ENGINE_PRESETS.duckduckgo.label}</option>
+                      <option value="baidu">{SEARCH_ENGINE_PRESETS.baidu.label}</option>
+                      {browserSettings?.searchEngine === 'custom' ? (
+                        <option value="custom">{SEARCH_ENGINE_PRESETS.custom.label}</option>
+                      ) : null}
+                    </select>
                     <button type="submit" className="btn btn-primary btn-sm">
                       前往
                     </button>
@@ -780,7 +826,7 @@ export default function BrowserWorkspace({
                       <h2>快速访问与 IP 验证</h2>
                     </div>
                     <div className="quick-tiles">
-                      {QUICK_SITES.map((site) => (
+                      {quickSites.map((site) => (
                         <button
                           key={site.url}
                           type="button"

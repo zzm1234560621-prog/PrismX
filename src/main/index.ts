@@ -19,6 +19,7 @@ import type {
   AppStateSnapshot,
   BatchTestProgress,
   BookmarkItem,
+  BrowserSettings,
   ConnectedAgentInfo,
   DownloadItem,
   InstalledAppInfo,
@@ -2104,6 +2105,11 @@ function registerIpcHandlers(): void {
   ipcMain.handle('systemProxy:status', () => getSystemProxyStatus());
   ipcMain.handle('systemProxy:disable', () => disableSystemProxy());
   ipcMain.handle('systemProxy:restore', () => restoreSystemProxy());
+  ipcMain.handle('browser:updateSettings', (_event, patch: Partial<BrowserSettings>) => {
+    const next = store.setBrowserSettings(patch);
+    broadcastState();
+    return next;
+  });
 
   // Frameless Edge/Chrome window controls (scoped per window + new window)
   ipcMain.handle(
@@ -2440,6 +2446,7 @@ async function createBrowserWindow(options?: {
   });
 
   const tm = new TabManager(win, () => store.getNodes(), {
+    getBrowserSettings: () => store.getBrowserSettings(),
     onTabsChanged: (payload) => {
       safeSend(win, 'events:tabsUpdated', payload);
     },

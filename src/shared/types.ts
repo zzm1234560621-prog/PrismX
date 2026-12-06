@@ -367,6 +367,13 @@ export interface LogEntry {
   message: string;
 }
 
+export type SearchEngineId = 'bing' | 'google' | 'duckduckgo' | 'baidu' | 'custom';
+
+export interface BrowserSettings {
+  searchEngine: SearchEngineId;
+  customSearchUrl?: string;
+}
+
 export interface AppStateSnapshot {
   nodes: ProxyNode[];
   subscriptions: Subscription[];
@@ -375,6 +382,7 @@ export interface AppStateSnapshot {
   history: HistoryItem[];
   extensions: InstalledExtension[];
   tunSettings: TunSettings;
+  browserSettings: BrowserSettings;
   aiSettings: AiAgentSettings;
   aiSkills: AiSkill[];
   aiTasks: AiTaskRecord[];
@@ -491,6 +499,7 @@ export interface ElectronAPI {
   updateAppRule: (rule: AppRouteRule) => Promise<void>;
   deleteAppRule: (ruleId: string) => Promise<void>;
   updateTunSettings: (settings: Partial<TunSettings>) => Promise<TunSettings>;
+  updateBrowserSettings: (settings: Partial<BrowserSettings>) => Promise<BrowserSettings>;
   startTun: () => Promise<CoreStatus>;
   stopTun: () => Promise<CoreStatus>;
   reloadTun: () => Promise<CoreStatus>;

@@ -1,5 +1,6 @@
-import { useState } from 'react';
-import type { AppStateSnapshot, LogEntry } from '../../shared/types';
+import { useEffect, useState } from 'react';
+import type { AppStateSnapshot, LogEntry, SearchEngineId } from '../../shared/types';
+import { SEARCH_ENGINE_PRESETS } from '../../shared/searchEngines';
 import { api } from '../lib/api';
 import { errorMessage } from '../lib/format';
 import { FolderIcon, ReloadIcon, ServerIcon, TerminalIcon, ZapIcon } from '../lib/Icons';
@@ -30,7 +31,37 @@ export default function SettingsView({
 }: SettingsViewProps) {
   const ui = useUi();
   const [restarting, setRestarting] = useState(false);
-  const { coreStatus, nodes, subscriptions } = snapshot;
+  const { coreStatus, nodes, subscriptions, browserSettings } = snapshot;
+  const [customUrlDraft, setCustomUrlDraft] = useState(browserSettings?.customSearchUrl ?? '');
+
+  useEffect(() => {
+    setCustomUrlDraft(browserSettings?.customSearchUrl ?? '');
+  }, [browserSettings?.customSearchUrl]);
+
+  const handleEngineChange = async (engine: SearchEngineId) => {
+    try {
+      await api.updateBrowserSettings({ searchEngine: engine });
+      await onRefresh();
+      ui.notify(`默认搜索引擎已切换为：${SEARCH_ENGINE_PRESETS[engine].label}`, 'success');
+    } catch (err) {
+      ui.notify(`保存搜索引擎失败：${errorMessage(err)}`, 'error');
+    }
+  };
+
+  const handleSaveCustomUrl = async () => {
+    const trimmed = customUrlDraft.trim();
+    if (!/^https?:\/\/.+/i.test(trimmed)) {
+      ui.notify('请输入以 http:// 或 https:// 开头的搜索模板（可用 %s 代表关键词）', 'error');
+      return;
+    }
+    try {
+      await api.updateBrowserSettings({ searchEngine: 'custom', customSearchUrl: trimmed });
+      await onRefresh();
+      ui.notify('自定义搜索引擎已保存', 'success');
+    } catch (err) {
+      ui.notify(`保存失败：${errorMessage(err)}`, 'error');
+    }
+  };
 
   const handleRestartBrowserCore = async () => {
     if (restarting) return;
@@ -80,13 +111,57 @@ export default function SettingsView({
             className={`seg-tab${activeTab === 'core' ? ' is-active' : ''}`}
             onClick={() => onTabChange('core')}
           >
-            <TerminalIcon size={14} /> 内核与日志
+            <TerminalIcon size={14} /> 通用与内核
           </button>
         </div>
       </header>
 
       {activeTab === 'core' ? (
         <div className="view-scroll">
+          <section className="card">
+            <div className="card-head">
+              <div>
+                <h2>浏览器与默认搜索引擎</h2>
+                <p className="card-sub">设置地址栏与新标签页搜索框的默认搜索引擎，切换后立即生效。</p>
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>默认搜索引擎：</span>
+                <select
+                  className="select"
+                  value={browserSettings?.searchEngine ?? 'bing'}
+                  onChange={(e) => void handleEngineChange(e.target.value as SearchEngineId)}
+                >
+                  <option value="bing">{SEARCH_ENGINE_PRESETS.bing.label}</option>
+                  <option value="google">{SEARCH_ENGINE_PRESETS.google.label}</option>
+                  <option value="duckduckgo">{SEARCH_ENGINE_PRESETS.duckduckgo.label}</option>
+                  <option value="baidu">{SEARCH_ENGINE_PRESETS.baidu.label}</option>
+                  <option value="custom">{SEARCH_ENGINE_PRESETS.custom.label}</option>
+                </select>
+              </label>
+
+              {browserSettings?.searchEngine === 'custom' ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 280 }}>
+                  <input
+                    className="input"
+                    style={{ flex: 1 }}
+                    value={customUrlDraft}
+                    onChange={(e) => setCustomUrlDraft(e.target.value)}
+                    placeholder="https://www.google.com/search?q=%s"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => void handleSaveCustomUrl()}
+                  >
+                    保存模板
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </section>
+
           <section className="card">
             <div className="card-head">
               <div>

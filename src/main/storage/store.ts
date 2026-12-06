@@ -8,12 +8,14 @@ import type {
   AiUsageStats,
   AppRouteRule,
   BookmarkItem,
+  BrowserSettings,
   HistoryItem,
   InstalledExtension,
   ProxyNode,
   Subscription,
   TunSettings,
 } from '../../shared/types';
+import { isValidSearchEngineId } from '../../shared/searchEngines';
 
 export interface PersistedState {
   nodes: ProxyNode[];
@@ -23,6 +25,7 @@ export interface PersistedState {
   history: HistoryItem[];
   extensions: InstalledExtension[];
   tunSettings: TunSettings;
+  browserSettings: BrowserSettings;
   aiSettings: AiAgentSettings;
   aiSkills: AiSkill[];
   aiTasks: AiTaskRecord[];
@@ -119,6 +122,13 @@ export function createDefaultAiStats(): AiUsageStats {
   };
 }
 
+export function createDefaultBrowserSettings(): BrowserSettings {
+  return {
+    searchEngine: 'bing',
+    customSearchUrl: '',
+  };
+}
+
 /** Fresh default persisted state. */
 export function createDefaultState(): PersistedState {
   return {
@@ -129,6 +139,7 @@ export function createDefaultState(): PersistedState {
     history: [],
     extensions: [],
     tunSettings: createDefaultTunSettings(),
+    browserSettings: createDefaultBrowserSettings(),
     aiSettings: createDefaultAiSettings(),
     aiSkills: createDefaultAiSkills(),
     aiTasks: [],
@@ -233,6 +244,19 @@ function sanitizeAiSettings(value: unknown): AiAgentSettings {
         ? value['highlightActions']
         : defaults.highlightActions,
   };
+}
+
+function sanitizeBrowserSettings(value: unknown): BrowserSettings {
+  const defaults = createDefaultBrowserSettings();
+  if (!isRecord(value)) return defaults;
+  const searchEngine = isValidSearchEngineId(value['searchEngine'])
+    ? value['searchEngine']
+    : defaults.searchEngine;
+  const customSearchUrl =
+    typeof value['customSearchUrl'] === 'string'
+      ? value['customSearchUrl'].trim()
+      : defaults.customSearchUrl;
+  return { searchEngine, customSearchUrl };
 }
 
 function sanitizeAiStats(value: unknown): AiUsageStats {
@@ -370,6 +394,7 @@ export class StateStore {
       history: sanitizeArray<HistoryItem>(parsed['history'], 'history', this.warn),
       extensions: sanitizeArray<InstalledExtension>(parsed['extensions'], 'extensions', this.warn),
       tunSettings: sanitizeTunSettings(parsed['tunSettings']),
+      browserSettings: sanitizeBrowserSettings(parsed['browserSettings']),
       aiSettings: sanitizeAiSettings(parsed['aiSettings']),
       aiSkills: loadedSkills,
       aiTasks: sanitizeArray<AiTaskRecord>(parsed['aiTasks'], 'aiTasks', this.warn).slice(0, 100),
@@ -396,6 +421,12 @@ export class StateStore {
         this.state.tunSettings = sanitizeTunSettings({
           ...this.state.tunSettings,
           ...partial.tunSettings,
+        });
+      }
+      if (partial.browserSettings !== undefined) {
+        this.state.browserSettings = sanitizeBrowserSettings({
+          ...this.state.browserSettings,
+          ...partial.browserSettings,
         });
       }
       if (partial.aiSettings !== undefined) {
@@ -458,6 +489,16 @@ export class StateStore {
     this.state.tunSettings = sanitizeTunSettings({ ...this.state.tunSettings, ...patch });
     if (persist) this.persist();
     return this.state.tunSettings;
+  }
+
+  getBrowserSettings(): BrowserSettings {
+    return this.state.browserSettings;
+  }
+
+  setBrowserSettings(patch: Partial<BrowserSettings>, persist = true): BrowserSettings {
+    this.state.browserSettings = sanitizeBrowserSettings({ ...this.state.browserSettings, ...patch });
+    if (persist) this.persist();
+    return this.state.browserSettings;
   }
 
   getBookmarks(): BookmarkItem[] {

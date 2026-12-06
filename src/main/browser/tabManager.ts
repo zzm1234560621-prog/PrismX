@@ -3,6 +3,7 @@ import path from 'node:path';
 import { session, WebContentsView } from 'electron';
 import type { BrowserWindow, NativeImage, NavigationHistory, Session, WebContents } from 'electron';
 import type {
+  BrowserSettings,
   BrowserTabState,
   DownloadItem,
   FindResultPayload,
@@ -11,11 +12,11 @@ import type {
   ViewportBounds,
 } from '../../shared/types';
 import { resolveTargetNode } from '../../shared/countryGroups';
+import { buildSearchUrl } from '../../shared/searchEngines';
 
 export const HOME_URL = 'about:home';
 export const HOME_TITLE = '新标签页';
 
-const SEARCH_PREFIX = 'https://www.bing.com/search?q=';
 const DIRECT_NODE_ID = 'direct';
 
 export interface TabsChangedPayload {
@@ -38,6 +39,7 @@ export interface TabManagerCallbacks {
   onDownloadUpdate?: (item: DownloadItem) => void;
   onHistoryVisit?: (visit: { url: string; title: string; nodeId: string }) => void;
   onSessionCreated?: (ses: Session) => Promise<void> | void;
+  getBrowserSettings?: () => BrowserSettings;
 }
 
 export interface DetachedTab {
@@ -79,7 +81,7 @@ function looksLikeHostOrIp(value: string): boolean {
   return host.includes('.');
 }
 
-export function normalizeUrl(input: string): string {
+export function normalizeUrl(input: string, browserSettings?: BrowserSettings): string {
   const raw = (input ?? '').trim();
   if (!raw) return HOME_URL;
   const lower = raw.toLowerCase();
@@ -90,7 +92,7 @@ export function normalizeUrl(input: string): string {
     const scheme = isLocalHost(splitHost(raw)) ? 'http' : 'https';
     return `${scheme}://${raw}`;
   }
-  return SEARCH_PREFIX + encodeURIComponent(raw);
+  return buildSearchUrl(raw, browserSettings);
 }
 
 function normalizeBounds(bounds: ViewportBounds): ViewportBounds | null {
@@ -138,7 +140,7 @@ export class TabManager {
   }
 
   normalizeUrl(input: string): string {
-    return normalizeUrl(input);
+    return normalizeUrl(input, this.callbacks.getBrowserSettings?.());
   }
 
   async applyProxyToSession(ses: Session, nodeId: string): Promise<number | null> {
@@ -163,7 +165,7 @@ export class TabManager {
     const partition =
       options.partition?.trim() || (incognito ? `incognito-${id}` : `persist:tab-${id}`);
     const nodeId = options.nodeId?.trim() || DIRECT_NODE_ID;
-    const url = normalizeUrl(options.url ?? '');
+    const url = normalizeUrl(options.url ?? '', this.callbacks.getBrowserSettings?.());
     const ses = session.fromPartition(partition);
 
     this.bindDownloadsForSession(ses);
@@ -293,7 +295,7 @@ export class TabManager {
     const tab = this.tabs.get(tabId);
     if (!tab) return;
 
-    const target = normalizeUrl(urlOrQuery);
+    const target = normalizeUrl(urlOrQuery, this.callbacks.getBrowserSettings?.());
 
     if (target === HOME_URL) {
       const wc = tab.view.webContents;

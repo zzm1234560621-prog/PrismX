@@ -7,6 +7,7 @@ import {
   groupNodesByCountry,
   resolveTargetNode,
 } from '../shared/countryGroups';
+import { getSearchEngineDisplay } from '../shared/searchEngines';
 import type {
   AgentActionLogEntry,
   AppStateSnapshot,
@@ -285,6 +286,10 @@ export default function App() {
   }, [activeTab?.id, activeTab?.url]);
 
   const nodes = snapshot?.nodes ?? [];
+  const searchDisplay = useMemo(
+    () => getSearchEngineDisplay(snapshot?.browserSettings),
+    [snapshot?.browserSettings],
+  );
   const bookmarks = snapshot?.bookmarks ?? [];
   const history = snapshot?.history ?? [];
   const extensions = snapshot?.extensions ?? [];
@@ -1001,7 +1006,7 @@ export default function App() {
               ref={addressRef}
               value={draftUrl}
               onChange={(e) => setDraftUrl(e.target.value)}
-              placeholder="在 Bing 上搜索，或者输入网址 (Ctrl+L)"
+              placeholder={`在 ${searchDisplay.name} 上搜索，或者输入网址 (Ctrl+L)`}
               spellCheck={false}
             />
             {activeTab && activeTab.url !== HOME_URL ? (
@@ -1149,6 +1154,7 @@ export default function App() {
               history={history}
               downloads={downloads}
               extensions={extensions}
+              browserSettings={snapshot.browserSettings}
               aiSettings={snapshot.aiSettings}
               agentStatus={snapshot.agentStatus}
               agentLogs={agentLogs}

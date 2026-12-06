@@ -27,6 +27,8 @@ import { describe, test } from 'node:test';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { CountryHealthMonitor, collectActiveTargets, computeResolvedTunSignature } from '../src/main/core/countryHealthMonitor.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
+import { buildSearchUrl, getSearchEngineDisplay } from '../src/shared/searchEngines.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
 import { TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, stringifySingboxConfig } from '../src/main/core/configBuilder.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { allocateLocalPort, decodeBase64Flexible, parseProxyInput } from '../src/main/parsers/proxyParser.ts';
@@ -2045,6 +2047,51 @@ function runExeAsync(exePath: string, args: string[]): Promise<{ code: number; s
     });
   });
 }
+
+describe('BrowserSettings & Search Engine presets', () => {
+  test('builds search URLs for Bing, Google (Chrome), DuckDuckGo, Baidu, custom templates and persists in StateStore', async () => {
+    assert.equal(buildSearchUrl('prismx proxy'), 'https://www.bing.com/search?q=prismx%20proxy');
+    assert.equal(
+      buildSearchUrl('prismx proxy', { searchEngine: 'google' }),
+      'https://www.google.com/search?q=prismx%20proxy'
+    );
+    assert.equal(
+      buildSearchUrl('prismx', { searchEngine: 'duckduckgo' }),
+      'https://duckduckgo.com/?q=prismx'
+    );
+    assert.equal(
+      buildSearchUrl('prismx', { searchEngine: 'baidu' }),
+      'https://www.baidu.com/s?wd=prismx'
+    );
+    assert.equal(
+      buildSearchUrl('hello world', {
+        searchEngine: 'custom',
+        customSearchUrl: 'https://kagi.com/search?q=%s',
+      }),
+      'https://kagi.com/search?q=hello%20world'
+    );
+    // Unsafe / non-HTTP custom templates safely fall back to Bing
+    assert.equal(
+      buildSearchUrl('test', { searchEngine: 'custom', customSearchUrl: 'javascript:alert(1)' }),
+      'https://www.bing.com/search?q=test'
+    );
+    assert.equal(getSearchEngineDisplay({ searchEngine: 'google' }).name, 'Google');
+
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-store-search-'));
+    try {
+      const store = new StateStore(dir);
+      store.load();
+      assert.equal(store.getBrowserSettings().searchEngine, 'bing');
+      store.setBrowserSettings({ searchEngine: 'google' });
+      const reloaded = new StateStore(dir);
+      reloaded.load();
+      assert.equal(reloaded.getBrowserSettings().searchEngine, 'google');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe(
   'Per-application process routing & isolation (real sing-box run)',
