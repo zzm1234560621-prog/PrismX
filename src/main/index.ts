@@ -1038,9 +1038,10 @@ function resolveRendererHtml(): string {
 }
 
 function fetchViaCurl(url: string): Promise<string> {
+  const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
   return new Promise((resolve, reject) => {
     execFile(
-      'curl.exe',
+      curlBin,
       ['-fsSL', '--max-time', '20', '-A', 'clash-verge/v1.7.7', url],
       { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, windowsHide: true },
       (err, stdout, stderr) => {
@@ -2006,27 +2007,62 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle('apps:pickExe', async (event) => {
     const parentWin = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
+    const dialogOpts: Electron.OpenDialogOptions =
+      process.platform === 'win32'
+        ? {
+            title: '选择要分流的应用程序 (.exe)',
+            properties: ['openFile'],
+            filters: [
+              { name: 'Windows 可执行程序', extensions: ['exe'] },
+              { name: '所有文件', extensions: ['*'] },
+            ],
+          }
+        : process.platform === 'darwin'
+          ? {
+              title: '选择要分流的应用程序 (.app 或可执行文件)',
+              properties: ['openFile'],
+              filters: [{ name: 'macOS 应用 / 可执行文件', extensions: ['app', '*'] }],
+            }
+          : {
+              title: '选择要分流的可执行程序',
+              properties: ['openFile'],
+              filters: [{ name: '所有文件', extensions: ['*'] }],
+            };
+
     const res = parentWin
-      ? await dialog.showOpenDialog(parentWin, {
-          title: '选择要分流的应用程序 (.exe)',
-          properties: ['openFile'],
-          filters: [
-            { name: 'Windows 可执行程序', extensions: ['exe'] },
-            { name: '所有文件', extensions: ['*'] },
-          ],
-        })
-      : await dialog.showOpenDialog({
-          title: '选择要分流的应用程序 (.exe)',
-          properties: ['openFile'],
-          filters: [
-            { name: 'Windows 可执行程序', extensions: ['exe'] },
-            { name: '所有文件', extensions: ['*'] },
-          ],
-        });
+      ? await dialog.showOpenDialog(parentWin, dialogOpts)
+      : await dialog.showOpenDialog(dialogOpts);
     if (res.canceled || res.filePaths.length === 0) return null;
-    const exePath = res.filePaths[0];
+    let exePath = res.filePaths[0];
+    let displayName = path.basename(exePath);
+
+    if (process.platform === 'darwin' && exePath.toLowerCase().endsWith('.app')) {
+      try {
+        if (fs.statSync(exePath).isDirectory()) {
+          const macOsDir = path.join(exePath, 'Contents', 'MacOS');
+          const plistPath = path.join(exePath, 'Contents', 'Info.plist');
+          let execName = '';
+          if (fs.existsSync(plistPath)) {
+            const plistRaw = fs.readFileSync(plistPath, 'utf8');
+            const m = /<key>\s*CFBundleExecutable\s*<\/key>\s*<string>\s*([^<]+?)\s*<\/string>/i.exec(plistRaw);
+            if (m?.[1]) execName = m[1].trim();
+          }
+          if (!execName && fs.existsSync(macOsDir)) {
+            execName = fs.readdirSync(macOsDir)[0] ?? '';
+          }
+          const candidate = execName ? path.join(macOsDir, execName) : '';
+          if (candidate && fs.existsSync(candidate)) {
+            displayName = path.basename(exePath, '.app');
+            exePath = candidate;
+          }
+        }
+      } catch {
+        // Keep selected path if .app inspection fails
+      }
+    }
+
     return {
-      name: path.basename(exePath),
+      name: displayName,
       path: exePath,
     };
   });
@@ -2747,5 +2783,11 @@ app.on('before-quit', (event) => {
 app.on('window-all-closed', () => {
   if (!isSmokeTest && process.platform !== 'darwin') {
     app.quit();
+  }
+});
+
+app.on('activate', () => {
+  if (!isSmokeTest && !capturePreviewDir && windows.size === 0) {
+    void createBrowserWindow({ initialTab: { url: 'about:home', nodeId: 'direct' } });
   }
 });

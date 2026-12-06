@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 5.7" />
   <img src="https://img.shields.io/badge/Core-sing--box%20v1.14-6366F1?style=flat-square" alt="sing-box v1.14" />
   <img src="https://img.shields.io/badge/MCP-21%20Tools-10B981?style=flat-square" alt="MCP 21 Tools" />
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows11&logoColor=white" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6?style=flat-square" alt="Windows | macOS | Linux" />
   <a href="https://github.com/zzm1234560621-prog/multiroute-browser/stargazers">
     <img src="https://img.shields.io/github/stars/zzm1234560621-prog/multiroute-browser?style=flat-square" alt="GitHub Stars" />
   </a>
@@ -121,9 +121,9 @@ flowchart LR
 
 ### Prerequisites
 
-- **OS**: Windows 10 / 11 (x64)
-- **Runtime**: Node.js 22+ (Node 24 LTS recommended) & npm (`npm.cmd` in PowerShell)
-- **Privileges**: Standard user works for all browser, extension, AI/MCP, and speedtest features; starting **Software Routing (`PrismXTUN`)** prompts once for UAC Administrator elevation.
+- **OS**: Windows 10 / 11 (x64), macOS 13+ (Apple Silicon / Intel), or Linux (x64 / arm64)
+- **Runtime**: Node.js 22+ (Node 24 LTS recommended) & npm (`npm.cmd` in Windows PowerShell)
+- **Privileges**: Standard user works for all browser, extension, AI/MCP, and speedtest features; starting **Software Routing (TUN)** prompts once for elevation (Windows UAC, macOS `osascript` admin dialog, or Linux `pkexec`).
 
 ### Run from Source
 
@@ -148,6 +148,8 @@ npm.cmd start
 | `npm.cmd test` | Run all **7 test suites / 27 tests** (proxy parser, real `sing-box check/run`, country grouping, `.zip`/CRX3 extensions, HTTP/MCP server + skills, `CountryHealthMonitor` failover, and `process_path` priority). |
 | `electron . --smoke-test` | Boot Electron headlessly to verify IPC registration, `TabManager`, `ExtensionManager`, and `sing-box` lifecycle (`SMOKE_TEST_OK`). |
 | `npm.cmd run package:win` | Package standalone portable Windows build into `release/PrismX-win-x64/PrismX.exe`. |
+| `npm run package:mac` | Package macOS `.app` bundle into `release/PrismX-darwin-<arch>/PrismX.app` (plus `.dmg` when `hdiutil` is available). |
+| `npm run package:linux` | Package Linux bundle into `release/PrismX-linux-<arch>/prismx` with `prismx.desktop`. |
 
 ---
 
@@ -261,9 +263,9 @@ multiroute-browser/
 
 ## 🗺 Roadmap
 
-- [ ] Pre-built GitHub Actions CI & signed Windows Releases
+- [x] GitHub Actions CI matrix across Windows, macOS & Linux (`.github/workflows/build.yml`)
+- [x] macOS & Linux TUN / helper parity (`utun`, `prismx0`, `.app` / `/proc` scanner, `osascript` / `pkexec` elevation)
 - [ ] Optional per-tab Canvas / Timezone / Language fingerprint presets aligned to exit country
-- [ ] macOS & Linux TUN / helper parity
 - [ ] Built-in traffic & per-rule bandwidth metrics from `sing-box` Clash API
 
 ---

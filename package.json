@@ -1,18 +1,20 @@
 {
   "name": "prismx",
   "version": "1.0.0",
-  "description": "PrismX — Local-first multi-IP Chromium browser, surgical Windows per-app TUN router & MCP/CDP AI agent workbench powered by sing-box.",
+  "description": "PrismX — Cross-platform (Windows, macOS & Linux) multi-IP Chromium browser, per-app TUN router & MCP/CDP AI agent workbench powered by sing-box.",
   "main": "dist/main/index.cjs",
   "scripts": {
     "download:singbox": "node scripts/download-singbox.mjs",
     "build:main": "node scripts/build-main.mjs",
     "build:renderer": "vite build",
-    "build": "npm.cmd run build:main && npm.cmd run build:renderer",
-    "start": "npm.cmd run build && electron .",
+    "build": "npm run build:main && npm run build:renderer",
+    "start": "npm run build && electron .",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/run-tests.mjs",
-    "package:win": "npm.cmd run build && node scripts/package-win.mjs",
-    "package:installer": "npm.cmd run package:win && node scripts/build-installer.mjs"
+    "package:win": "npm run build && node scripts/package-win.mjs",
+    "package:mac": "npm run build && node scripts/package-mac.mjs",
+    "package:linux": "npm run build && node scripts/package-linux.mjs",
+    "package:installer": "npm run package:win && node scripts/build-installer.mjs"
   },
   "dependencies": {
     "react": "^19.0.0",

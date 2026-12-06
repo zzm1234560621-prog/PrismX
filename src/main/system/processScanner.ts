@@ -1,4 +1,7 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { promisify } from 'node:util';
 
 import type { InstalledAppInfo, RunningProcessInfo } from '../../shared/types';
@@ -13,6 +16,12 @@ const QUERY_TIMEOUT_MS = 20_000;
 
 /** `Get-Process` on a busy machine can produce a few MB of JSON. */
 const QUERY_MAX_BUFFER = 32 * 1024 * 1024;
+
+/** `plutil` only reads a single property list, so a short timeout is plenty. */
+const PLUTIL_TIMEOUT_MS = 10_000;
+
+/** Property lists for an app bundle are tiny; anything larger is suspicious. */
+const PLIST_MAX_BUFFER = 4 * 1024 * 1024;
 
 /**
  * Enumerates every process that exposes an executable path (i.e. anything we
@@ -36,9 +45,88 @@ export const PROCESS_QUERY_SCRIPT = [
  * process name, which is what the "pick an app to route" UI wants.
  */
 export async function listRunningProcesses(): Promise<RunningProcessInfo[]> {
+  if (process.platform === 'darwin') {
+    const stdout = await runPosixPsQuery();
+    return parseMacPsOutput(stdout);
+  }
+
+  if (process.platform === 'linux') {
+    return listLinuxProcesses();
+  }
+
   const stdout = await runProcessQuery();
   return parseProcessList(stdout);
 }
+
+// ---------------------------------------------------------------------------
+// macOS: `ps` based process discovery
+// ---------------------------------------------------------------------------
+
+const PS_EXE = 'ps';
+
+/** `pid=,comm=` drops the header and prints the full executable path for `comm`. */
+const PS_ARGS = ['-axo', 'pid=,comm='] as const;
+
+async function runPosixPsQuery(): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync(PS_EXE, [...PS_ARGS], {
+      encoding: 'utf8',
+      timeout: QUERY_TIMEOUT_MS,
+      maxBuffer: QUERY_MAX_BUFFER,
+    });
+    return stdout;
+  } catch (error) {
+    throw new Error(
+      `Failed to enumerate running processes via ps: ${describeExecError(error)}`,
+      { cause: error },
+    );
+  }
+}
+
+/**
+ * Parses the output of `ps -axo pid=,comm=`.
+ *
+ * `comm` is right-aligned after the pid and may itself contain spaces (e.g.
+ * `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`), so the pid is
+ * matched as a leading run of digits and everything that follows is the path.
+ * Rows whose `comm` is not an absolute path (kernel threads report a bare
+ * command name such as `kernel_task`) are dropped: they cannot be routed by
+ * path.
+ *
+ * Duplicates are collapsed by exact path and the result is ordered by lowercased
+ * name, then pid, to match the picker's expectations. Exported for tests.
+ */
+export function parseMacPsOutput(stdout: string): RunningProcessInfo[] {
+  const text = typeof stdout === 'string' ? stdout : '';
+  const byPath = new Map<string, RunningProcessInfo>();
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const match = /^(\d+)\s+(.+)$/.exec(line);
+    if (!match) continue;
+
+    const pid = Number(match[1]);
+    if (!Number.isSafeInteger(pid)) continue;
+
+    const execPath = match[2].trim();
+    if (!execPath.startsWith('/')) continue;
+
+    if (byPath.has(execPath)) continue;
+
+    const name = path.posix.basename(execPath);
+    if (!name) continue;
+
+    byPath.set(execPath, { name, path: execPath, pid });
+  }
+
+  return [...byPath.values()].sort(comparePosixProcesses);
+}
+
+// ---------------------------------------------------------------------------
+// Windows: PowerShell 5.1 based discovery (unchanged)
+// ---------------------------------------------------------------------------
 
 const INSTALLED_APPS_PS_SCRIPT = `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -96,7 +184,26 @@ Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path } | ForEach-O
 @($apps.Values) | ConvertTo-Json -Compress
 `;
 
+/**
+ * Lists installable/routable applications for the current platform.
+ *
+ * Windows keeps the original PowerShell implementation; macOS walks the
+ * `.app` bundles in the standard application roots and Linux reads the XDG
+ * `.desktop` entries.
+ */
 export async function scanInstalledApps(): Promise<InstalledAppInfo[]> {
+  if (process.platform === 'darwin') {
+    return scanMacInstalledApps();
+  }
+
+  if (process.platform === 'linux') {
+    return scanLinuxInstalledApps();
+  }
+
+  return scanWindowsInstalledApps();
+}
+
+async function scanWindowsInstalledApps(): Promise<InstalledAppInfo[]> {
   const encoded = Buffer.from(INSTALLED_APPS_PS_SCRIPT, 'utf16le').toString('base64');
   let stdout = '';
   try {
@@ -142,13 +249,341 @@ export async function scanInstalledApps(): Promise<InstalledAppInfo[]> {
     });
   }
 
-  return result.sort((a, b) => {
-    const rank = (x: InstalledAppInfo) => (x.isSystem ? 2 : x.running ? 0 : 1);
-    const rDiff = rank(a) - rank(b);
-    if (rDiff !== 0) return rDiff;
-    return a.label.toLowerCase().localeCompare(b.label.toLowerCase());
-  });
+  return sortInstalledApps(result);
 }
+
+// ---------------------------------------------------------------------------
+// macOS: `.app` bundle discovery
+// ---------------------------------------------------------------------------
+
+/** Roots that hold `.app` bundles on macOS. */
+function macApplicationRoots(): string[] {
+  return [
+    '/Applications',
+    '/System/Applications',
+    path.join(os.homedir(), 'Applications'),
+  ];
+}
+
+interface MacBundleMetadata {
+  label: string;
+  bundleExecutable: string;
+}
+
+/**
+ * Reads `Contents/Info.plist` for a bundle.
+ *
+ * `plutil -convert json -o - <plist>` handles both binary and XML plists, which
+ * is the only reliable way to read modern bundles. When `plutil` is unavailable
+ * or the file is malformed we fall back to a plain XML regex over the raw file
+ * (only XML plists work in that case, which is fine for older bundles).
+ */
+async function readMacBundleMetadata(appDir: string): Promise<MacBundleMetadata | null> {
+  const fallbackLabel = path.basename(appDir).replace(/\.app$/i, '');
+  const plistPath = path.join(appDir, 'Contents', 'Info.plist');
+
+  let dict: Record<string, unknown> | null = null;
+  try {
+    const { stdout } = await execFileAsync(
+      'plutil',
+      ['-convert', 'json', '-o', '-', plistPath],
+      {
+        encoding: 'utf8',
+        timeout: PLUTIL_TIMEOUT_MS,
+        maxBuffer: PLIST_MAX_BUFFER,
+      },
+    );
+    const parsed = JSON.parse(stdout.trim() || 'null') as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      dict = parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Missing plist, non-zero exit or non-JSON output: try the XML fallback.
+    dict = null;
+  }
+
+  let bundleExecutable = dict ? asString(dict.CFBundleExecutable) : '';
+  let label = dict
+    ? asString(dict.CFBundleDisplayName) || asString(dict.CFBundleName)
+    : '';
+
+  if (!bundleExecutable) {
+    const plistXml = readTextFile(plistPath);
+    if (plistXml) {
+      bundleExecutable = plistStringValue(plistXml, 'CFBundleExecutable');
+      if (!label) {
+        label = plistStringValue(plistXml, 'CFBundleDisplayName')
+          || plistStringValue(plistXml, 'CFBundleName');
+      }
+    }
+  }
+
+  if (!bundleExecutable) return null;
+  return { label: label || fallbackLabel, bundleExecutable };
+}
+
+async function scanMacInstalledApps(): Promise<InstalledAppInfo[]> {
+  const runningPaths = new Set((await listRunningProcesses()).map((item) => item.path));
+  const apps = new Map<string, InstalledAppInfo>();
+
+  for (const root of macApplicationRoots()) {
+    for (const appDir of listMacAppBundles(root)) {
+      const metadata = await readMacBundleMetadata(appDir);
+      if (!metadata) continue;
+
+      const execPath = path.join(
+        appDir,
+        'Contents',
+        'MacOS',
+        metadata.bundleExecutable,
+      );
+      if (!isFile(execPath) || apps.has(execPath)) continue;
+
+      apps.set(execPath, {
+        label: metadata.label,
+        name: metadata.bundleExecutable,
+        path: execPath,
+        running: runningPaths.has(execPath),
+        isSystem: appDir.startsWith('/System/'),
+      });
+    }
+  }
+
+  return sortInstalledApps([...apps.values()]);
+}
+
+/**
+ * Finds `.app` bundles directly inside an application root, plus the ones nested
+ * one level down in `Utilities` (where macOS keeps Terminal, Activity Monitor,
+ * …). Deeper nesting is not part of the standard layout.
+ */
+function listMacAppBundles(root: string): string[] {
+  const bundles: string[] = [];
+
+  const collect = (dir: string): void => {
+    for (const name of readDirectoryNames(dir)) {
+      if (!name.toLowerCase().endsWith('.app')) continue;
+      const appDir = path.join(dir, name);
+      if (!isDirectory(appDir)) continue;
+      bundles.push(appDir);
+    }
+  };
+
+  collect(root);
+  collect(path.join(root, 'Utilities'));
+  return bundles;
+}
+
+// ---------------------------------------------------------------------------
+// Linux: /proc + XDG `.desktop` discovery
+// ---------------------------------------------------------------------------
+
+const LINUX_PROC_ROOT = '/proc';
+const LINUX_APPLICATION_ROOTS = ['/usr/share/applications', '/usr/local/share/applications'];
+
+function linuxApplicationRoots(): string[] {
+  return [
+    ...LINUX_APPLICATION_ROOTS,
+    path.join(os.homedir(), '.local/share/applications'),
+  ];
+}
+
+/**
+ * Lists running processes by walking `/proc/<pid>/exe`.
+ *
+ * The symlink target is the resolved executable path; processes that exit while
+ * we scan (or that belong to another user) simply fail to read and are skipped.
+ * Entries whose binary was replaced on disk report `" (deleted)"`, which is
+ * stripped so the path still matches an installed app.
+ */
+function listLinuxProcesses(): RunningProcessInfo[] {
+  const byPath = new Map<string, RunningProcessInfo>();
+
+  for (const entry of readDirectoryNames(LINUX_PROC_ROOT)) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (!Number.isSafeInteger(pid)) continue;
+
+    let exePath: string;
+    try {
+      exePath = fs.readlinkSync(path.posix.join(LINUX_PROC_ROOT, entry, 'exe'));
+    } catch {
+      // EACCES/ENOENT/ESRCH: not something we can route, keep going.
+      continue;
+    }
+
+    exePath = exePath.replace(/ \(deleted\)$/, '').trim();
+    if (!exePath.startsWith('/') || byPath.has(exePath)) continue;
+
+    const name = path.posix.basename(exePath);
+    if (!name) continue;
+
+    byPath.set(exePath, { name, path: exePath, pid });
+  }
+
+  return [...byPath.values()].sort(comparePosixProcesses);
+}
+
+async function scanLinuxInstalledApps(): Promise<InstalledAppInfo[]> {
+  const runningPaths = new Set((await listRunningProcesses()).map((item) => item.path));
+  const apps = new Map<string, InstalledAppInfo>();
+
+  for (const dir of linuxApplicationRoots()) {
+    for (const name of readDirectoryNames(dir)) {
+      if (!name.toLowerCase().endsWith('.desktop')) continue;
+
+      const content = readTextFile(path.join(dir, name));
+      if (!content) continue;
+
+      const entry = parseLinuxDesktopEntry(content);
+      if (!entry) continue;
+      // `Type` must be `Application`; headers, links (Type=Link) and in-app
+      // menu stubs (Type=Directory) are not routable executables.
+      if (entry.type.toLowerCase() !== 'application') continue;
+      if (entry.noDisplay) continue;
+      if (!entry.name || !entry.execRaw) continue;
+
+      const execPath = resolveLinuxExecutablePath(entry.execRaw);
+      if (!execPath || apps.has(execPath)) continue;
+
+      apps.set(execPath, {
+        label: entry.name,
+        name: path.posix.basename(execPath),
+        path: execPath,
+        running: runningPaths.has(execPath),
+        isSystem: isLinuxSystemPath(execPath),
+      });
+    }
+  }
+
+  return sortInstalledApps([...apps.values()]);
+}
+
+/**
+ * Parses one XDG desktop entry.
+ *
+ * Only the `[Desktop Entry]` group is considered. `Exec=` is normalised into the
+ * bare command token: field codes (`%u`, `%U`, `%f`, `%F`, `%i`, `%c`, `%k`, …)
+ * are placeholders rather than arguments, and the executable itself may be
+ * quoted when its path contains spaces.
+ *
+ * Returns `null` when the content is not a desktop entry at all (no
+ * `[Desktop Entry]` group). Exported for tests.
+ */
+export function parseLinuxDesktopEntry(
+  content: string,
+): { name: string; execRaw: string; noDisplay: boolean; type: string } | null {
+  const text = typeof content === 'string' ? content : '';
+  const values = new Map<string, string>();
+  let inDesktopEntry = false;
+  let sawDesktopEntry = false;
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+
+    if (line.startsWith('[')) {
+      inDesktopEntry = line.toLowerCase() === '[desktop entry]';
+      if (inDesktopEntry) sawDesktopEntry = true;
+      continue;
+    }
+
+    if (!inDesktopEntry) continue;
+
+    const separator = line.indexOf('=');
+    if (separator <= 0) continue;
+
+    const key = line.slice(0, separator).trim();
+    // Localised keys (`Name[zh_CN]`) are intentionally ignored.
+    if (!key || key.includes('[')) continue;
+
+    // The first occurrence wins, mirroring the XDG lookup order.
+    if (!values.has(key)) values.set(key, line.slice(separator + 1).trim());
+  }
+
+  if (!sawDesktopEntry) return null;
+
+  return {
+    name: values.get('Name') ?? '',
+    execRaw: extractExecCommand(values.get('Exec') ?? ''),
+    noDisplay: /^(true|1)$/i.test(values.get('NoDisplay') ?? ''),
+    type: values.get('Type') ?? '',
+  };
+}
+
+/** Drops XDG field codes and returns the command/binary token of `Exec=`. */
+function extractExecCommand(execValue: string): string {
+  const text = typeof execValue === 'string' ? execValue.trim() : '';
+  if (!text) return '';
+
+  const stripped = text.replace(/%[a-zA-Z%]/g, ' ').replace(/\s+/g, ' ').trim();
+  return firstShellToken(stripped);
+}
+
+/** Reads the first whitespace-delimited token, honouring single/double quotes. */
+function firstShellToken(input: string): string {
+  let token = '';
+  let quote: '"' | "'" | null = null;
+
+  for (const char of input) {
+    if (quote) {
+      if (char === quote) {
+        quote = null;
+      } else {
+        token += char;
+      }
+      continue;
+    }
+
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+
+    if (/\s/.test(char)) {
+      if (token) break;
+      continue;
+    }
+
+    token += char;
+  }
+
+  return token;
+}
+
+/**
+ * Resolves the executable for a desktop entry command: absolute/relative paths
+ * are taken as-is when they exist, bare names are looked up on `$PATH`.
+ */
+function resolveLinuxExecutablePath(command: string): string | null {
+  const token = command.trim();
+  if (!token) return null;
+
+  if (token.includes('/')) {
+    const absolute = path.posix.isAbsolute(token) ? token : path.posix.resolve('/', token);
+    return isExecutableFile(absolute) ? absolute : null;
+  }
+
+  for (const dir of linuxPathDirectories()) {
+    const candidate = path.posix.join(dir, token);
+    if (isExecutableFile(candidate)) return candidate;
+  }
+
+  return null;
+}
+
+function linuxPathDirectories(): string[] {
+  const rawPath = process.env.PATH ?? '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+  return rawPath.split(':').filter(Boolean);
+}
+
+function isLinuxSystemPath(execPath: string): boolean {
+  return ['/usr/bin/', '/bin/', '/sbin/'].some((prefix) => execPath.startsWith(prefix));
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
 
 async function runProcessQuery(): Promise<string> {
   try {
@@ -213,16 +648,16 @@ function toProcessInfo(entry: unknown): RunningProcessInfo | null {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
 
   const raw = entry as Record<string, unknown>;
-  const path = asString(raw.path);
-  if (!path) return null;
+  const exePath = asString(raw.path);
+  if (!exePath) return null;
 
   const pid = asInteger(raw.pid);
   if (pid === null) return null;
 
-  const name = asString(raw.name) || basename(path);
+  const name = asString(raw.name) || basename(exePath);
   const windowTitle = asString(raw.windowTitle);
 
-  return windowTitle ? { name, path, windowTitle, pid } : { name, path, pid };
+  return windowTitle ? { name, path: exePath, windowTitle, pid } : { name, path: exePath, pid };
 }
 
 function compareProcesses(a: RunningProcessInfo, b: RunningProcessInfo): number {
@@ -237,11 +672,94 @@ function compareProcesses(a: RunningProcessInfo, b: RunningProcessInfo): number 
   return a.pid - b.pid;
 }
 
+/** Ordering used by the POSIX parsers: alphabetical by name, then pid. */
+function comparePosixProcesses(a: RunningProcessInfo, b: RunningProcessInfo): number {
+  const aName = a.name.toLowerCase();
+  const bName = b.name.toLowerCase();
+  if (aName !== bName) return aName < bName ? -1 : 1;
+  return a.pid - b.pid;
+}
+
+/**
+ * Running, non-system apps first, then the rest alphabetically. Shared by every
+ * platform so the picker keeps one ordering.
+ */
+function sortInstalledApps(apps: InstalledAppInfo[]): InstalledAppInfo[] {
+  return apps.sort((a, b) => {
+    const rank = (x: InstalledAppInfo) => (x.isSystem ? 2 : x.running ? 0 : 1);
+    const rDiff = rank(a) - rank(b);
+    if (rDiff !== 0) return rDiff;
+    return a.label.toLowerCase().localeCompare(b.label.toLowerCase());
+  });
+}
+
 function normalizeOutput(stdout: string | Buffer | null | undefined): string {
   if (!stdout) return '';
   const text = typeof stdout === 'string' ? stdout : stdout.toString('utf8');
   // Windows tools occasionally prefix redirected UTF-8 output with a BOM.
   return text.replace(/^\uFEFF/, '').trim();
+}
+
+function readTextFile(filePath: string): string {
+  try {
+    return fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+function readDirectoryNames(dirPath: string): string[] {
+  try {
+    return fs.readdirSync(dirPath);
+  } catch {
+    return [];
+  }
+}
+
+function isFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isDirectory(dirPath: string): boolean {
+  try {
+    return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    const stats = fs.statSync(filePath);
+    if (!stats.isFile()) return false;
+    // Windows has no exec bit; POSIX needs at least one of them set.
+    return process.platform === 'win32' || (stats.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Extracts `<key>…</key><string>value</string>` from an XML property list. */
+function plistStringValue(plistXml: string, key: string): string {
+  const pattern = new RegExp(
+    `<key>\\s*${key}\\s*</key>\\s*<string>([\\s\\S]*?)</string>`,
+    'i',
+  );
+  const match = pattern.exec(plistXml);
+  return match ? decodeXmlEntities(match[1]).trim() : '';
+}
+
+function decodeXmlEntities(value: string): string {
+  return value
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
 }
 
 function asString(value: unknown): string {

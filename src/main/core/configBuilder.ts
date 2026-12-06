@@ -16,6 +16,7 @@ export const LOCAL_DNS_TAG = 'local-dns';
 export const DIRECT_OUTBOUND_TAG = 'direct';
 export const TUN_INBOUND_TAG = 'tun-in';
 export const TUN_INTERFACE_NAME = 'PrismXTUN';
+export const LINUX_TUN_INTERFACE_NAME = 'prismx0';
 export const TUN_GATEWAY_ADDRESS = '172.19.0.1/30';
 export const TUN_GATEWAY_ADDRESS_V6 = 'fdfe:dcba:9876::1/126';
 export const TUN_MTU = 1500;
@@ -144,31 +145,65 @@ function matchSpecificity(rule: AppRouteRule): number {
 
 const COMPANION_PROCESS_NAMES: Record<string, string[]> = {
   'antigravity.exe': ['language_server.exe', 'language_server_windows_x64.exe'],
+  'antigravity': ['language_server', 'language_server_macos_arm64', 'language_server_linux_x64'],
   'weixin.exe': ['WeChatAppEx.exe', 'wechatappex.exe'],
   'wechat.exe': ['WeChatAppEx.exe', 'wechatappex.exe'],
   'steam.exe': ['steamwebhelper.exe'],
+  'steam': ['steamwebhelper'],
 };
 
 const GENERIC_SHARED_DIRS_RE =
-  /^[a-z]:\\(?:|windows|windows\\system32|windows\\syswow64|program files|program files \(x86\)|programdata|temp|tmp|users\\[^\\]+|users\\[^\\]+\\(?:desktop|downloads|documents|appdata|appdata\\local|appdata\\local\\programs|appdata\\local\\temp|appdata\\roaming))$/i;
+  /^[a-z]:\\(?:|windows|windows\\system32|windows\\syswow64|windows\\system32\\windowspowershell\\v1\.0|program files|program files \(x86\)|programdata|programdata\\chocolatey\\bin|temp|tmp|users\\[^\\]+|users\\[^\\]+\\(?:desktop|downloads|documents|scoop\\shims|\.cargo\\bin|appdata|appdata\\local|appdata\\local\\programs|appdata\\local\\temp|appdata\\roaming))$/i;
+
+const POSIX_GENERIC_DIRS_RE =
+  /^\/(?:|bin|sbin|usr|usr\/bin|usr\/sbin|usr\/local|usr\/local\/bin|usr\/local\/sbin|opt|Applications|System\/Applications|tmp|var\/tmp|home\/[^/]+|Users\/[^/]+|Users\/[^/]+\/Applications)$/i;
+
+interface EmittedRuleMatch {
+  tier: 0 | 1 | 2;
+  prefixLen: number;
+  match: RouteRuleConfig;
+}
 
 /**
  * When a rule pins an app by its full `process_path` inside a dedicated install
- * folder, match helper subprocesses inside that folder too (e.g. Electron workers
- * or `resources\bin\language_server.exe`), while refusing shared system/temp roots.
+ * folder or macOS `.app` bundle, match helper subprocesses inside that folder
+ * too (e.g. Electron workers or `resources\bin\language_server.exe`), while
+ * refusing shared system/temp/package-manager roots.
  */
-function extractDedicatedAppDirRegex(exePath: string): string | null {
-  if (!/^[a-zA-Z]:[\\/]/.test(exePath)) return null;
-  const normalized = exePath.replace(/\//g, '\\');
-  const lastSep = normalized.lastIndexOf('\\');
-  if (lastSep <= 2) return null;
-  const dir = normalized.slice(0, lastSep).replace(/\\+$/, '');
-  if (!dir || GENERIC_SHARED_DIRS_RE.test(dir)) return null;
-  const escapedPrefix = `${dir}\\`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return `(?i)^${escapedPrefix}`;
+function extractDedicatedAppDirRegex(exePath: string): { regex: string; prefixLen: number } | null {
+  if (/^[a-zA-Z]:[\\/]/.test(exePath)) {
+    const normalized = exePath.replace(/\//g, '\\');
+    const lastSep = normalized.lastIndexOf('\\');
+    if (lastSep <= 2) return null;
+    const dir = normalized.slice(0, lastSep).replace(/\\+$/, '');
+    if (!dir || GENERIC_SHARED_DIRS_RE.test(dir)) return null;
+    const escapedPrefix = `${dir}\\`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return { regex: `(?i)^${escapedPrefix}`, prefixLen: dir.length };
+  }
+
+  if (exePath.startsWith('/')) {
+    const normalized = exePath.replace(/\/+$/, '');
+    const appIdx = normalized.toLowerCase().indexOf('.app/');
+    if (appIdx > 0) {
+      const bundleRoot = normalized.slice(0, appIdx + 4);
+      const escapedPrefix = `${bundleRoot}/`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return { regex: `^${escapedPrefix}`, prefixLen: bundleRoot.length };
+    }
+    const lastSlash = normalized.lastIndexOf('/');
+    if (lastSlash <= 0) return null;
+    const dir = normalized.slice(0, lastSlash);
+    if (!dir || POSIX_GENERIC_DIRS_RE.test(dir)) return null;
+    if (!/^\/(?:opt|usr\/lib|usr\/libexec|snap|home\/[^/]+\/(?:\.local\/share|Applications|opt)|Users\/[^/]+\/Applications)\/[^/]+/i.test(dir)) {
+      return null;
+    }
+    const escapedPrefix = `${dir}/`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return { regex: `^${escapedPrefix}`, prefixLen: dir.length };
+  }
+
+  return null;
 }
 
-function ruleMatches(rule: AppRouteRule): RouteRuleConfig[] {
+function buildRuleMatches(rule: AppRouteRule): EmittedRuleMatch[] {
   const raw = (rule.matchValue ?? '').trim();
   if (rule.matchType === 'process_name') {
     const lower = raw.toLowerCase();
@@ -181,19 +216,23 @@ function ruleMatches(rule: AppRouteRule): RouteRuleConfig[] {
         values.push(candidate);
       }
     }
-    return [{ process_name: values }];
+    return [{ tier: 2, prefixLen: 0, match: { process_name: values } }];
   }
+
   // Windows paths are case-insensitive for the OS, but sing-box compares the
   // resolved image path literally (verified on 1.14.7: an upper-cased path never
-  // matches). Emit a lower-cased alias so hand-typed paths keep working.
+  // matches). Emit a lower-cased alias so hand-typed Windows paths keep working.
   const lowerPath = raw.toLowerCase();
-  const pathValues = process.platform === 'win32' && lowerPath && lowerPath !== raw
-    ? [raw, lowerPath]
-    : [raw];
-  const matches: RouteRuleConfig[] = [{ [rule.matchType]: pathValues }];
-  const dirRegex = extractDedicatedAppDirRegex(raw);
-  if (dirRegex) {
-    matches.push({ process_path_regex: [dirRegex] });
+  const isWinPath = /^[a-zA-Z]:[\\/]/.test(raw) || process.platform === 'win32';
+  const pathValues = isWinPath && lowerPath && lowerPath !== raw ? [raw, lowerPath] : [raw];
+  const matches: EmittedRuleMatch[] = [{ tier: 0, prefixLen: raw.length, match: { [rule.matchType]: pathValues } }];
+  const dirInfo = extractDedicatedAppDirRegex(raw);
+  if (dirInfo) {
+    matches.push({
+      tier: 1,
+      prefixLen: dirInfo.prefixLen,
+      match: { process_path_regex: [dirInfo.regex] },
+    });
   }
   return matches;
 }
@@ -247,12 +286,15 @@ export function buildBrowserConfig(nodes: ProxyNode[]): SingboxConfig {
 export function buildTunConfig(
   nodes: ProxyNode[],
   rules: AppRouteRule[],
-  tunSettings: TunSettings
+  tunSettings: TunSettings,
+  targetPlatform: NodeJS.Platform = process.platform
 ): SingboxConfig {
   const safeNodes = Array.isArray(nodes) ? nodes : [];
   const safeRules = Array.isArray(rules) ? rules : [];
-  // Precise per-install rules first (see `matchSpecificity`); Array#sort is stable,
-  // so rules of the same kind keep the order the user configured them in.
+  // Sort user rules cleanly first, then expand into strict 3-tier precedence:
+  //   tier 0: exact `process_path` matches
+  //   tier 1: dedicated install-dir `process_path_regex` (longest dir prefix first)
+  //   tier 2: broad `process_name` matches (with companion helpers)
   const enabledRules = safeRules
     .filter((rule) => rule && rule.enabled)
     .sort((a, b) => matchSpecificity(a) - matchSpecificity(b));
@@ -292,11 +334,19 @@ export function buildTunConfig(
       : DEFAULT_TUN_STACK;
 
   // --- inbounds --------------------------------------------------------------
+  // On macOS, omitting interface_name allows sing-box to auto-allocate a free utunN device.
+  const tunInterfaceProps =
+    targetPlatform === 'win32'
+      ? { interface_name: TUN_INTERFACE_NAME }
+      : targetPlatform === 'linux'
+        ? { interface_name: LINUX_TUN_INTERFACE_NAME }
+        : {};
+
   const inbounds: InboundConfig[] = [
     {
       type: 'tun',
       tag: TUN_INBOUND_TAG,
-      interface_name: TUN_INTERFACE_NAME,
+      ...tunInterfaceProps,
       address: [TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6],
       mtu: TUN_MTU,
       auto_route: true,
@@ -307,6 +357,40 @@ export function buildTunConfig(
 
   // --- endpoints & outbounds -------------------------------------------------
   const { endpoints, outbounds } = splitEndpointsAndOutbounds(referenced);
+
+  // Build ordered expanded rule entries across the 3 precedence tiers
+  interface ExpandedRule {
+    tier: 0 | 1 | 2;
+    prefixLen: number;
+    seq: number;
+    match: RouteRuleConfig;
+    targetId: string;
+    resolvedId?: string;
+  }
+  const expandedRules: ExpandedRule[] = [];
+  let seq = 0;
+  for (const rule of enabledRules) {
+    const targetId = targetNodeIdOf(rule);
+    const resolvedId =
+      targetId === 'block' || targetId === DIRECT_OUTBOUND_TAG
+        ? undefined
+        : resolvedTargetIdMap.get(targetId);
+    for (const item of buildRuleMatches(rule)) {
+      expandedRules.push({
+        tier: item.tier,
+        prefixLen: item.prefixLen,
+        seq: seq++,
+        match: item.match,
+        targetId,
+        resolvedId,
+      });
+    }
+  }
+  expandedRules.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (a.tier === 1 && a.prefixLen !== b.prefixLen) return b.prefixLen - a.prefixLen;
+    return a.seq - b.seq;
+  });
 
   // --- dns -------------------------------------------------------------------
   const dnsServers: DnsServerConfig[] = [{ tag: LOCAL_DNS_TAG, type: 'local' }];
@@ -320,21 +404,14 @@ export function buildTunConfig(
   }
 
   const dnsRules: DnsRuleConfig[] = [
-    // Prevent browser-core sing-box.exe DNS queries from looping back through a proxy outbound
-    { process_name: ['sing-box.exe'], server: LOCAL_DNS_TAG },
+    // Prevent browser-core sing-box DNS queries from looping back through a proxy outbound
+    { process_name: ['sing-box.exe', 'sing-box'], server: LOCAL_DNS_TAG },
   ];
-  for (const rule of enabledRules) {
-    const targetId = targetNodeIdOf(rule);
-    if (targetId === DIRECT_OUTBOUND_TAG) {
-      for (const match of ruleMatches(rule)) {
-        dnsRules.push({ ...match, server: LOCAL_DNS_TAG });
-      }
-      continue;
-    }
-    const resolvedId = resolvedTargetIdMap.get(targetId);
-    if (!resolvedId) continue;
-    for (const match of ruleMatches(rule)) {
-      dnsRules.push({ ...match, server: `dns-${resolvedId}` });
+  for (const item of expandedRules) {
+    if (item.targetId === DIRECT_OUTBOUND_TAG) {
+      dnsRules.push({ ...item.match, server: LOCAL_DNS_TAG });
+    } else if (item.resolvedId) {
+      dnsRules.push({ ...item.match, server: `dns-${item.resolvedId}` });
     }
   }
 
@@ -349,24 +426,17 @@ export function buildTunConfig(
     { action: 'sniff' },
     { protocol: 'dns', action: 'hijack-dns' },
     { ip_is_private: true, outbound: DIRECT_OUTBOUND_TAG },
-    // Prevent TUN from capturing the separate browser-core sing-box.exe process
-    { process_name: ['sing-box.exe'], outbound: DIRECT_OUTBOUND_TAG },
+    // Prevent TUN from capturing the separate browser-core sing-box process
+    { process_name: ['sing-box.exe', 'sing-box'], outbound: DIRECT_OUTBOUND_TAG },
   ];
 
-  for (const rule of enabledRules) {
-    const targetId = targetNodeIdOf(rule);
-    const matches = ruleMatches(rule);
-    for (const match of matches) {
-      if (targetId === 'block') {
-        routeRules.push({ ...match, action: 'reject' });
-      } else if (targetId === DIRECT_OUTBOUND_TAG) {
-        routeRules.push({ ...match, outbound: DIRECT_OUTBOUND_TAG });
-      } else {
-        const resolvedId = resolvedTargetIdMap.get(targetId);
-        if (resolvedId) {
-          routeRules.push({ ...match, outbound: `out-${resolvedId}` });
-        }
-      }
+  for (const item of expandedRules) {
+    if (item.targetId === 'block') {
+      routeRules.push({ ...item.match, action: 'reject' });
+    } else if (item.targetId === DIRECT_OUTBOUND_TAG) {
+      routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
+    } else if (item.resolvedId) {
+      routeRules.push({ ...item.match, outbound: `out-${item.resolvedId}` });
     }
   }
 

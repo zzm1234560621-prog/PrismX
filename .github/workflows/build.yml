@@ -1,0 +1,74 @@
+name: Build & Test PrismX
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Build & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win32
+            package_script: package:win
+            artifact_path: release/PrismX-win-x64
+            artifact_name: PrismX-win-x64
+          - os: macos-latest
+            platform: darwin
+            package_script: package:mac
+            artifact_path: release/PrismX-darwin-arm64
+            artifact_name: PrismX-darwin-arm64
+          - os: ubuntu-latest
+            platform: linux
+            package_script: package:linux
+            artifact_path: release/PrismX-linux-x64
+            artifact_name: PrismX-linux-x64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download sing-box v1.14 kernel
+        run: npm run download:singbox
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build bundles
+        run: npm run build
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Package platform build
+        run: npm run ${{ matrix.package_script }}
+
+      - name: Run Windows smoke test
+        if: matrix.platform == 'win32'
+        run: .\release\PrismX-win-x64\PrismX.exe --smoke-test
+
+      - name: Upload packaged build
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_path }}
+          retention-days: 7

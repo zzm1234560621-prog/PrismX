@@ -29,6 +29,10 @@ const TUN_STATUS_NAME = 'tun-status.json';
 const TUN_LOG_NAME = 'tun-core.log';
 const TUN_LAUNCHER_PS1_NAME = 'tun-launch.ps1';
 const TUN_LAUNCHER_BAT_NAME = 'tun-launch.bat';
+const TUN_LAUNCHER_SH_NAME = 'tun-launch.sh';
+
+/** sing-box ships as `sing-box.exe` on Windows and as a bare binary on macOS / Linux. */
+const SINGBOX_BIN_NAME = process.platform === 'win32' ? 'sing-box.exe' : 'sing-box';
 
 const DEFAULT_TUN_START_TIMEOUT_MS = 15000;
 const BROWSER_START_TIMEOUT_MS = 15000;
@@ -121,6 +125,14 @@ function resolveUserDataDir(explicit?: string): string {
       // fall through
     }
   }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'PrismX');
+  }
+  if (process.platform === 'linux') {
+    return process.env.XDG_CONFIG_HOME
+      ? path.join(process.env.XDG_CONFIG_HOME, 'PrismX')
+      : path.join(os.homedir(), '.config', 'PrismX');
+  }
   const base = process.env.APPDATA || process.env.LOCALAPPDATA || os.tmpdir();
   return path.join(base, 'PrismX');
 }
@@ -159,11 +171,15 @@ function resolveSingboxPath(explicit?: string): string {
   const app = getElectronApp();
   const packagedResources = resourcesPath();
   if (app?.isPackaged && packagedResources) {
-    return path.join(packagedResources, 'bin', 'sing-box.exe');
+    return path.join(packagedResources, 'bin', SINGBOX_BIN_NAME);
   }
 
-  const candidates = appRootCandidates().map((root) => path.join(root, 'bin', 'sing-box.exe'));
-  return firstExisting(candidates) ?? candidates[0] ?? path.join(process.cwd(), 'bin', 'sing-box.exe');
+  const candidates = appRootCandidates().map((root) => path.join(root, 'bin', SINGBOX_BIN_NAME));
+  return (
+    firstExisting(candidates) ??
+    candidates[0] ??
+    path.join(process.cwd(), 'bin', SINGBOX_BIN_NAME)
+  );
 }
 
 function resolveScriptsDir(explicit?: string): string {
@@ -217,6 +233,16 @@ function writeJsonAtomic(target: string, value: unknown): void {
   writeFileAtomic(target, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+/** Write a POSIX shell launcher and make it executable by the (possibly root) caller. */
+function writeExecutableScript(target: string, content: string): void {
+  writeFileAtomic(target, content);
+  try {
+    fs.chmodSync(target, 0o755);
+  } catch {
+    // Best effort: the script is invoked through an explicit `sh` anyway.
+  }
+}
+
 function execFileAsync(
   file: string,
   args: string[],
@@ -241,6 +267,32 @@ function execFileAsync(
       }
     );
   });
+}
+
+/**
+ * Locate an executable on POSIX systems: ask `which` first, then scan `PATH`,
+ * then probe explicit absolute candidates.
+ */
+async function findExecutable(name: string, extraCandidates: string[] = []): Promise<string | null> {
+  const candidates: string[] = [];
+
+  try {
+    const { stdout } = await execFileAsync('which', [name], 5000);
+    for (const line of stdout.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed && path.isAbsolute(trimmed)) candidates.push(trimmed);
+    }
+  } catch {
+    // `which` is missing on some minimal systems; the PATH scan below covers it.
+  }
+
+  const rawPath = process.env.PATH ?? '';
+  for (const dir of rawPath.split(path.delimiter)) {
+    if (dir) candidates.push(path.join(dir, name));
+  }
+  candidates.push(...extraCandidates);
+
+  return firstExisting(candidates) ?? null;
 }
 
 function classifyLogLine(line: string): LogEntry['level'] {
@@ -344,6 +396,7 @@ export class SingboxManager {
   private readonly tunLogPath: string;
   private readonly launcherPs1Path: string;
   private readonly launcherBatPath: string;
+  private readonly launcherShPath: string;
 
   private readonly logs: LogEntry[] = [];
   private nextLogId = 1;
@@ -376,6 +429,7 @@ export class SingboxManager {
     this.tunLogPath = path.join(this.userDataDir, TUN_LOG_NAME);
     this.launcherPs1Path = path.join(this.userDataDir, TUN_LAUNCHER_PS1_NAME);
     this.launcherBatPath = path.join(this.userDataDir, TUN_LAUNCHER_BAT_NAME);
+    this.launcherShPath = path.join(this.userDataDir, TUN_LAUNCHER_SH_NAME);
 
     this.status = {
       singboxAvailable: false,
@@ -643,6 +697,7 @@ export class SingboxManager {
       const getuid = (process as unknown as { getuid?: () => number }).getuid;
       const isRoot = typeof getuid === 'function' && getuid.call(process) === 0;
       this.adminCache = isRoot;
+      this.status.isProcessAdmin = isRoot;
       return isRoot;
     }
 
@@ -797,6 +852,22 @@ export class SingboxManager {
 
   private async launchElevatedHelper(helperPath: string, sessionPath: string): Promise<void> {
     const nodeExe = await this.findNodeExe();
+
+    if (process.platform === 'win32') {
+      return this.launchElevatedHelperWindows(helperPath, sessionPath, nodeExe);
+    }
+    if (process.platform === 'darwin') {
+      return this.launchElevatedHelperMac(helperPath, sessionPath, nodeExe);
+    }
+    return this.launchElevatedHelperLinux(helperPath, sessionPath, nodeExe);
+  }
+
+  /** Windows: UAC prompt through PowerShell `-Verb RunAs`. */
+  private async launchElevatedHelperWindows(
+    helperPath: string,
+    sessionPath: string,
+    nodeExe: string | null
+  ): Promise<void> {
     const script = nodeExe
       ? this.buildNodeLauncherScript(nodeExe, helperPath, sessionPath)
       : this.buildCmdLauncherScript(helperPath, sessionPath);
@@ -815,25 +886,113 @@ export class SingboxManager {
     }
   }
 
+  /**
+   * macOS: `osascript ... with administrator privileges` runs the tiny shell launcher as
+   * root. The launcher backgrounds the helper with its stdio redirected to /dev/null so
+   * the AppleScript returns immediately and `waitForTunStatusFile` owns the wait.
+   */
+  private async launchElevatedHelperMac(
+    helperPath: string,
+    sessionPath: string,
+    nodeExe: string | null
+  ): Promise<void> {
+    writeExecutableScript(
+      this.launcherShPath,
+      this.buildShellLauncherScript(nodeExe, helperPath, sessionPath)
+    );
+
+    const shellCommand = `/bin/sh ${SingboxManager.shQuote(this.launcherShPath)}`;
+    const appleScript =
+      `do shell script ${SingboxManager.appleScriptQuote(shellCommand)} with administrator privileges`;
+
+    try {
+      await execFileAsync('osascript', ['-e', appleScript], 120000);
+    } catch (error) {
+      const enriched = error as Error & { stderr?: string; stdout?: string };
+      const detail =
+        (enriched.stderr && enriched.stderr.trim()) ||
+        (enriched.stdout && enriched.stdout.trim()) ||
+        errorMessage(error);
+      if (/user cancell?ed|-128/i.test(detail)) {
+        throw new Error(`已取消管理员授权，TUN 无法启动: ${detail}`);
+      }
+      throw new Error(`无法启动提权进程（可能取消了管理员授权）: ${detail}`);
+    }
+  }
+
+  /** Linux: `pkexec` (polkit) runs the shell launcher as root, which backgrounds the helper. */
+  private async launchElevatedHelperLinux(
+    helperPath: string,
+    sessionPath: string,
+    nodeExe: string | null
+  ): Promise<void> {
+    const pkexec = await findExecutable('pkexec', [
+      '/usr/bin/pkexec',
+      '/bin/pkexec',
+      '/usr/local/bin/pkexec',
+    ]);
+    if (!pkexec) {
+      throw new Error(
+        '未找到 pkexec（polkit），无法以管理员权限启动 TUN 助手；请安装 polkit，或直接以 root 身份运行本应用'
+      );
+    }
+
+    writeExecutableScript(
+      this.launcherShPath,
+      this.buildShellLauncherScript(nodeExe, helperPath, sessionPath)
+    );
+
+    try {
+      await execFileAsync(pkexec, ['/bin/sh', this.launcherShPath], 120000);
+    } catch (error) {
+      const enriched = error as Error & { stderr?: string; stdout?: string; code?: unknown };
+      const detail =
+        (enriched.stderr && enriched.stderr.trim()) ||
+        (enriched.stdout && enriched.stdout.trim()) ||
+        errorMessage(error);
+      const exitCode = typeof enriched.code === 'number' ? enriched.code : undefined;
+      if (exitCode === 126) {
+        throw new Error(`已取消管理员授权（pkexec 被拒绝），TUN 无法启动: ${detail}`);
+      }
+      if (exitCode === 127) {
+        throw new Error(`pkexec 未获授权启动 TUN 助手（请检查 polkit 策略）: ${detail}`);
+      }
+      throw new Error(`无法启动提权进程（pkexec 提权失败）: ${detail}`);
+    }
+  }
+
   private async findNodeExe(): Promise<string | null> {
     const candidates: string[] = [];
 
-    try {
-      const { stdout } = await execFileAsync('where.exe', ['node.exe'], 8000);
-      for (const line of stdout.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (trimmed && /node\.exe$/i.test(trimmed)) candidates.push(trimmed);
+    if (process.platform === 'win32') {
+      try {
+        const { stdout } = await execFileAsync('where.exe', ['node.exe'], 8000);
+        for (const line of stdout.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed && /node\.exe$/i.test(trimmed)) candidates.push(trimmed);
+        }
+      } catch {
+        // where.exe failed; fall back to well-known install locations
       }
-    } catch {
-      // where.exe failed; fall back to well-known install locations
-    }
 
-    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
-    const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-    candidates.push(path.join(programFiles, 'nodejs', 'node.exe'));
-    candidates.push(path.join(programFilesX86, 'nodejs', 'node.exe'));
-    if (process.env.LOCALAPPDATA) {
-      candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'nodejs', 'node.exe'));
+      const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+      const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+      candidates.push(path.join(programFiles, 'nodejs', 'node.exe'));
+      candidates.push(path.join(programFilesX86, 'nodejs', 'node.exe'));
+      if (process.env.LOCALAPPDATA) {
+        candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'nodejs', 'node.exe'));
+      }
+    } else {
+      try {
+        const { stdout } = await execFileAsync('which', ['node'], 8000);
+        for (const line of stdout.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed && path.isAbsolute(trimmed)) candidates.push(trimmed);
+        }
+      } catch {
+        // `which` is missing; the well-known POSIX locations below cover it
+      }
+      candidates.push('/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node');
     }
 
     for (const candidate of candidates) {
@@ -848,6 +1007,17 @@ export class SingboxManager {
 
   private static psQuote(value: string): string {
     return `'${value.replace(/'/g, "''")}'`;
+  }
+
+  /** POSIX single-quoting: safe for any path, including spaces, quotes and `$`. */
+  private static shQuote(value: string): string {
+    if (value === '') return "''";
+    return `'${value.replace(/'/g, `'\\''`)}'`;
+  }
+
+  /** Wrap a shell command in an AppleScript string literal for `do shell script`. */
+  private static appleScriptQuote(value: string): string {
+    return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
   }
 
   /** Prefer a real node.exe so no env juggling is needed inside the elevated process. */
@@ -880,6 +1050,29 @@ export class SingboxManager {
       `Start-Process -FilePath $env:ComSpec -ArgumentList '/d', '/c', ${quote(`"${this.launcherBatPath}"`)} -Verb RunAs -WindowStyle Hidden`,
       '',
     ].join('\r\n');
+  }
+
+  /**
+   * POSIX launcher used by the macOS / Linux elevation paths. It backgrounds the helper
+   * with all stdio redirected to /dev/null, so the elevating tool (`osascript` /
+   * `pkexec`) returns immediately while the helper keeps owning the TUN core. The app
+   * then waits through `waitForTunStatusFile` like it does on Windows.
+   */
+  private buildShellLauncherScript(
+    nodeExe: string | null,
+    helperPath: string,
+    sessionPath: string
+  ): string {
+    const quote = SingboxManager.shQuote;
+    const exe = nodeExe ?? process.execPath;
+    const lines = ['#!/bin/sh', '# PrismX elevated TUN helper launcher (auto-generated, do not edit)'];
+    if (!nodeExe) {
+      // The Electron binary doubles as a plain node runtime when this flag is set.
+      lines.push('export ELECTRON_RUN_AS_NODE=1');
+    }
+    lines.push(`nohup ${quote(exe)} ${quote(helperPath)} ${quote(sessionPath)} >/dev/null 2>&1 &`);
+    lines.push('exit 0', '');
+    return lines.join('\n');
   }
 
   private async waitForTunStatusFile(timeoutMs: number): Promise<TunStatusFilePayload> {

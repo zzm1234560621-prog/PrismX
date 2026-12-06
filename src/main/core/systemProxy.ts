@@ -1,7 +1,13 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+
 import type { SystemProxyStatus } from '../../shared/types';
 
 const INTERNET_SETTINGS_KEY = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+
+/** networksetup lives in /usr/sbin, which is not always on the PATH of a bundled app. */
+const MAC_NETWORKSETUP = '/usr/sbin/networksetup';
+const GSETTINGS_PROXY_SCHEMA = 'org.gnome.system.proxy';
 
 interface SavedProxyState {
   enabled: boolean;
@@ -9,6 +15,10 @@ interface SavedProxyState {
 }
 
 let savedProxy: SavedProxyState | null = null;
+
+// ---------------------------------------------------------------------------
+// Command helpers
+// ---------------------------------------------------------------------------
 
 function runPowerShell(script: string, timeoutMs = 8000): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -27,9 +37,31 @@ function runPowerShell(script: string, timeoutMs = 8000): Promise<string> {
   });
 }
 
+/** Run a POSIX helper (networksetup / gsettings) and resolve with its stdout. */
+function runCommand(file: string, args: string[], timeoutMs = 8000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      file,
+      args,
+      { timeout: timeoutMs, windowsHide: true, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(new Error((stderr && stderr.trim()) || error.message));
+          return;
+        }
+        resolve(typeof stdout === 'string' ? stdout : String(stdout ?? ''));
+      },
+    );
+  });
+}
+
 function psSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
+
+// ---------------------------------------------------------------------------
+// Windows — Registry + WinINet notification (unchanged behaviour)
+// ---------------------------------------------------------------------------
 
 async function readWindowsProxy(): Promise<{ enabled: boolean; server: string }> {
   if (process.platform !== 'win32') {
@@ -78,8 +110,313 @@ async function writeWindowsProxy(enabled: boolean, server?: string): Promise<voi
   await runPowerShell(script);
 }
 
-/** Read current Windows Internet Settings system proxy state. */
+// ---------------------------------------------------------------------------
+// macOS — networksetup per-service proxy state
+// ---------------------------------------------------------------------------
+
+type MacProxyKind = 'web' | 'secureWeb' | 'socks';
+
+interface MacProxyKindSpec {
+  kind: MacProxyKind;
+  /** `networksetup` flag that reports the state of this proxy type. */
+  readFlag: string;
+  /** `networksetup` flag that toggles the state of this proxy type. */
+  stateFlag: string;
+}
+
+const MAC_PROXY_KINDS: readonly MacProxyKindSpec[] = [
+  { kind: 'web', readFlag: '-getwebproxy', stateFlag: '-setwebproxystate' },
+  { kind: 'secureWeb', readFlag: '-getsecurewebproxy', stateFlag: '-setsecurewebproxystate' },
+  { kind: 'socks', readFlag: '-getsocksfirewallproxy', stateFlag: '-setsocksfirewallproxystate' },
+];
+
+interface MacProxyReading {
+  enabled: boolean;
+  server: string;
+  port: number;
+}
+
+interface MacProxySnapshotEntry extends MacProxyReading {
+  service: string;
+  spec: MacProxyKindSpec;
+}
+
+interface SavedMacServiceState {
+  service: string;
+  kinds: MacProxyKind[];
+}
+
+interface SavedMacState {
+  services: SavedMacServiceState[];
+}
+
+let savedMacState: SavedMacState | null = null;
+
+function networksetupCommand(): string {
+  try {
+    return fs.existsSync(MAC_NETWORKSETUP) ? MAC_NETWORKSETUP : 'networksetup';
+  } catch {
+    return 'networksetup';
+  }
+}
+
+/**
+ * Parse `networksetup -get*proxy <service>` output, which looks like:
+ *
+ *   Enabled: Yes
+ *   Server: 127.0.0.1
+ *   Port: 7890
+ *   Authenticated Proxy Enabled: 0
+ */
+function parseMacProxyOutput(output: string): MacProxyReading {
+  let enabled = false;
+  let server = '';
+  let port = 0;
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const separator = line.indexOf(':');
+    if (separator <= 0) continue;
+    const key = line.slice(0, separator).trim().toLowerCase();
+    const value = line.slice(separator + 1).trim();
+    if (key === 'enabled') {
+      enabled = /^yes$/i.test(value);
+    } else if (key === 'server') {
+      server = value;
+    } else if (key === 'port') {
+      const parsed = Number.parseInt(value, 10);
+      if (Number.isFinite(parsed) && parsed > 0) port = parsed;
+    }
+  }
+
+  return { enabled, server, port };
+}
+
+async function readMacProxyEntry(service: string, spec: MacProxyKindSpec): Promise<MacProxyReading> {
+  const output = await runCommand(networksetupCommand(), [spec.readFlag, service], 8000);
+  return parseMacProxyOutput(output);
+}
+
+/** Network services that are not disabled; disabled ones are prefixed with `*`. */
+async function listMacNetworkServices(): Promise<string[]> {
+  const output = await runCommand(networksetupCommand(), ['-listallnetworkservices'], 8000);
+  const services: string[] = [];
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    // The first line is the "An asterisk (*) denotes ..." note.
+    if (/^an asterisk/i.test(line)) continue;
+    // A leading `*` marks a disabled service: never touch those.
+    if (line.startsWith('*')) continue;
+    if (!services.includes(line)) services.push(line);
+  }
+
+  return services;
+}
+
+/** `null` means networksetup itself is unavailable (treated as "no system proxy"). */
+async function readMacProxySnapshot(): Promise<MacProxySnapshotEntry[] | null> {
+  let services: string[];
+  try {
+    services = await listMacNetworkServices();
+  } catch {
+    return null;
+  }
+  if (services.length === 0) return [];
+
+  const entries: MacProxySnapshotEntry[] = [];
+  await Promise.all(
+    services.flatMap((service) =>
+      MAC_PROXY_KINDS.map(async (spec) => {
+        try {
+          const reading = await readMacProxyEntry(service, spec);
+          entries.push({ service, spec, ...reading });
+        } catch {
+          // One unreadable service must not abort the whole scan.
+        }
+      }),
+    ),
+  );
+
+  return entries;
+}
+
+function macServerLabel(entries: MacProxySnapshotEntry[]): string {
+  const withServer = entries.filter((entry) => entry.enabled && entry.server);
+  const preferred =
+    withServer.find((entry) => entry.spec.kind === 'web') ??
+    withServer.find((entry) => entry.spec.kind === 'secureWeb') ??
+    withServer.find((entry) => entry.spec.kind === 'socks') ??
+    withServer[0];
+  if (!preferred) return '';
+  return preferred.port > 0 ? `${preferred.server}:${preferred.port}` : preferred.server;
+}
+
+async function getMacSystemProxyStatus(): Promise<SystemProxyStatus> {
+  const snapshot = await readMacProxySnapshot();
+  if (snapshot === null) {
+    return { enabled: false, server: '', disabledByApp: savedMacState !== null };
+  }
+  const enabled = snapshot.some((entry) => entry.enabled);
+  return {
+    enabled,
+    server: macServerLabel(snapshot),
+    disabledByApp: savedMacState !== null && !enabled,
+  };
+}
+
+async function disableMacSystemProxy(): Promise<SystemProxyStatus> {
+  const snapshot = await readMacProxySnapshot();
+  if (snapshot === null || snapshot.length === 0) return getMacSystemProxyStatus();
+
+  const enabledEntries = snapshot.filter((entry) => entry.enabled);
+  if (enabledEntries.length === 0) return getMacSystemProxyStatus();
+
+  // Remember exactly which (service, proxy kind) pairs this app is about to switch off.
+  const byService = new Map<string, MacProxyKind[]>();
+  for (const entry of enabledEntries) {
+    const kinds = byService.get(entry.service) ?? [];
+    if (!kinds.includes(entry.spec.kind)) kinds.push(entry.spec.kind);
+    byService.set(entry.service, kinds);
+  }
+  savedMacState = {
+    services: [...byService.entries()].map(([service, kinds]) => ({ service, kinds })),
+  };
+
+  try {
+    for (const entry of enabledEntries) {
+      await runCommand(networksetupCommand(), [entry.spec.stateFlag, entry.service, 'off'], 8000);
+    }
+  } catch {
+    // Keep saved state cleared if disabling failed.
+    savedMacState = null;
+  }
+
+  return getMacSystemProxyStatus();
+}
+
+async function restoreMacSystemProxy(): Promise<SystemProxyStatus> {
+  const previous = savedMacState;
+  if (!previous) return getMacSystemProxyStatus();
+  savedMacState = null;
+
+  try {
+    for (const entry of previous.services) {
+      for (const kind of entry.kinds) {
+        const spec = MAC_PROXY_KINDS.find((candidate) => candidate.kind === kind);
+        if (!spec) continue;
+        await runCommand(networksetupCommand(), [spec.stateFlag, entry.service, 'on'], 8000);
+      }
+    }
+  } catch {
+    // Best effort only during shutdown / manual restore.
+  }
+
+  return getMacSystemProxyStatus();
+}
+
+// ---------------------------------------------------------------------------
+// Linux — GNOME `gsettings org.gnome.system.proxy mode`
+// ---------------------------------------------------------------------------
+
+interface SavedLinuxState {
+  mode: string;
+}
+
+let savedLinuxState: SavedLinuxState | null = null;
+
+/** `gsettings get` returns GVariant text, e.g. `'manual'` or `8080`. */
+function unquoteSettingsValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/\\'/g, "'");
+  }
+  return trimmed;
+}
+
+/** `null` means gsettings (or the proxy schema) is unavailable. */
+async function readLinuxProxyMode(): Promise<string | null> {
+  try {
+    const output = await runCommand('gsettings', ['get', GSETTINGS_PROXY_SCHEMA, 'mode'], 5000);
+    const mode = unquoteSettingsValue(output);
+    return mode || null;
+  } catch {
+    return null;
+  }
+}
+
+async function readLinuxProxyServer(): Promise<string> {
+  for (const schema of ['org.gnome.system.proxy.http', 'org.gnome.system.proxy.socks']) {
+    try {
+      const host = unquoteSettingsValue(await runCommand('gsettings', ['get', schema, 'host'], 5000));
+      if (!host) continue;
+      const port = Number.parseInt(
+        unquoteSettingsValue(await runCommand('gsettings', ['get', schema, 'port'], 5000)),
+        10,
+      );
+      if (Number.isFinite(port) && port > 0) return `${host}:${port}`;
+      return host;
+    } catch {
+      // Try the next schema.
+    }
+  }
+  return '';
+}
+
+async function getLinuxSystemProxyStatus(): Promise<SystemProxyStatus> {
+  const mode = await readLinuxProxyMode();
+  if (mode === null) {
+    return { enabled: false, server: '', disabledByApp: savedLinuxState !== null };
+  }
+  const enabled = mode === 'manual' || mode === 'auto';
+  return {
+    enabled,
+    server: enabled ? await readLinuxProxyServer() : '',
+    disabledByApp: savedLinuxState !== null && !enabled,
+  };
+}
+
+async function disableLinuxSystemProxy(): Promise<SystemProxyStatus> {
+  const mode = await readLinuxProxyMode();
+  if (mode === null) return getLinuxSystemProxyStatus();
+  if (mode !== 'manual' && mode !== 'auto') return getLinuxSystemProxyStatus();
+
+  savedLinuxState = { mode };
+  try {
+    await runCommand('gsettings', ['set', GSETTINGS_PROXY_SCHEMA, 'mode', 'none'], 8000);
+  } catch {
+    // Keep saved state cleared if disabling failed.
+    savedLinuxState = null;
+  }
+
+  return getLinuxSystemProxyStatus();
+}
+
+async function restoreLinuxSystemProxy(): Promise<SystemProxyStatus> {
+  const previous = savedLinuxState;
+  if (!previous) return getLinuxSystemProxyStatus();
+  savedLinuxState = null;
+
+  try {
+    await runCommand('gsettings', ['set', GSETTINGS_PROXY_SCHEMA, 'mode', previous.mode], 8000);
+  } catch {
+    // Best effort only during shutdown / manual restore.
+  }
+
+  return getLinuxSystemProxyStatus();
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/** Read the current system proxy state (Windows Registry, macOS networksetup, GNOME gsettings). */
 export async function getSystemProxyStatus(): Promise<SystemProxyStatus> {
+  if (process.platform === 'darwin') return getMacSystemProxyStatus();
+  if (process.platform === 'linux') return getLinuxSystemProxyStatus();
+
   const current = await readWindowsProxy();
   return {
     enabled: current.enabled,
@@ -88,8 +425,11 @@ export async function getSystemProxyStatus(): Promise<SystemProxyStatus> {
   };
 }
 
-/** Temporarily disable Windows system proxy so per-app TUN routing is not bypassed. */
+/** Temporarily disable the system proxy so per-app TUN routing is not bypassed. */
 export async function disableSystemProxy(): Promise<SystemProxyStatus> {
+  if (process.platform === 'darwin') return disableMacSystemProxy();
+  if (process.platform === 'linux') return disableLinuxSystemProxy();
+
   const current = await readWindowsProxy();
   if (!current.enabled) {
     return {
@@ -109,8 +449,11 @@ export async function disableSystemProxy(): Promise<SystemProxyStatus> {
   return getSystemProxyStatus();
 }
 
-/** Restore the Windows system proxy that was previously disabled by this app. */
+/** Restore only the system proxy state that this app disabled earlier. */
 export async function restoreSystemProxy(): Promise<SystemProxyStatus> {
+  if (process.platform === 'darwin') return restoreMacSystemProxy();
+  if (process.platform === 'linux') return restoreLinuxSystemProxy();
+
   if (!savedProxy) {
     return getSystemProxyStatus();
   }

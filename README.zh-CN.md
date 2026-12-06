@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 5.7" />
   <img src="https://img.shields.io/badge/内核-sing--box%20v1.14-6366F1?style=flat-square" alt="sing-box v1.14" />
   <img src="https://img.shields.io/badge/MCP-21%20个内置工具-10B981?style=flat-square" alt="MCP 21 Tools" />
-  <img src="https://img.shields.io/badge/平台-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows11&logoColor=white" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/平台-Windows%20%7C%20macOS%20%7C%20Linux-0078D6?style=flat-square" alt="Windows | macOS | Linux" />
   <a href="https://github.com/zzm1234560621-prog/multiroute-browser/stargazers">
     <img src="https://img.shields.io/github/stars/zzm1234560621-prog/multiroute-browser?style=flat-square" alt="GitHub Stars" />
   </a>
@@ -121,9 +121,9 @@ flowchart LR
 
 ### 环境要求
 
-- **操作系统**：Windows 10 / 11 (x64)
-- **运行环境**：Node.js 22+（推荐 Node 24 LTS）与 npm（PowerShell 下建议使用 `npm.cmd`）
-- **权限说明**：日常多 IP 浏览、扩展、AI/MCP 与测速仅需普通用户权限；仅在启动 **「软件分流 (TUN)」** 时会弹出一次 UAC 管理员授权窗口。
+- **操作系统**：Windows 10 / 11 (x64)、macOS 13+ (Apple Silicon / Intel) 或 Linux (x64 / arm64)
+- **运行环境**：Node.js 22+（推荐 Node 24 LTS）与 npm（Windows PowerShell 下建议使用 `npm.cmd`）
+- **权限说明**：日常多 IP 浏览、扩展、AI/MCP 与测速仅需普通用户权限；仅在启动 **「软件分流 (TUN)」** 时请求一次系统提权（Windows UAC / macOS 管理员弹窗 / Linux `pkexec`）。
 
 ### 源码启动
 
@@ -148,6 +148,8 @@ npm.cmd start
 | `npm.cmd test` | 运行 **7 个测试套件 / 27 项测试**（代理/订阅解析、真实 `sing-box check/run` 多 IP 验证、国家分组、`.zip`/CRX3 扩展、HTTP/MCP 服务与并发技能、`CountryHealthMonitor` 故障切换及 `process_path` 优先级）。 |
 | `electron . --smoke-test` | 无窗口启动 Electron 冒烟自检，验证 IPC、`TabManager`、`ExtensionManager` 与 `sing-box` 生命周期（`SMOKE_TEST_OK`）。 |
 | `npm.cmd run package:win` | 打包绿色免安装 Windows 独立程序至 `release/PrismX-win-x64/PrismX.exe`。 |
+| `npm run package:mac` | 打包 macOS 应用至 `release/PrismX-darwin-<arch>/PrismX.app`（支持自动生成 `.dmg`）。 |
+| `npm run package:linux` | 打包 Linux 独立目录至 `release/PrismX-linux-<arch>/prismx`（含 `.desktop` 文件）。 |
 
 ---
 
@@ -261,9 +263,9 @@ multiroute-browser/
 
 ## 🗺 后续规划
 
-- [ ] GitHub Actions 自动构建与带签名的 Windows Release 发布
+- [x] GitHub Actions Windows / macOS / Linux 三端自动化构建 CI（`.github/workflows/build.yml`）
+- [x] macOS & Linux 平台 TUN、进程扫描与提权守护适配（`utun`、`prismx0`、`.app` / `/proc`）
 - [ ] 可选按出口国家自动对齐的时区 / 语言 / 指纹隔离预设
-- [ ] 探索 macOS / Linux 平台下的 TUN 守护适配
 - [ ] 接入 `sing-box` Clash API 实时展示每条分流规则流量统计
 
 ---

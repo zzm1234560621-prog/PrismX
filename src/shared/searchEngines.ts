@@ -91,18 +91,26 @@ export function getSearchEngineDisplay(
     ? settings.searchEngine
     : 'bing';
   const preset = SEARCH_ENGINE_PRESETS[id];
-  if (id === 'custom' && isSafeHttpTemplate(settings?.customSearchUrl)) {
-    try {
-      const origin = new URL(settings.customSearchUrl.replace('%s', 'test')).origin;
-      return {
-        id,
-        name: new URL(origin).hostname,
-        label: preset.label,
-        homeUrl: `${origin}/`,
-      };
-    } catch {
-      // fall back to preset defaults
+  if (id === 'custom') {
+    if (isSafeHttpTemplate(settings?.customSearchUrl)) {
+      try {
+        const origin = new URL(settings.customSearchUrl.replace('%s', 'test')).origin;
+        return {
+          id,
+          name: new URL(origin).hostname,
+          label: preset.label,
+          homeUrl: `${origin}/`,
+        };
+      } catch {
+        // fall back to bing below so display matches buildSearchUrl fallback
+      }
     }
+    return {
+      id,
+      name: SEARCH_ENGINE_PRESETS.bing.name,
+      label: preset.label,
+      homeUrl: SEARCH_ENGINE_PRESETS.bing.homeUrl,
+    };
   }
   return {
     id,

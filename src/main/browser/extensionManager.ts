@@ -31,50 +31,199 @@ export async function extractZipToDir(zipPath: string, destDir: string): Promise
   }
   fs.mkdirSync(absDest, { recursive: true });
 
-  const psScript = [
-    'Add-Type -AssemblyName System.IO.Compression.FileSystem;',
-    '$destFull = [System.IO.Path]::GetFullPath($env:MR_ZIP_DST);',
-    'if (-not $destFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $destFull += [System.IO.Path]::DirectorySeparatorChar };',
-    '$zip = [System.IO.Compression.ZipFile]::OpenRead($env:MR_ZIP_SRC);',
-    'try {',
-    '  foreach ($entry in $zip.Entries) {',
-    '    $rel = $entry.FullName -replace "/", [System.IO.Path]::DirectorySeparatorChar;',
-    '    $rel = $rel.TrimStart([System.IO.Path]::DirectorySeparatorChar);',
-    '    if ([string]::IsNullOrWhiteSpace($rel)) { continue };',
-    '    $target = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destFull, $rel));',
-    '    if (-not $target.StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)) {',
-    '      throw "Unsafe zip entry path: $($entry.FullName)"',
-    '    };',
-    '    if ($entry.FullName.EndsWith("/") -or $entry.FullName.EndsWith("\\")) {',
-    '      [System.IO.Directory]::CreateDirectory($target) | Out-Null;',
-    '      continue;',
-    '    };',
-    '    $parent = [System.IO.Path]::GetDirectoryName($target);',
-    '    if ($parent) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null };',
-    '    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true);',
-    '  }',
-    '} finally { $zip.Dispose() }',
-  ].join(' ');
+  if (process.platform === 'win32') {
+    const psScript = [
+      'Add-Type -AssemblyName System.IO.Compression.FileSystem;',
+      '$destFull = [System.IO.Path]::GetFullPath($env:MR_ZIP_DST);',
+      'if (-not $destFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $destFull += [System.IO.Path]::DirectorySeparatorChar };',
+      '$zip = [System.IO.Compression.ZipFile]::OpenRead($env:MR_ZIP_SRC);',
+      'try {',
+      '  foreach ($entry in $zip.Entries) {',
+      '    $rel = $entry.FullName -replace "/", [System.IO.Path]::DirectorySeparatorChar;',
+      '    $rel = $rel.TrimStart([System.IO.Path]::DirectorySeparatorChar);',
+      '    if ([string]::IsNullOrWhiteSpace($rel)) { continue };',
+      '    $target = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destFull, $rel));',
+      '    if (-not $target.StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)) {',
+      '      throw "Unsafe zip entry path: $($entry.FullName)"',
+      '    };',
+      '    if ($entry.FullName.EndsWith("/") -or $entry.FullName.EndsWith("\\")) {',
+      '      [System.IO.Directory]::CreateDirectory($target) | Out-Null;',
+      '      continue;',
+      '    };',
+      '    $parent = [System.IO.Path]::GetDirectoryName($target);',
+      '    if ($parent) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null };',
+      '    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true);',
+      '  }',
+      '} finally { $zip.Dispose() }',
+    ].join(' ');
 
-  await new Promise<void>((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        {
+          env: {
+            ...process.env,
+            MR_ZIP_SRC: absZip,
+            MR_ZIP_DST: absDest,
+          },
+          windowsHide: true,
+          maxBuffer: 4 * 1024 * 1024,
+        },
+        (err, _stdout, stderr) => {
+          if (err) {
+            reject(new Error(`解压 .zip 失败：${stderr?.trim() || err.message}`));
+            return;
+          }
+          resolve();
+        }
+      );
+    });
+    return;
+  }
+
+  // macOS / Linux: prefer python3's stdlib zipfile (available on both by default),
+  // and fall back to the `unzip` CLI when python3 is not installed.
+  try {
+    await extractZipToDirWithPython3(absZip, absDest);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
+      throw err;
+    }
+    await extractZipToDirWithUnzip(absZip, absDest);
+  }
+}
+
+/**
+ * Inline python3 extractor used on darwin/linux. Every entry is validated against the
+ * resolved destination so absolute paths, drive letters and `../` traversal are rejected.
+ */
+const PY3_EXTRACT_ZIP_SCRIPT = [
+  'import os',
+  'import sys',
+  'import zipfile',
+  '',
+  'def fail(name):',
+  '    sys.stderr.write("Unsafe zip entry path: " + name + "\\n")',
+  '    sys.stderr.flush()',
+  '    sys.exit(2)',
+  '',
+  'src = os.environ["MR_ZIP_SRC"]',
+  'dst = os.environ["MR_ZIP_DST"]',
+  'destFull = os.path.realpath(dst)',
+  'if not destFull.endswith(os.sep):',
+  '    destFull += os.sep',
+  'with zipfile.ZipFile(src) as zf:',
+  '    for info in zf.infolist():',
+  '        name = info.filename',
+  '        norm = name.replace("\\\\", "/")',
+  '        if not norm.strip():',
+  '            continue',
+  '        if norm.startswith("/"):',
+  '            fail(name)',
+  '        if len(norm) > 1 and norm[1] == ":":',
+  '            fail(name)',
+  '        target = os.path.realpath(os.path.join(destFull, norm))',
+  '        if not (target + os.sep).startswith(destFull):',
+  '            fail(name)',
+  '        if norm.endswith("/"):',
+  '            os.makedirs(target, exist_ok=True)',
+  '            continue',
+  '        parent = os.path.dirname(target)',
+  '        if parent:',
+  '            os.makedirs(parent, exist_ok=True)',
+  '        with zf.open(info) as srcf:',
+  '            with open(target, "wb") as outf:',
+  '                while True:',
+  '                    chunk = srcf.read(1 << 16)',
+  '                    if not chunk:',
+  '                        break',
+  '                    outf.write(chunk)',
+].join('\n');
+
+function extractZipToDirWithPython3(absZip: string, absDest: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
     execFile(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      'python3',
+      ['-c', PY3_EXTRACT_ZIP_SCRIPT],
       {
         env: {
           ...process.env,
           MR_ZIP_SRC: absZip,
           MR_ZIP_DST: absDest,
         },
-        windowsHide: true,
         maxBuffer: 4 * 1024 * 1024,
       },
       (err, _stdout, stderr) => {
-        if (err) {
-          reject(new Error(`解压 .zip 失败：${stderr?.trim() || err.message}`));
+        if (!err) {
+          resolve();
           return;
         }
-        resolve();
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          // python3 not installed -> caller falls back to the `unzip` CLI.
+          reject(err);
+          return;
+        }
+        const unsafeLine = (stderr ?? '')
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .find((line) => line.startsWith('Unsafe zip entry path:'));
+        if (unsafeLine) {
+          reject(new Error(unsafeLine));
+          return;
+        }
+        reject(new Error(`解压 .zip 失败：${stderr?.trim() || err.message}`));
+      }
+    );
+  });
+}
+
+function isUnsafeZipEntryName(entry: string): boolean {
+  const name = entry.trim();
+  if (!name) return true;
+  if (name.startsWith('/') || name.startsWith('\\')) return true;
+  if (/^[A-Za-z]:/.test(name)) return true;
+  return name.split(/[/\\]/).some((segment) => segment === '..');
+}
+
+function extractZipToDirWithUnzip(absZip: string, absDest: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    execFile(
+      'unzip',
+      ['-Z1', absZip],
+      { windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+      (listErr, listStdout, listStderr) => {
+        if (listErr) {
+          reject(
+            new Error(
+              `解压 .zip 失败：${listStderr?.trim() || listErr.message}（python3 与 unzip 均不可用）`
+            )
+          );
+          return;
+        }
+        const entries = (listStdout ?? '')
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0);
+        for (const entry of entries) {
+          if (isUnsafeZipEntryName(entry)) {
+            reject(new Error(`Unsafe zip entry path: ${entry}`));
+            return;
+          }
+        }
+        execFile(
+          'unzip',
+          ['-oq', absZip, '-d', absDest],
+          { windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+          (err, _stdout, stderr) => {
+            if (err) {
+              reject(new Error(`解压 .zip 失败：${stderr?.trim() || err.message}`));
+              return;
+            }
+            resolve();
+          }
+        );
       }
     );
   });

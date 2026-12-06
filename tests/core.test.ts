@@ -2076,6 +2076,13 @@ describe('BrowserSettings & Search Engine presets', () => {
       'https://www.bing.com/search?q=test'
     );
     assert.equal(getSearchEngineDisplay({ searchEngine: 'google' }).name, 'Google');
+    // Custom search engine without a valid URL falls back consistently to Bing
+    assert.equal(getSearchEngineDisplay({ searchEngine: 'custom' }).name, 'Bing');
+    assert.equal(getSearchEngineDisplay({ searchEngine: 'custom' }).homeUrl, 'https://www.bing.com/');
+    assert.equal(
+      getSearchEngineDisplay({ searchEngine: 'custom', customSearchUrl: 'javascript:alert(1)' }).homeUrl,
+      'https://www.bing.com/'
+    );
 
     const { StateStore } = await import('../src/main/storage/store');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-store-search-'));
@@ -2286,3 +2293,147 @@ describe(
     );
   }
 );
+
+describe('Cross-platform TUN rule ordering, macOS/Linux builders & process parsers', () => {
+  test('orders all exact process_path rules before longest-first process_path_regex before process_name', () => {
+    const [nodeA, nodeB] = parseProxyInput('socks5://1.1.1.1:1080#NodeA\nsocks5://1.1.1.2:1080#NodeB').nodes;
+    const rules: AppRouteRule[] = [
+      {
+        id: 'parent-suite',
+        enabled: true,
+        label: 'Parent Suite',
+        matchType: 'process_path',
+        matchValue: 'C:\\Apps\\Suite\\main.exe',
+        targetNodeId: nodeA.id,
+      },
+      {
+        id: 'nested-worker',
+        enabled: true,
+        label: 'Nested Worker',
+        matchType: 'process_path',
+        matchValue: 'C:\\Apps\\Suite\\tools\\worker.exe',
+        targetNodeId: nodeB.id,
+      },
+      {
+        id: 'by-name',
+        enabled: true,
+        label: 'Browser',
+        matchType: 'process_name',
+        matchValue: 'firefox.exe',
+        targetNodeId: 'direct',
+      },
+    ];
+
+    const cfg = buildTunConfig([nodeA, nodeB], rules, { enabled: true, defaultOutbound: 'direct', strictRoute: false });
+    const appRouteRules = cfg.route.rules.filter(
+      (r) =>
+        Array.isArray((r as Record<string, unknown>).process_path) ||
+        Array.isArray((r as Record<string, unknown>).process_path_regex) ||
+        (Array.isArray(r.process_name) && !(r.process_name as string[]).includes('sing-box.exe'))
+    );
+
+    assert.equal(appRouteRules.length, 5);
+    // Tier 0: both exact process_path rules first
+    assert.ok(Array.isArray((appRouteRules[0] as Record<string, unknown>).process_path));
+    assert.ok(Array.isArray((appRouteRules[1] as Record<string, unknown>).process_path));
+    // Tier 1: longer nested subfolder regex precedes shorter parent folder regex
+    const firstRegex = ((appRouteRules[2] as Record<string, unknown>).process_path_regex as string[])[0];
+    const secondRegex = ((appRouteRules[3] as Record<string, unknown>).process_path_regex as string[])[0];
+    assert.ok(firstRegex.includes('tools'));
+    assert.equal(appRouteRules[2].outbound, `out-${nodeB.id}`);
+    assert.equal(appRouteRules[3].outbound, `out-${nodeA.id}`);
+    assert.ok(firstRegex.length > secondRegex.length);
+    // Tier 2: broad process_name last
+    assert.ok(Array.isArray(appRouteRules[4].process_name));
+  });
+
+  test('builds valid TUN configs for darwin (utun auto + .app regex) and linux (prismx0 + opt regex)', () => {
+    const [nodeA] = parseProxyInput('socks5://1.1.1.1:1080#NodeA').nodes;
+    const macCfg = buildTunConfig(
+      [nodeA],
+      [
+        {
+          id: 'mac-app',
+          enabled: true,
+          label: 'Telegram',
+          matchType: 'process_path',
+          matchValue: '/Applications/Telegram.app/Contents/MacOS/Telegram',
+          targetNodeId: nodeA.id,
+        },
+      ],
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false },
+      'darwin'
+    );
+    assert.equal(macCfg.inbounds[0].interface_name, undefined);
+    assert.ok(
+      macCfg.route.rules.some(
+        (r) =>
+          Array.isArray((r as Record<string, unknown>).process_path_regex) &&
+          ((r as Record<string, unknown>).process_path_regex as string[])[0] === '^/Applications/Telegram\\.app/'
+      )
+    );
+    if (SINGBOX_AVAILABLE) {
+      assertCheckOk(runSingboxCheck(macCfg, 'darwin-tun'), 'macOS TUN config');
+    }
+
+    const linuxCfg = buildTunConfig(
+      [nodeA],
+      [
+        {
+          id: 'linux-opt',
+          enabled: true,
+          label: 'CustomApp',
+          matchType: 'process_path',
+          matchValue: '/opt/my-app/bin/my-app',
+          targetNodeId: nodeA.id,
+        },
+        {
+          id: 'linux-sys',
+          enabled: true,
+          label: 'Curl',
+          matchType: 'process_path',
+          matchValue: '/usr/bin/curl',
+          targetNodeId: 'direct',
+        },
+      ],
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false },
+      'linux'
+    );
+    assert.equal(linuxCfg.inbounds[0].interface_name, 'prismx0');
+    const regexRules = linuxCfg.route.rules.filter((r) => Array.isArray((r as Record<string, unknown>).process_path_regex));
+    assert.equal(regexRules.length, 1);
+    assert.equal(((regexRules[0] as Record<string, unknown>).process_path_regex as string[])[0], '^/opt/my-app/bin/');
+    if (SINGBOX_AVAILABLE) {
+      assertCheckOk(runSingboxCheck(linuxCfg, 'linux-tun'), 'Linux TUN config');
+    }
+  });
+
+  test('parseMacPsOutput and parseLinuxDesktopEntry parse macOS/Linux app entries accurately', async () => {
+    const { parseMacPsOutput, parseLinuxDesktopEntry } = await import('../src/main/system/processScanner');
+
+    const macProcs = parseMacPsOutput(
+      [
+        '  101 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '  102 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '  205 /usr/libexec/nsurlsessiond',
+      ].join('\n')
+    );
+    assert.equal(macProcs.length, 2);
+    assert.equal(macProcs[0].name, 'Google Chrome');
+    assert.equal(macProcs[0].path, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+
+    const desktop = parseLinuxDesktopEntry(
+      [
+        '[Desktop Entry]',
+        'Type=Application',
+        'Name=Mozilla Firefox',
+        'Exec="/usr/lib/firefox/firefox" %u',
+        'NoDisplay=false',
+      ].join('\n')
+    );
+    assert.ok(desktop);
+    assert.equal(desktop.name, 'Mozilla Firefox');
+    assert.equal(desktop.execRaw, '/usr/lib/firefox/firefox');
+    assert.equal(desktop.noDisplay, false);
+  });
+});

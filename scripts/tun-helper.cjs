@@ -4,8 +4,10 @@
 /**
  * tun-helper.cjs
  *
- * Elevated Windows helper that owns a sing-box TUN instance for
- * multiroute-browser.
+ * Elevated helper that owns a sing-box TUN instance for
+ * multiroute-browser. Runs on Windows (UAC elevation, taskkill fallback) and
+ * on macOS/Linux (POSIX signal based shutdown), using the same bootstrap
+ * file and HTTP API.
  *
  * Usage:
  *   node scripts/tun-helper.cjs <bootstrap.json>
@@ -206,6 +208,25 @@ function removeStatusFile() {
 
 function forceKillTree(pid) {
   if (typeof pid !== 'number' || pid <= 0) return;
+
+  if (process.platform !== 'win32') {
+    // POSIX: no taskkill. Kill the process, then (best effort) its process
+    // group so anything sing-box forked goes down with it. A negative pid that
+    // is not a live process group simply throws ESRCH, which is fine.
+    logLine(`[helper] escalating to SIGKILL for pid ${pid}`);
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch (err) {
+      logLine(`[helper] process.kill(${pid}, 'SIGKILL') failed: ${err.message}`);
+    }
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch (err) {
+      logLine(`[helper] process.kill(-${pid}, 'SIGKILL') failed: ${err.message}`);
+    }
+    return;
+  }
+
   logLine(`[helper] escalating to taskkill /PID ${pid} /T /F`);
   try {
     execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
@@ -223,8 +244,9 @@ function forceKillTree(pid) {
 }
 
 /**
- * Stops a spawned sing-box process: polite kill() first, then taskkill /T /F
- * if it is still around after KILL_ESCALATION_MS. Always resolves once the
+ * Stops a spawned sing-box process: polite kill() first, then taskkill /T /F on
+ * Windows (SIGKILL / process group SIGKILL on POSIX) if it is still around
+ * after KILL_ESCALATION_MS. Always resolves once the
  * child has exited (or the hard timeout expired) so callers can wait for the
  * TUN adapter to be released before starting a new instance.
  */
