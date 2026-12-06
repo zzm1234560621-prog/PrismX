@@ -2333,7 +2333,7 @@ describe(
           assert.equal(tunCfg.inbounds[0].type, 'tun');
           assert.equal(tunCfg.inbounds[0].interface_name, 'PrismXTUN');
           assert.equal(tunCfg.inbounds[0].stack, 'gvisor');
-          assert.equal(tunCfg.inbounds[0].mtu, 1500);
+          assert.equal(tunCfg.inbounds[0].mtu, TUN_MTU);
           assert.equal(tunCfg.route.final, 'direct');
           assert.equal(tunCfg.dns.final, 'local-dns');
           assert.ok(tunCfg.dns.rules?.some((r) => Array.isArray((r as Record<string, unknown>)['process_name']) && ((r as Record<string, unknown>)['process_name'] as string[]).includes('sing-box.exe') && r.server === 'local-dns'));
