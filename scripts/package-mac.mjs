@@ -66,9 +66,13 @@ const wantDmg = !process.argv.includes('--no-dmg');
 
 const electronDist = path.join(root, 'node_modules', 'electron', 'dist');
 const electronAppSrc = path.join(electronDist, 'Electron.app');
-const outDir = path.join(root, 'release', `PrismX-darwin-${arch}`);
+const releaseRoot = path.join(root, 'release');
+const outDir = path.join(releaseRoot, `PrismX-darwin-${arch}`);
+const stagingDir = path.join(releaseRoot, `.PrismX-darwin-${arch}.staging`);
+const backupDir = path.join(releaseRoot, `.PrismX-darwin-${arch}.prev`);
+const stagedAppDir = path.join(stagingDir, 'PrismX.app');
 const appDir = path.join(outDir, 'PrismX.app');
-const contentsDir = path.join(appDir, 'Contents');
+const contentsDir = path.join(stagedAppDir, 'Contents');
 const resourcesDir = path.join(contentsDir, 'Resources');
 const macOsDir = path.join(contentsDir, 'MacOS');
 const plistPath = path.join(contentsDir, 'Info.plist');
@@ -181,79 +185,117 @@ function updateInfoPlist(filePath, entries) {
 /* bundle assembly                                                            */
 /* -------------------------------------------------------------------------- */
 
-if (fs.existsSync(outDir)) {
-  fs.rmSync(outDir, { recursive: true, force: true });
+for (const dir of [stagingDir, backupDir]) {
+  if (fs.existsSync(dir)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
-fs.mkdirSync(outDir, { recursive: true });
+fs.mkdirSync(stagingDir, { recursive: true });
 
-console.log(`Copying Electron.app -> ${rel(appDir)}`);
-fs.cpSync(electronAppSrc, appDir, { recursive: true });
-
-// Drop the stock "electron default app" so only PrismX boots.
-const defaultAsar = path.join(resourcesDir, 'default_app.asar');
-if (fs.existsSync(defaultAsar)) {
-  fs.rmSync(defaultAsar, { force: true });
-}
-
-// The bundle executable has to be named like CFBundleExecutable.
-const electronExecutable = path.join(macOsDir, 'Electron');
-const appExecutable = path.join(macOsDir, 'PrismX');
 let executableName = 'Electron';
-if (fs.existsSync(electronExecutable)) {
-  fs.renameSync(electronExecutable, appExecutable);
-  fs.chmodSync(appExecutable, 0o755);
-  executableName = 'PrismX';
-} else if (fs.existsSync(appExecutable)) {
-  executableName = 'PrismX';
+try {
+  console.log(`Copying Electron.app -> ${rel(stagedAppDir)}`);
+  fs.cpSync(electronAppSrc, stagedAppDir, { recursive: true });
+
+  // Drop the stock "electron default app" so only PrismX boots.
+  const defaultAsar = path.join(resourcesDir, 'default_app.asar');
+  if (fs.existsSync(defaultAsar)) {
+    fs.rmSync(defaultAsar, { force: true });
+  }
+
+  // The bundle executable has to be named like CFBundleExecutable.
+  const electronExecutable = path.join(macOsDir, 'Electron');
+  const appExecutable = path.join(macOsDir, 'PrismX');
+  if (fs.existsSync(electronExecutable)) {
+    fs.renameSync(electronExecutable, appExecutable);
+    fs.chmodSync(appExecutable, 0o755);
+    executableName = 'PrismX';
+  } else if (fs.existsSync(appExecutable)) {
+    executableName = 'PrismX';
+  }
+
+  const plistEntries = {
+    CFBundleDisplayName: 'PrismX',
+    CFBundleName: 'PrismX',
+    CFBundleIdentifier: 'com.prismx.browser',
+    CFBundleVersion: version,
+    CFBundleShortVersionString: version,
+    CFBundleExecutable: executableName,
+  };
+  const updatedKeys = updateInfoPlist(plistPath, plistEntries);
+  console.log(`Info.plist updated: ${updatedKeys.join(', ')}`);
+
+  const appRoot = path.join(resourcesDir, 'app');
+  fs.mkdirSync(path.join(appRoot, 'dist', 'main'), { recursive: true });
+  fs.mkdirSync(path.join(appRoot, 'dist', 'preload'), { recursive: true });
+
+  fs.writeFileSync(
+    path.join(appRoot, 'package.json'),
+    JSON.stringify(
+      {
+        name: pkg.name || 'prismx',
+        version,
+        description: pkg.description || '',
+        main: 'dist/main/index.cjs',
+      },
+      null,
+      2
+    ) + '\n',
+    'utf8'
+  );
+
+  fs.copyFileSync(path.join(root, 'dist', 'main', 'index.cjs'), path.join(appRoot, 'dist', 'main', 'index.cjs'));
+  fs.copyFileSync(
+    path.join(root, 'dist', 'preload', 'index.cjs'),
+    path.join(appRoot, 'dist', 'preload', 'index.cjs')
+  );
+  fs.cpSync(path.join(root, 'dist', 'renderer'), path.join(appRoot, 'dist', 'renderer'), { recursive: true });
+
+  const binOutDir = path.join(resourcesDir, 'bin');
+  fs.mkdirSync(binOutDir, { recursive: true });
+  const singboxOut = path.join(binOutDir, 'sing-box');
+  fs.copyFileSync(path.join(root, 'bin', 'sing-box'), singboxOut);
+  fs.chmodSync(singboxOut, 0o755);
+
+  const scriptsOutDir = path.join(resourcesDir, 'scripts');
+  fs.mkdirSync(scriptsOutDir, { recursive: true });
+  fs.copyFileSync(path.join(root, 'scripts', 'tun-helper.cjs'), path.join(scriptsOutDir, 'tun-helper.cjs'));
+  fs.copyFileSync(path.join(root, 'dist', 'mcp', 'server.cjs'), path.join(scriptsOutDir, 'mcp-server.cjs'));
+
+  let movedOldToBackup = false;
+  if (fs.existsSync(outDir)) {
+    fs.renameSync(outDir, backupDir);
+    movedOldToBackup = true;
+  }
+  try {
+    fs.renameSync(stagingDir, outDir);
+  } catch (err) {
+    if (movedOldToBackup && !fs.existsSync(outDir) && fs.existsSync(backupDir)) {
+      try {
+        fs.renameSync(backupDir, outDir);
+      } catch {
+        // Best-effort restore
+      }
+    }
+    throw err;
+  }
+  if (fs.existsSync(backupDir)) {
+    try {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+} catch (err) {
+  if (fs.existsSync(stagingDir)) {
+    try {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+  throw err;
 }
-
-const plistEntries = {
-  CFBundleDisplayName: 'PrismX',
-  CFBundleName: 'PrismX',
-  CFBundleIdentifier: 'com.prismx.browser',
-  CFBundleVersion: version,
-  CFBundleShortVersionString: version,
-  CFBundleExecutable: executableName,
-};
-const updatedKeys = updateInfoPlist(plistPath, plistEntries);
-console.log(`Info.plist updated: ${updatedKeys.join(', ')}`);
-
-const appRoot = path.join(resourcesDir, 'app');
-fs.mkdirSync(path.join(appRoot, 'dist', 'main'), { recursive: true });
-fs.mkdirSync(path.join(appRoot, 'dist', 'preload'), { recursive: true });
-
-fs.writeFileSync(
-  path.join(appRoot, 'package.json'),
-  JSON.stringify(
-    {
-      name: pkg.name || 'prismx',
-      version,
-      description: pkg.description || '',
-      main: 'dist/main/index.cjs',
-    },
-    null,
-    2
-  ) + '\n',
-  'utf8'
-);
-
-fs.copyFileSync(path.join(root, 'dist', 'main', 'index.cjs'), path.join(appRoot, 'dist', 'main', 'index.cjs'));
-fs.copyFileSync(
-  path.join(root, 'dist', 'preload', 'index.cjs'),
-  path.join(appRoot, 'dist', 'preload', 'index.cjs')
-);
-fs.cpSync(path.join(root, 'dist', 'renderer'), path.join(appRoot, 'dist', 'renderer'), { recursive: true });
-
-const binOutDir = path.join(resourcesDir, 'bin');
-fs.mkdirSync(binOutDir, { recursive: true });
-const singboxOut = path.join(binOutDir, 'sing-box');
-fs.copyFileSync(path.join(root, 'bin', 'sing-box'), singboxOut);
-fs.chmodSync(singboxOut, 0o755);
-
-const scriptsOutDir = path.join(resourcesDir, 'scripts');
-fs.mkdirSync(scriptsOutDir, { recursive: true });
-fs.copyFileSync(path.join(root, 'scripts', 'tun-helper.cjs'), path.join(scriptsOutDir, 'tun-helper.cjs'));
-fs.copyFileSync(path.join(root, 'dist', 'mcp', 'server.cjs'), path.join(scriptsOutDir, 'mcp-server.cjs'));
 
 /* -------------------------------------------------------------------------- */
 /* optional DMG                                                               */
@@ -280,12 +322,14 @@ if (wantDmg && process.platform === 'darwin' && commandExists('hdiutil')) {
 /* summary                                                                    */
 /* -------------------------------------------------------------------------- */
 
-const appSizeMb = (fs.statSync(path.join(macOsDir, executableName)).size / 1024 / 1024).toFixed(1);
+const finalResourcesDir = path.join(appDir, 'Contents', 'Resources');
+const finalMacOsDir = path.join(appDir, 'Contents', 'MacOS');
+const appSizeMb = (fs.statSync(path.join(finalMacOsDir, executableName)).size / 1024 / 1024).toFixed(1);
 console.log('');
 console.log(`READY: ${rel(appDir)} (${arch}, launcher ${appSizeMb} MB)`);
 console.log(`  executable: Contents/MacOS/${executableName}`);
 console.log(`  bundle id : com.prismx.browser`);
-console.log(`  resources : app bundles -> ${rel(path.join(resourcesDir, 'app'))}, sing-box -> bin/sing-box`);
+console.log(`  resources : app bundles -> ${rel(path.join(finalResourcesDir, 'app'))}, sing-box -> bin/sing-box`);
 if (dmgPath) {
   console.log(`  dmg       : ${rel(dmgPath)} (${(fs.statSync(dmgPath).size / 1024 / 1024).toFixed(1)} MB)`);
 } else {

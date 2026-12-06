@@ -21,6 +21,9 @@ export interface AutoLaunchCommand {
 export interface ElectronAutoLaunchAppLike {
   isPackaged: boolean;
   getAppPath: () => string;
+  getLoginItemSettings?: () => {
+    wasOpenedAsHidden?: boolean;
+  };
   setLoginItemSettings: (settings: {
     openAtLogin: boolean;
     openAsHidden?: boolean;
@@ -167,6 +170,18 @@ export function applyAutoLaunchSetting(
   }
 }
 
-export function isLaunchedMinimized(argv: readonly string[] = process.argv): boolean {
-  return argv.includes(AUTOSTART_MINIMIZED_FLAG);
+export function isLaunchedMinimized(
+  argv: readonly string[] = process.argv,
+  appLike?: Pick<ElectronAutoLaunchAppLike, 'getLoginItemSettings'>,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  if (argv.includes(AUTOSTART_MINIMIZED_FLAG)) return true;
+  if (platform === 'darwin' && appLike?.getLoginItemSettings) {
+    try {
+      return Boolean(appLike.getLoginItemSettings().wasOpenedAsHidden);
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }

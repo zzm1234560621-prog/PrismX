@@ -3331,6 +3331,14 @@ describe('Clash API traffic, subscription refresher, rule codec & fingerprint pr
 
     assert.equal(isLaunchedMinimized(['PrismX.exe', AUTOSTART_MINIMIZED_FLAG]), true);
     assert.equal(isLaunchedMinimized(['PrismX.exe']), false);
+    assert.equal(
+      isLaunchedMinimized(['PrismX'], { getLoginItemSettings: () => ({ wasOpenedAsHidden: true }) }, 'darwin'),
+      true
+    );
+    assert.equal(
+      isLaunchedMinimized(['PrismX.exe'], { getLoginItemSettings: () => ({ wasOpenedAsHidden: true }) }, 'win32'),
+      false
+    );
 
     const xdgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-xdg-autostart-'));
     const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-store-autostart-'));

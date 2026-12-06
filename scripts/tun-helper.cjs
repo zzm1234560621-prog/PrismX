@@ -100,7 +100,7 @@ let watchdogTimer = null;
 let server = null;
 let logStream = null;
 const suspendedForwarding = [];
-let cleanedUpWindowsState = false;
+let cleanedUpTunState = false;
 
 /* -------------------------------------------------------------------------- */
 /* logging                                                                    */
@@ -302,25 +302,72 @@ function stopRecord(record) {
   });
 }
 
-function flushWindowsDnsCache() {
-  if (process.platform !== 'win32') return;
-  try {
-    execFile('ipconfig.exe', ['/flushdns'], { windowsHide: true, timeout: 4000 }, () => {});
-  } catch {
-    // best-effort only
+function bestEffortExecFile(file, args, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    try {
+      execFile(file, args, { windowsHide: true, timeout: timeoutMs }, () => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function flushSystemDnsCache() {
+  if (process.platform === 'win32') {
+    void bestEffortExecFile('ipconfig.exe', ['/flushdns']);
+    return;
+  }
+  if (process.platform === 'darwin') {
+    void bestEffortExecFile('dscacheutil', ['-flushcache']);
+    void bestEffortExecFile('killall', ['-HUP', 'mDNSResponder']);
+    return;
+  }
+  if (process.platform === 'linux') {
+    try {
+      execFile('resolvectl', ['flush-caches'], { timeout: 4000 }, (err) => {
+        if (err) {
+          void bestEffortExecFile('systemd-resolve', ['--flush-caches']);
+        }
+      });
+    } catch {
+      void bestEffortExecFile('systemd-resolve', ['--flush-caches']);
+    }
   }
 }
 
-function flushWindowsDnsCacheSync() {
-  if (process.platform !== 'win32') return;
-  try {
-    execFileSync('ipconfig.exe', ['/flushdns'], {
-      windowsHide: true,
-      timeout: 4000,
-      stdio: 'ignore',
-    });
-  } catch {
-    // best-effort only
+function flushSystemDnsCacheSync() {
+  const opts = { windowsHide: true, timeout: 4000, stdio: 'ignore' };
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('ipconfig.exe', ['/flushdns'], opts);
+    } catch {
+      // best-effort only
+    }
+    return;
+  }
+  if (process.platform === 'darwin') {
+    try {
+      execFileSync('dscacheutil', ['-flushcache'], opts);
+    } catch {
+      // best-effort only
+    }
+    try {
+      execFileSync('killall', ['-HUP', 'mDNSResponder'], opts);
+    } catch {
+      // best-effort only
+    }
+    return;
+  }
+  if (process.platform === 'linux') {
+    try {
+      execFileSync('resolvectl', ['flush-caches'], opts);
+    } catch {
+      try {
+        execFileSync('systemd-resolve', ['--flush-caches'], opts);
+      } catch {
+        // best-effort only
+      }
+    }
   }
 }
 
@@ -414,11 +461,11 @@ function restoreWindowsForwarding() {
   }
 }
 
-function cleanupWindowsTunState() {
-  if (cleanedUpWindowsState) return;
-  cleanedUpWindowsState = true;
+function cleanupTunState() {
+  if (cleanedUpTunState) return;
+  cleanedUpTunState = true;
   restoreWindowsForwarding();
-  flushWindowsDnsCacheSync();
+  flushSystemDnsCacheSync();
 }
 
 function spawnSingbox() {
@@ -482,7 +529,7 @@ function spawnSingbox() {
 
   child = record;
   logLine(`[helper] spawned sing-box pid ${proc.pid}`);
-  flushWindowsDnsCache();
+  flushSystemDnsCache();
   return record;
 }
 
@@ -511,7 +558,7 @@ function shutdown(code) {
   child = null;
 
   const finish = () => {
-    cleanupWindowsTunState();
+    cleanupTunState();
     // Remove the handshake file only once sing-box is on its way out, so the
     // parent never sees a status file pointing at a live elevated process.
     removeStatusFile();

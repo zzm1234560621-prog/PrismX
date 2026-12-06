@@ -2907,7 +2907,7 @@ async function initApp(): Promise<void> {
       appendAppLog('warn', `同步开机自启配置失败: ${res.error || '未知错误'}`);
     }
   }
-  const startMinimized = !isSmokeTest && !capturePreviewDir && isLaunchedMinimized();
+  const startMinimized = !isSmokeTest && !capturePreviewDir && isLaunchedMinimized(process.argv, app);
   const mainCtx = await createBrowserWindow({
     show: !startMinimized,
     initialTab: { url: 'about:home', nodeId: 'direct' },

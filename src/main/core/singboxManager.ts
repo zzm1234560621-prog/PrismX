@@ -782,7 +782,7 @@ export class SingboxManager {
     }
 
     if (mode !== 'none') {
-      await this.flushWindowsDnsCache();
+      await this.flushSystemDnsCache();
     }
 
     this.helperAuth = undefined;
@@ -887,17 +887,29 @@ export class SingboxManager {
       throw new Error(detail);
     }
 
-    if (process.platform === 'win32') {
-      await this.flushWindowsDnsCache();
-    }
+    await this.flushSystemDnsCache();
   }
 
-  private async flushWindowsDnsCache(): Promise<void> {
-    if (process.platform !== 'win32') return;
-    try {
-      await execFileAsync('ipconfig.exe', ['/flushdns'], 4000);
-    } catch {
-      // best-effort only
+  private async flushSystemDnsCache(): Promise<void> {
+    if (process.platform === 'win32') {
+      try {
+        await execFileAsync('ipconfig.exe', ['/flushdns'], 4000);
+      } catch {
+        // best-effort only
+      }
+      return;
+    }
+    if (process.platform === 'darwin') {
+      await execFileAsync('dscacheutil', ['-flushcache'], 4000).catch(() => {});
+      await execFileAsync('killall', ['-HUP', 'mDNSResponder'], 4000).catch(() => {});
+      return;
+    }
+    if (process.platform === 'linux') {
+      try {
+        await execFileAsync('resolvectl', ['flush-caches'], 4000);
+      } catch {
+        await execFileAsync('systemd-resolve', ['--flush-caches'], 4000).catch(() => {});
+      }
     }
   }
 

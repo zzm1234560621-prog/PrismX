@@ -54,8 +54,11 @@ const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
 const version = String(pkg.version || '1.0.0');
 
 const electronDist = path.join(root, 'node_modules', 'electron', 'dist');
-const outDir = path.join(root, 'release', `PrismX-linux-${arch}`);
-const resourcesDir = path.join(outDir, 'resources');
+const releaseRoot = path.join(root, 'release');
+const outDir = path.join(releaseRoot, `PrismX-linux-${arch}`);
+const stagingDir = path.join(releaseRoot, `.PrismX-linux-${arch}.staging`);
+const backupDir = path.join(releaseRoot, `.PrismX-linux-${arch}.prev`);
+const resourcesDir = path.join(stagingDir, 'resources');
 const appDir = path.join(resourcesDir, 'app');
 
 /* -------------------------------------------------------------------------- */
@@ -90,107 +93,150 @@ for (const file of requiredFiles) {
 /* runtime copy                                                               */
 /* -------------------------------------------------------------------------- */
 
-if (fs.existsSync(outDir)) {
-  fs.rmSync(outDir, { recursive: true, force: true });
+for (const dir of [stagingDir, backupDir]) {
+  if (fs.existsSync(dir)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
-fs.mkdirSync(outDir, { recursive: true });
+fs.mkdirSync(stagingDir, { recursive: true });
 
-console.log(`Copying Electron runtime -> ${rel(outDir)}`);
-fs.cpSync(electronDist, outDir, { recursive: true });
+try {
+  console.log(`Copying Electron runtime -> ${rel(stagingDir)}`);
+  fs.cpSync(electronDist, stagingDir, { recursive: true });
 
-// Drop the stock "electron default app" so only PrismX boots.
-const defaultAsar = path.join(resourcesDir, 'default_app.asar');
-if (fs.existsSync(defaultAsar)) {
-  fs.rmSync(defaultAsar, { force: true });
-}
+  // Drop the stock "electron default app" so only PrismX boots.
+  const defaultAsar = path.join(resourcesDir, 'default_app.asar');
+  if (fs.existsSync(defaultAsar)) {
+    fs.rmSync(defaultAsar, { force: true });
+  }
 
-const electronBinary = path.join(outDir, 'electron');
-const prismxBinary = path.join(outDir, 'prismx');
-fs.renameSync(electronBinary, prismxBinary);
-fs.chmodSync(prismxBinary, 0o755);
+  const electronBinary = path.join(stagingDir, 'electron');
+  const prismxBinary = path.join(stagingDir, 'prismx');
+  fs.renameSync(electronBinary, prismxBinary);
+  fs.chmodSync(prismxBinary, 0o755);
 
-/* -------------------------------------------------------------------------- */
-/* app payload                                                               */
-/* -------------------------------------------------------------------------- */
+  /* ------------------------------------------------------------------------ */
+  /* app payload                                                              */
+  /* ------------------------------------------------------------------------ */
 
-fs.cpSync(path.join(root, 'dist'), path.join(appDir, 'dist'), { recursive: true });
+  fs.cpSync(path.join(root, 'dist'), path.join(appDir, 'dist'), { recursive: true });
 
-fs.writeFileSync(
-  path.join(appDir, 'package.json'),
-  JSON.stringify(
-    {
-      name: pkg.name || 'prismx',
-      version,
-      description: pkg.description || '',
-      main: 'dist/main/index.cjs',
-    },
-    null,
-    2
-  ) + '\n',
-  'utf8'
-);
+  fs.writeFileSync(
+    path.join(appDir, 'package.json'),
+    JSON.stringify(
+      {
+        name: pkg.name || 'prismx',
+        version,
+        description: pkg.description || '',
+        main: 'dist/main/index.cjs',
+      },
+      null,
+      2
+    ) + '\n',
+    'utf8'
+  );
 
-/* -------------------------------------------------------------------------- */
-/* sidecar binaries + scripts                                                 */
-/* -------------------------------------------------------------------------- */
+  /* ------------------------------------------------------------------------ */
+  /* sidecar binaries + scripts                                               */
+  /* ------------------------------------------------------------------------ */
 
-const binOutDir = path.join(resourcesDir, 'bin');
-fs.mkdirSync(binOutDir, { recursive: true });
-const singboxOut = path.join(binOutDir, 'sing-box');
-fs.copyFileSync(path.join(root, 'bin', 'sing-box'), singboxOut);
-fs.chmodSync(singboxOut, 0o755);
+  const binOutDir = path.join(resourcesDir, 'bin');
+  fs.mkdirSync(binOutDir, { recursive: true });
+  const singboxOut = path.join(binOutDir, 'sing-box');
+  fs.copyFileSync(path.join(root, 'bin', 'sing-box'), singboxOut);
+  fs.chmodSync(singboxOut, 0o755);
 
-const scriptsOutDir = path.join(resourcesDir, 'scripts');
-fs.mkdirSync(scriptsOutDir, { recursive: true });
-fs.copyFileSync(path.join(root, 'scripts', 'tun-helper.cjs'), path.join(scriptsOutDir, 'tun-helper.cjs'));
-fs.copyFileSync(path.join(root, 'dist', 'mcp', 'server.cjs'), path.join(scriptsOutDir, 'mcp-server.cjs'));
+  const scriptsOutDir = path.join(resourcesDir, 'scripts');
+  fs.mkdirSync(scriptsOutDir, { recursive: true });
+  fs.copyFileSync(path.join(root, 'scripts', 'tun-helper.cjs'), path.join(scriptsOutDir, 'tun-helper.cjs'));
+  fs.copyFileSync(path.join(root, 'dist', 'mcp', 'server.cjs'), path.join(scriptsOutDir, 'mcp-server.cjs'));
 
-/* -------------------------------------------------------------------------- */
-/* desktop entry                                                              */
-/* -------------------------------------------------------------------------- */
+  /* ------------------------------------------------------------------------ */
+  /* desktop entry                                                            */
+  /* ------------------------------------------------------------------------ */
 
-// Wrapper launcher: drops to --no-sandbox when chrome-sandbox is missing,
-// not SUID, or not owned by root (the common case for unprivileged installs).
-const launcherPath = path.join(outDir, 'prismx-launch.sh');
-fs.writeFileSync(
-  launcherPath,
-  [
-    '#!/usr/bin/env bash',
-    'set -euo pipefail',
-    'DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
-    'SANDBOX="$DIR/chrome-sandbox"',
-    'if [ -f "$SANDBOX" ] && [ -u "$SANDBOX" ] && [ "$(stat -c \'%u\' "$SANDBOX" 2>/dev/null || echo 1)" = "0" ]; then',
-    '  exec "$DIR/prismx" "$@"',
-    'else',
-    '  exec "$DIR/prismx" --no-sandbox "$@"',
-    'fi',
+  // Wrapper launcher: drops to --no-sandbox when chrome-sandbox is missing,
+  // not SUID, or not owned by root (the common case for unprivileged installs).
+  const launcherPath = path.join(stagingDir, 'prismx-launch.sh');
+  fs.writeFileSync(
+    launcherPath,
+    [
+      '#!/usr/bin/env bash',
+      'set -euo pipefail',
+      'DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+      'SANDBOX="$DIR/chrome-sandbox"',
+      'if [ -f "$SANDBOX" ] && [ -u "$SANDBOX" ] && [ "$(stat -c \'%u\' "$SANDBOX" 2>/dev/null || echo 1)" = "0" ]; then',
+      '  exec "$DIR/prismx" "$@"',
+      'else',
+      '  exec "$DIR/prismx" --no-sandbox "$@"',
+      'fi',
+      '',
+    ].join('\n'),
+    'utf8'
+  );
+  fs.chmodSync(launcherPath, 0o755);
+
+  const desktopEntry = [
+    '[Desktop Entry]',
+    'Type=Application',
+    'Version=1.0',
+    'Name=PrismX',
+    'GenericName=Web Browser',
+    `Comment=${String(pkg.description || 'PrismX multi-IP browser').split('\n')[0]}`,
+    'Exec=prismx-launch.sh %U',
+    'Icon=prismx',
+    'Terminal=false',
+    'Categories=Network;WebBrowser;',
+    'Keywords=browser;proxy;tun;sing-box;',
+    'MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;',
+    'StartupNotify=true',
+    'StartupWMClass=PrismX',
     '',
-  ].join('\n'),
-  'utf8'
-);
-fs.chmodSync(launcherPath, 0o755);
+  ].join('\n');
 
-const desktopEntry = [
-  '[Desktop Entry]',
-  'Type=Application',
-  'Version=1.0',
-  'Name=PrismX',
-  'GenericName=Web Browser',
-  `Comment=${String(pkg.description || 'PrismX multi-IP browser').split('\n')[0]}`,
-  'Exec=prismx-launch.sh %U',
-  'Icon=prismx',
-  'Terminal=false',
-  'Categories=Network;WebBrowser;',
-  'Keywords=browser;proxy;tun;sing-box;',
-  'MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;',
-  'StartupNotify=true',
-  'StartupWMClass=PrismX',
-  '',
-].join('\n');
+  const desktopPath = path.join(stagingDir, 'prismx.desktop');
+  fs.writeFileSync(desktopPath, desktopEntry, 'utf8');
+  fs.chmodSync(desktopPath, 0o755);
 
+  let movedOldToBackup = false;
+  if (fs.existsSync(outDir)) {
+    fs.renameSync(outDir, backupDir);
+    movedOldToBackup = true;
+  }
+  try {
+    fs.renameSync(stagingDir, outDir);
+  } catch (err) {
+    if (movedOldToBackup && !fs.existsSync(outDir) && fs.existsSync(backupDir)) {
+      try {
+        fs.renameSync(backupDir, outDir);
+      } catch {
+        // Best-effort restore
+      }
+    }
+    throw err;
+  }
+  if (fs.existsSync(backupDir)) {
+    try {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+} catch (err) {
+  if (fs.existsSync(stagingDir)) {
+    try {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+  throw err;
+}
+
+const prismxBinary = path.join(outDir, 'prismx');
+const launcherPath = path.join(outDir, 'prismx-launch.sh');
+const singboxOut = path.join(outDir, 'resources', 'bin', 'sing-box');
 const desktopPath = path.join(outDir, 'prismx.desktop');
-fs.writeFileSync(desktopPath, desktopEntry, 'utf8');
-fs.chmodSync(desktopPath, 0o755);
 
 /* -------------------------------------------------------------------------- */
 /* summary                                                                    */
