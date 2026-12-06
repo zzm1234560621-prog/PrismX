@@ -1,5 +1,6 @@
 import type { AppRouteRule, ProxyNode, TunSettings } from '../../shared/types';
 import { resolveTargetNode } from '../../shared/countryGroups';
+import { normalizeWsPathAndEarlyData } from '../parsers/proxyParser';
 
 /**
  * sing-box v1.14 configuration builder.
@@ -24,7 +25,7 @@ export const TUN_INTERFACE_NAME = 'PrismXTUN';
 export const LINUX_TUN_INTERFACE_NAME = 'prismx0';
 export const TUN_GATEWAY_ADDRESS = '172.19.0.1/30';
 export const TUN_GATEWAY_ADDRESS_V6 = 'fdfe:dcba:9876::1/126';
-export const TUN_MTU = 1500;
+export const TUN_MTU = 9000;
 export const DEFAULT_TUN_STACK = 'gvisor' as const;
 
 export type SingboxLogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'fatal';
@@ -54,6 +55,7 @@ export interface DnsConfig {
   servers: DnsServerConfig[];
   rules?: DnsRuleConfig[];
   final?: string;
+  independent_cache?: boolean;
   [key: string]: unknown;
 }
 
@@ -105,8 +107,15 @@ export interface SingboxClashApiConfig {
   secret?: string;
 }
 
+export interface SingboxCacheFileConfig {
+  enabled: boolean;
+  path?: string;
+  store_fakeip?: boolean;
+}
+
 export interface SingboxExperimentalConfig {
   clash_api?: SingboxClashApiConfig;
+  cache_file?: SingboxCacheFileConfig;
 }
 
 export interface SingboxConfig {
@@ -127,6 +136,34 @@ function buildLogConfig(level: SingboxLogLevel = 'info'): SingboxLogConfig {
 /** Clone a parsed outbound/endpoint and force the deterministic per-node tag. */
 function toOutbound(node: ProxyNode): OutboundConfig {
   const outbound = (node.singboxOutbound ?? {}) as Record<string, unknown>;
+  const rawTransport = outbound.transport;
+  if (
+    rawTransport &&
+    typeof rawTransport === 'object' &&
+    !Array.isArray(rawTransport) &&
+    String((rawTransport as Record<string, unknown>).type || '').toLowerCase() === 'ws'
+  ) {
+    const ws = rawTransport as Record<string, unknown>;
+    if (typeof ws.path === 'string' && ws.max_early_data === undefined) {
+      const wsMeta = normalizeWsPathAndEarlyData(
+        ws.path,
+        undefined,
+        typeof ws.early_data_header_name === 'string' ? ws.early_data_header_name : undefined
+      );
+      if (wsMeta.maxEarlyData !== undefined) {
+        return {
+          ...outbound,
+          transport: {
+            ...ws,
+            path: wsMeta.path,
+            max_early_data: wsMeta.maxEarlyData,
+            early_data_header_name: wsMeta.earlyDataHeaderName || 'Sec-WebSocket-Protocol',
+          },
+          tag: `out-${node.id}`,
+        } as unknown as OutboundConfig;
+      }
+    }
+  }
   return { ...outbound, tag: `out-${node.id}` } as OutboundConfig;
 }
 
@@ -350,18 +387,27 @@ function buildRuleMatches(rule: AppRouteRule): EmittedRuleMatch[] {
 
 function buildExperimentalConfig(options?: {
   clashApi?: SingboxClashApiOptions;
+  cacheFilePath?: string;
 }): Pick<SingboxConfig, 'experimental'> {
   const externalController = options?.clashApi?.externalController?.trim();
-  if (!externalController) return {};
+  const cacheFilePath = options?.cacheFilePath?.trim();
+  if (!externalController && !cacheFilePath) return {};
   const secret = options?.clashApi?.secret;
-  return {
-    experimental: {
-      clash_api: {
-        external_controller: externalController,
-        ...(secret ? { secret } : {}),
-      },
-    },
-  };
+  const experimental: SingboxExperimentalConfig = {};
+  if (externalController) {
+    experimental.clash_api = {
+      external_controller: externalController,
+      ...(secret ? { secret } : {}),
+    };
+  }
+  if (cacheFilePath) {
+    experimental.cache_file = {
+      enabled: true,
+      path: cacheFilePath,
+      store_fakeip: true,
+    };
+  }
+  return { experimental };
 }
 
 /**
@@ -397,6 +443,7 @@ export function buildBrowserConfig(
     dns: {
       servers: [{ tag: LOCAL_DNS_TAG, type: 'local' }],
       final: LOCAL_DNS_TAG,
+      independent_cache: true,
     },
     inbounds,
     ...(endpoints.length > 0 ? { endpoints } : {}),
@@ -419,7 +466,7 @@ export function buildTunConfig(
   rules: AppRouteRule[],
   tunSettings: TunSettings,
   targetPlatform: NodeJS.Platform = process.platform,
-  options?: { clashApi?: SingboxClashApiOptions }
+  options?: { clashApi?: SingboxClashApiOptions; cacheFilePath?: string }
 ): SingboxConfig {
   const safeNodes = Array.isArray(nodes) ? nodes : [];
   const safeRules = Array.isArray(rules) ? rules : [];
@@ -552,22 +599,30 @@ export function buildTunConfig(
     // Return empty NOERROR for AAAA queries so apps never stall dialing IPv6 on IPv4-only proxies
     dnsRules.push({ query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' });
   }
-  for (const item of expandedRules) {
-    if (item.targetId === DIRECT_OUTBOUND_TAG) {
-      dnsRules.push({ ...item.match, server: LOCAL_DNS_TAG });
-    } else if (item.resolvedId) {
-      dnsRules.push({ ...item.match, server: `dns-${item.resolvedId}` });
-    }
-  }
   if (referenced.length > 0) {
+    // Keep LAN / local suffixes on local DNS before FakeIP rules apply.
     dnsRules.push({
       domain_suffix: ['.local', '.lan', '.home.arpa', '.internal', '.localhost', '.ts.net'],
       server: LOCAL_DNS_TAG,
     });
+  }
+  const fakeipQueryTypes = ipv4OnlyDns ? ['A'] : ['A', 'AAAA'];
+  for (const item of expandedRules) {
+    if (item.targetId === DIRECT_OUTBOUND_TAG) {
+      dnsRules.push({ ...item.match, server: LOCAL_DNS_TAG });
+    } else if (item.resolvedId) {
+      // Return <1ms synthetic FakeIP for A/AAAA so the remote proxy node resolves the
+      // domain locally without paying a per-domain DoH round-trip first.
+      dnsRules.push({ ...item.match, query_type: fakeipQueryTypes, server: FAKEIP_DNS_TAG });
+      // Non-A/AAAA lookups (TXT/HTTPS/SVCB) still detour cleanly through the rule's node.
+      dnsRules.push({ ...item.match, server: `dns-${item.resolvedId}` });
+    }
+  }
+  if (referenced.length > 0) {
     // Catch system DNS resolvers (e.g. Windows svchost.exe) with FakeIP so poisoned
     // ISP answers never reach proxy outbounds (`sing-box` maps FakeIPs back to domains).
     dnsRules.push({
-      query_type: ipv4OnlyDns ? ['A'] : ['A', 'AAAA'],
+      query_type: fakeipQueryTypes,
       server: FAKEIP_DNS_TAG,
     });
   }
@@ -575,6 +630,7 @@ export function buildTunConfig(
   const dns: DnsConfig = {
     servers: dnsServers,
     rules: dnsRules,
+    independent_cache: true,
     ...(ipv4OnlyDns ? { strategy: 'ipv4_only' } : {}),
     final: defaultNode ? `dns-${defaultNode.id}` : LOCAL_DNS_TAG,
   };
@@ -618,7 +674,12 @@ export function buildTunConfig(
   }
 
   return {
-    ...buildExperimentalConfig(options),
+    ...buildExperimentalConfig({
+      clashApi: options?.clashApi,
+      ...(referenced.length > 0 && options?.cacheFilePath?.trim()
+        ? { cacheFilePath: options.cacheFilePath }
+        : {}),
+    }),
     // The TUN log is written to disk by the elevated helper and every re-captured
     // connection used to emit several lines at `info` (a busy browser core can
     // produce tens of MB per hour), so keep the file at `warn`.

@@ -63,12 +63,78 @@ function normalizeRealityPublicKey(value: string): string {
   return /^[A-Za-z0-9_-]+$/.test(converted) ? converted : trimmed;
 }
 
+function parsePositiveInt(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? Math.trunc(value) : undefined;
+  }
+  if (typeof value === 'string') {
+    const num = Number(value.trim());
+    return Number.isFinite(num) && num > 0 ? Math.trunc(num) : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Extract WebSocket `?ed=<bytes>` 0-RTT early data parameter from a WS path and
+ * strip it from the URL query string (sing-box expects `max_early_data` +
+ * `early_data_header_name` instead of an inline `?ed=` parameter).
+ */
+export function normalizeWsPathAndEarlyData(
+  rawPath?: string,
+  explicitMaxEarlyData?: number,
+  explicitHeaderName?: string
+): { path: string; maxEarlyData?: number; earlyDataHeaderName?: string } {
+  const inputPath = (rawPath || '/').trim() || '/';
+  let cleanPath = inputPath;
+  let extractedEd: number | undefined;
+
+  const qIdx = inputPath.indexOf('?');
+  if (qIdx !== -1) {
+    const basePath = inputPath.slice(0, qIdx) || '/';
+    const queryStr = inputPath.slice(qIdx + 1);
+    const params = new URLSearchParams(queryStr);
+    const edRaw = params.get('ed');
+    if (edRaw !== null) {
+      extractedEd = parsePositiveInt(edRaw);
+      params.delete('ed');
+    }
+    const remaining = params.toString();
+    cleanPath = remaining ? `${basePath}?${remaining}` : basePath;
+  }
+
+  const resolvedMaxEarlyData = parsePositiveInt(explicitMaxEarlyData) ?? extractedEd;
+  if (resolvedMaxEarlyData !== undefined) {
+    return {
+      path: cleanPath,
+      maxEarlyData: resolvedMaxEarlyData,
+      earlyDataHeaderName: explicitHeaderName?.trim() || 'Sec-WebSocket-Protocol',
+    };
+  }
+
+  return { path: cleanPath };
+}
+
+function parseBandwidthMbps(raw: string | number | null | undefined): number | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : undefined;
+  }
+  const text = String(raw).trim();
+  if (!text) return undefined;
+  const match = /^(\d+(?:\.\d+)?)\s*(?:mbps|m)?$/i.exec(text);
+  if (!match) return undefined;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : undefined;
+}
+
 function buildTransport(params: {
   network?: string;
   path?: string;
   host?: string;
   serviceName?: string;
   headerType?: string;
+  maxEarlyData?: number;
+  earlyDataHeaderName?: string;
 }): Record<string, unknown> | undefined {
   const net = (params.network || 'tcp').toLowerCase();
   if (net === 'tcp' || net === 'raw' || !net) {
@@ -86,12 +152,21 @@ function buildTransport(params: {
   }
 
   if (net === 'ws' || net === 'websocket') {
+    const wsMeta = normalizeWsPathAndEarlyData(
+      params.path,
+      params.maxEarlyData,
+      params.earlyDataHeaderName
+    );
     const transport: Record<string, unknown> = {
       type: 'ws',
-      path: params.path || '/',
+      path: wsMeta.path,
     };
     if (params.host) {
       transport.headers = { Host: params.host };
+    }
+    if (wsMeta.maxEarlyData !== undefined) {
+      transport.max_early_data = wsMeta.maxEarlyData;
+      transport.early_data_header_name = wsMeta.earlyDataHeaderName || 'Sec-WebSocket-Protocol';
     }
     return transport;
   }
@@ -523,6 +598,8 @@ function parseHysteria2Uri(uri: string, usedPorts: Set<number>, subscriptionId?:
   const q = url.searchParams;
   const obfsType = q.get('obfs');
   const obfsPassword = q.get('obfs-password');
+  const upMbps = parseBandwidthMbps(q.get('upmbps') || q.get('up'));
+  const downMbps = parseBandwidthMbps(q.get('downmbps') || q.get('down'));
 
   const tls = buildTlsConfig({
     enabled: true,
@@ -536,6 +613,8 @@ function parseHysteria2Uri(uri: string, usedPorts: Set<number>, subscriptionId?:
     server,
     server_port: port,
     password,
+    ...(upMbps !== undefined ? { up_mbps: upMbps } : {}),
+    ...(downMbps !== undefined ? { down_mbps: downMbps } : {}),
     ...(tls ? { tls } : {}),
     ...(obfsType && obfsType !== 'none'
       ? {
@@ -585,6 +664,9 @@ function convertV2RayOutbound(obj: Record<string, unknown>, usedPorts: Set<numbe
       (headers.Host as string) ||
       (Array.isArray(http.host) ? (http.host as string[]).join(',') : undefined),
     serviceName: (grpc.serviceName as string) || undefined,
+    maxEarlyData: typeof ws.maxEarlyData === 'number' ? ws.maxEarlyData : undefined,
+    earlyDataHeaderName:
+      typeof ws.earlyDataHeaderName === 'string' ? ws.earlyDataHeaderName : undefined,
   });
 
   const sec = String(stream.security || 'none').toLowerCase();
@@ -1604,7 +1686,16 @@ function clashTransport(proxy: YamlMap): Record<string, unknown> | undefined {
     .join(',');
 
   if (network === 'ws' || network === 'websocket') {
-    return buildTransport({ network: 'ws', path: wsPath || '/', host: wsHost || undefined });
+    const maxEarlyData = yamlNumber(wsOpts['max-early-data'] ?? wsOpts.maxEarlyData);
+    const earlyDataHeaderName =
+      firstString(wsOpts['early-data-header-name'], wsOpts.earlyDataHeaderName) || undefined;
+    return buildTransport({
+      network: 'ws',
+      path: wsPath || '/',
+      host: wsHost || undefined,
+      ...(Number.isFinite(maxEarlyData) && maxEarlyData > 0 ? { maxEarlyData } : {}),
+      ...(earlyDataHeaderName ? { earlyDataHeaderName } : {}),
+    });
   }
 
   if (network === 'grpc') {
@@ -1799,11 +1890,15 @@ function clashProxyToNode(
     const tls = clashTlsConfig(proxy, server, true);
     const obfsType = firstString(proxy.obfs);
     const obfsPassword = firstString(proxy['obfs-password'], proxy.obfsPassword);
+    const upMbps = parseBandwidthMbps(firstString(proxy.up, proxy['up-mbps']));
+    const downMbps = parseBandwidthMbps(firstString(proxy.down, proxy['down-mbps']));
     return make('hysteria2', {
       type: 'hysteria2',
       server,
       server_port: port,
       password,
+      ...(upMbps !== undefined ? { up_mbps: upMbps } : {}),
+      ...(downMbps !== undefined ? { down_mbps: downMbps } : {}),
       ...(tls ? { tls } : {}),
       ...(obfsType && obfsType !== 'none'
         ? { obfs: { type: obfsType, ...(obfsPassword ? { password: obfsPassword } : {}) } }

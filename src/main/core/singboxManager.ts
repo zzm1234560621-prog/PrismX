@@ -693,7 +693,10 @@ export class SingboxManager {
       rules,
       tunSettings,
       process.platform,
-      SingboxManager.clashApiOptions(clashApi)
+      {
+        ...SingboxManager.clashApiOptions(clashApi),
+        cacheFilePath: path.join(this.userDataDir, 'tun-cache.db'),
+      }
     );
     writeJsonAtomic(this.tunConfigPath, config);
     try {
@@ -732,7 +735,10 @@ export class SingboxManager {
       rules,
       tunSettings,
       process.platform,
-      SingboxManager.clashApiOptions(clashApi)
+      {
+        ...SingboxManager.clashApiOptions(clashApi),
+        cacheFilePath: path.join(this.userDataDir, 'tun-cache.db'),
+      }
     );
     writeFileAtomic(this.tunConfigPath, `${JSON.stringify(config, null, 2)}\n`);
 

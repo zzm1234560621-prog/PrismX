@@ -69,7 +69,8 @@ export function proxyHttpGet(
   localPort: number,
   absoluteUrl: string,
   timeoutMs: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { agent?: http.Agent | false; keepAlive?: boolean }
 ): Promise<ProxyHttpResponse> {
   return new Promise<ProxyHttpResponse>((resolve, reject) => {
     if (signal?.aborted) {
@@ -111,13 +112,13 @@ export function proxyHttpGet(
         port: localPort,
         method: 'GET',
         path: absoluteUrl,
-        agent: false,
+        agent: options?.agent ?? false,
         timeout: timeoutMs,
         headers: {
           Host: hostHeader,
           Accept: '*/*',
           'User-Agent': USER_AGENT,
-          Connection: 'close',
+          Connection: options?.keepAlive ? 'keep-alive' : 'close',
         },
       },
       (response) => {
@@ -230,6 +231,42 @@ export async function lookupNodeExitIp(node: ProxyNode, timeoutMs = 3500): Promi
   };
 }
 
+async function probeProxyWarmLatency(
+  localPort: number,
+  probeUrl: string,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<number> {
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  const deadline = Date.now() + timeoutMs;
+  try {
+    const first = await proxyHttpGet(localPort, probeUrl, timeoutMs, signal, {
+      agent,
+      keepAlive: true,
+    });
+    if (first.statusCode >= 400) {
+      throw new Error(`HTTP ${first.statusCode}`);
+    }
+    if (signal?.aborted) return first.latencyMs;
+
+    const remaining = Math.max(1500, deadline - Date.now());
+    try {
+      const second = await proxyHttpGet(localPort, probeUrl, remaining, signal, {
+        agent,
+        keepAlive: false,
+      });
+      if (second.statusCode < 400) {
+        return second.latencyMs;
+      }
+    } catch {
+      // Fall back to the initial response RTT if the server closed keep-alive early.
+    }
+    return first.latencyMs;
+  } finally {
+    agent.destroy();
+  }
+}
+
 /**
  * Probe a single node: latency first, then optional exit IP / location lookup.
  * Never throws — failures are reported through `latencyMs: null` + `testError`.
@@ -263,11 +300,7 @@ export async function testProxyNode(
       break;
     }
     try {
-      const probe = await proxyHttpGet(node.localPort, probeUrl, timeout, opts.signal);
-      if (probe.statusCode >= 400) {
-        throw new Error(`HTTP ${probe.statusCode}`);
-      }
-      latencyMs = probe.latencyMs;
+      latencyMs = await probeProxyWarmLatency(node.localPort, probeUrl, timeout, opts.signal);
       break;
     } catch (error) {
       lastError = errorMessage(error);
@@ -302,12 +335,12 @@ export async function testProxyNode(
 }
 
 /**
- * Probe many nodes in parallel with a bounded worker pool (default 24 concurrent),
+ * Probe many nodes in parallel with a bounded worker pool (default 8 concurrent),
  * capturing both latency and exit IP and streaming progress callbacks.
  */
 export async function testProxyNodes(
   nodes: ProxyNode[],
-  optionsOrConcurrency: number | BatchTestOptions = 24
+  optionsOrConcurrency: number | BatchTestOptions = 8
 ): Promise<ProxyNode[]> {
   const list = Array.isArray(nodes) ? nodes : [];
   if (list.length === 0) return [];
@@ -317,7 +350,7 @@ export async function testProxyNodes(
       ? { concurrency: optionsOrConcurrency }
       : optionsOrConcurrency;
 
-  const concurrency = opts.concurrency ?? 24;
+  const concurrency = opts.concurrency ?? 8;
   const timeoutMs = opts.timeoutMs ?? 4000;
   const exitIpTimeoutMs = opts.exitIpTimeoutMs ?? 2800;
   const lookupExitIp = opts.lookupExitIp ?? true;

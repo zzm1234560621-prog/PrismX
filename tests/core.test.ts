@@ -821,7 +821,7 @@ describe(
       assert.equal(tunInbound.interface_name, expectedInterfaceName);
       assert.deepEqual(tunInbound.address, [TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6]);
       assert.equal(tunInbound.mtu, TUN_MTU);
-      assert.equal(TUN_MTU, 1500);
+      assert.equal(TUN_MTU, 9000);
       assert.equal(tunInbound.auto_route, true);
       assert.equal(tunInbound.strict_route, true);
       assert.equal(tunInbound.stack, 'gvisor');
@@ -859,19 +859,23 @@ describe(
       assert.equal(fakeipServer.inet4_range, FAKEIP_INET4_RANGE);
       assert.equal(fakeipServer.inet6_range, FAKEIP_INET6_RANGE);
       assert.ok(config.dns.rules);
-      // DNS rules follow the same precedence as route rules: the sing-box guard
-      // first, then precise `process_path` rules, then broad `process_name` ones,
-      // followed by local suffix bypass and FakeIP catch-all.
+      assert.equal(config.dns.independent_cache, true);
+      // DNS rules prioritize local/LAN suffixes first, then assign instant <1ms FakeIP for
+      // proxied app A/AAAA lookups (keeping per-node DoH for non-A/AAAA queries), and direct local-dns.
       assert.deepEqual(
         config.dns.rules.map((rule) => rule.server),
         [
           LOCAL_DNS_TAG,
+          LOCAL_DNS_TAG,
+          FAKEIP_DNS_TAG,
           `dns-${vless.id}`,
+          FAKEIP_DNS_TAG,
           `dns-${vless.id}`,
+          FAKEIP_DNS_TAG,
           `dns-${vmess.id}`,
           LOCAL_DNS_TAG,
+          FAKEIP_DNS_TAG,
           `dns-${unused.id}`,
-          LOCAL_DNS_TAG,
           FAKEIP_DNS_TAG,
         ]
       );
@@ -3374,6 +3378,147 @@ describe('Clash API traffic, subscription refresher, rule codec & fingerprint pr
     } finally {
       fs.rmSync(xdgDir, { recursive: true, force: true });
       fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('v2rayN-inspired transport & TUN speed optimizations', () => {
+  test('extracts WebSocket ?ed=2048 0-RTT early data across URIs, Clash YAML, and saved nodes', () => {
+    const vlessWithEd = `vless://${VLESS_UUID}@ws-ed.example.com:443?encryption=none&security=tls&type=ws&host=ws-ed.example.com&path=${encodeURIComponent('/?ed=2048')}#VLESS-ED`;
+    const [vlessNode] = parseClean(vlessWithEd);
+    const vlessTransport = vlessNode.singboxOutbound.transport as Record<string, unknown>;
+    assert.equal(vlessTransport.type, 'ws');
+    assert.equal(vlessTransport.path, '/');
+    assert.equal(vlessTransport.max_early_data, 2048);
+    assert.equal(vlessTransport.early_data_header_name, 'Sec-WebSocket-Protocol');
+
+    const [vmessNode] = parseClean(vmessUri({ path: '/chat?foo=1&ed=4096' }));
+    const vmessTransport = vmessNode.singboxOutbound.transport as Record<string, unknown>;
+    assert.equal(vmessTransport.path, '/chat?foo=1');
+    assert.equal(vmessTransport.max_early_data, 4096);
+    assert.equal(vmessTransport.early_data_header_name, 'Sec-WebSocket-Protocol');
+
+    const clashYaml = [
+      'proxies:',
+      '  - name: "clash-ws-ed"',
+      '    type: vless',
+      '    server: clash-ws.example.com',
+      '    port: 443',
+      `    uuid: ${VLESS_UUID}`,
+      '    tls: true',
+      '    network: ws',
+      '    ws-opts:',
+      '      path: /tunnel',
+      '      max-early-data: 2048',
+      '      early-data-header-name: Sec-WebSocket-Protocol',
+      '      headers:',
+      '        Host: clash-ws.example.com',
+    ].join('\n');
+    const [clashNode] = parseClean(clashYaml);
+    const clashTransport = clashNode.singboxOutbound.transport as Record<string, unknown>;
+    assert.equal(clashTransport.path, '/tunnel');
+    assert.equal(clashTransport.max_early_data, 2048);
+    assert.equal(clashTransport.early_data_header_name, 'Sec-WebSocket-Protocol');
+
+    // Legacy saved node containing raw `?ed=2048` in transport.path must be normalized on config emission.
+    const legacySavedNode: ProxyNode = {
+      id: 'node_legacy_ed',
+      name: 'Legacy WS ED',
+      protocol: 'vless',
+      server: 'legacy-ws.example.com',
+      port: 443,
+      localPort: 21099,
+      createdAt: Date.now(),
+      singboxOutbound: {
+        type: 'vless',
+        server: 'legacy-ws.example.com',
+        server_port: 443,
+        uuid: VLESS_UUID,
+        tls: { enabled: true, server_name: 'legacy-ws.example.com' },
+        transport: { type: 'ws', path: '/?ed=2048', headers: { Host: 'legacy-ws.example.com' } },
+      },
+    };
+    const browserCfg = buildBrowserConfig([legacySavedNode]);
+    const emittedOutbound = browserCfg.outbounds.find((o) => o.tag === 'out-node_legacy_ed') as Record<string, unknown>;
+    const emittedTransport = emittedOutbound.transport as Record<string, unknown>;
+    assert.equal(emittedTransport.path, '/');
+    assert.equal(emittedTransport.max_early_data, 2048);
+    assert.equal(emittedTransport.early_data_header_name, 'Sec-WebSocket-Protocol');
+    assert.equal((legacySavedNode.singboxOutbound.transport as Record<string, unknown>).path, '/?ed=2048');
+  });
+
+  test('parses Hysteria2 up_mbps and down_mbps from URIs and Clash YAML', () => {
+    const params = new URLSearchParams({
+      sni: 'hy2-bw.example.com',
+      upmbps: '100',
+      downmbps: '500',
+    });
+    const [uriNode] = parseClean(`hy2://pw123@hy2-bw.example.com:443?${params.toString()}#HY2-BW`);
+    assert.equal(uriNode.singboxOutbound.up_mbps, 100);
+    assert.equal(uriNode.singboxOutbound.down_mbps, 500);
+
+    const clashHy2 = [
+      'proxies:',
+      '  - name: "clash-hy2-bw"',
+      '    type: hysteria2',
+      '    server: clash-hy2.example.com',
+      '    port: 8443',
+      '    password: pw456',
+      '    up: 80 Mbps',
+      '    down: 300 mbps',
+    ].join('\n');
+    const [yamlNode] = parseClean(clashHy2);
+    assert.equal(yamlNode.singboxOutbound.up_mbps, 80);
+    assert.equal(yamlNode.singboxOutbound.down_mbps, 300);
+  });
+
+  test('emits independent_cache, cache_file (store_fakeip), MTU 9000, and passes sing-box check', () => {
+    const nodes = parseClean([
+      `vless://${VLESS_UUID}@ws-ed.example.com:443?encryption=none&security=tls&type=ws&host=ws-ed.example.com&path=${encodeURIComponent('/?ed=2048')}#VLESS-ED`,
+      'hysteria2://pw123@hy2-bw.example.com:443?sni=hy2-bw.example.com&upmbps=50&downmbps=200#HY2-BW',
+    ].join('\n'));
+    const [vlessNode, hy2Node] = nodes;
+    const browserCfg = buildBrowserConfig(nodes);
+    assert.equal(browserCfg.dns.independent_cache, true);
+
+    const tunCfg = buildTunConfig(
+      nodes,
+      [
+        {
+          id: 'r-vless',
+          enabled: true,
+          label: 'Browser',
+          matchType: 'process_name',
+          matchValue: 'chrome.exe',
+          targetNodeId: vlessNode.id,
+        },
+        {
+          id: 'r-hy2',
+          enabled: true,
+          label: 'Terminal',
+          matchType: 'process_name',
+          matchValue: 'pwsh.exe',
+          targetNodeId: hy2Node.id,
+        },
+      ],
+      { enabled: true, defaultOutbound: vlessNode.id, strictRoute: false, ipv4OnlyDns: true },
+      process.platform,
+      {
+        clashApi: { externalController: '127.0.0.1:19091', secret: 'abc' },
+        cacheFilePath: path.join(os.tmpdir(), 'prismx-test-cache.db'),
+      }
+    );
+
+    assert.equal(tunCfg.inbounds[0].mtu, 9000);
+    assert.equal(tunCfg.dns.independent_cache, true);
+    assert.equal(tunCfg.experimental?.clash_api?.external_controller, '127.0.0.1:19091');
+    assert.equal(tunCfg.experimental?.cache_file?.enabled, true);
+    assert.equal(tunCfg.experimental?.cache_file?.store_fakeip, true);
+    assert.ok(tunCfg.experimental?.cache_file?.path?.endsWith('prismx-test-cache.db'));
+
+    if (SINGBOX_AVAILABLE) {
+      assertCheckOk(runSingboxCheck(browserCfg, 'speed-opt-browser'), 'speed-optimized browser config');
+      assertCheckOk(runSingboxCheck(tunCfg, 'speed-opt-tun'), 'speed-optimized TUN config');
     }
   });
 });
