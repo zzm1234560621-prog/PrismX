@@ -33,6 +33,7 @@ export default function SettingsView({
   const ui = useUi();
   const { t, lang, setLang } = useI18n();
   const [restarting, setRestarting] = useState(false);
+  const [autoLaunchError, setAutoLaunchError] = useState<string | null>(null);
   const { coreStatus, nodes, subscriptions, browserSettings } = snapshot;
   const [customUrlDraft, setCustomUrlDraft] = useState(browserSettings?.customSearchUrl ?? '');
 
@@ -277,6 +278,76 @@ export default function SettingsView({
                 </span>
               </label>
             </div>
+            <div style={{ marginTop: 8 }}>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  checked={Boolean(browserSettings?.autoLaunch)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setAutoLaunchError(null);
+                    void api
+                      .updateBrowserSettings({ autoLaunch: checked })
+                      .then(async () => {
+                        await onRefresh();
+                        ui.notify(
+                          checked
+                            ? t('已开启开机自动启动', 'Launch at startup enabled')
+                            : t('已关闭开机自动启动', 'Launch at startup disabled'),
+                          'success',
+                        );
+                      })
+                      .catch((err) => {
+                        const msg = errorMessage(err);
+                        setAutoLaunchError(msg);
+                        ui.notify(
+                          t(`更新开机自启失败：${msg}`, `Failed to update launch at startup: ${msg}`),
+                          'error',
+                        );
+                      });
+                  }}
+                />
+                <span>
+                  {t(
+                    '开机自动启动 PrismX（登录系统时自动运行）',
+                    'Launch PrismX automatically at system login',
+                  )}
+                </span>
+              </label>
+            </div>
+            {browserSettings?.autoLaunch ? (
+              <div style={{ marginTop: 8, paddingLeft: 22 }}>
+                <label className="toggle-switch">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(browserSettings?.autoLaunchMinimized)}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setAutoLaunchError(null);
+                      void api
+                        .updateBrowserSettings({ autoLaunchMinimized: checked })
+                        .then(onRefresh)
+                        .catch((err) => {
+                          const msg = errorMessage(err);
+                          setAutoLaunchError(msg);
+                        });
+                    }}
+                  />
+                  <span>
+                    {t(
+                      '开机自启时静默最小化到任务栏',
+                      'Start minimized to the taskbar when launched at login',
+                    )}
+                  </span>
+                </label>
+              </div>
+            ) : null}
+            {autoLaunchError ? (
+              <div className="inline-alert error" style={{ marginTop: 8 }}>
+                {t('开机自启设置失败：', 'Launch at startup error: ')}
+                {autoLaunchError}
+              </div>
+            ) : null}
           </section>
 
           <section className="card">

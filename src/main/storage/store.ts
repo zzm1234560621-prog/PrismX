@@ -132,6 +132,8 @@ export function createDefaultBrowserSettings(): BrowserSettings {
     subscriptionAutoRefreshMinutes: 0,
     fingerprintProtectionByDefault: false,
     uiLanguage: 'zh-CN',
+    autoLaunch: false,
+    autoLaunchMinimized: false,
   };
 }
 
@@ -292,6 +294,12 @@ function sanitizeBrowserSettings(value: unknown): BrowserSettings {
     value['uiLanguage'] === 'en-US' || value['uiLanguage'] === 'zh-CN'
       ? value['uiLanguage']
       : defaults.uiLanguage;
+  const autoLaunch =
+    typeof value['autoLaunch'] === 'boolean' ? value['autoLaunch'] : defaults.autoLaunch;
+  const autoLaunchMinimized =
+    typeof value['autoLaunchMinimized'] === 'boolean'
+      ? value['autoLaunchMinimized']
+      : defaults.autoLaunchMinimized;
   return {
     searchEngine,
     customSearchUrl,
@@ -299,6 +307,8 @@ function sanitizeBrowserSettings(value: unknown): BrowserSettings {
     subscriptionAutoRefreshMinutes,
     fingerprintProtectionByDefault,
     uiLanguage,
+    autoLaunch,
+    autoLaunchMinimized,
   };
 }
 

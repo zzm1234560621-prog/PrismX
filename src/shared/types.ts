@@ -470,6 +470,8 @@ export interface BrowserSettings {
   subscriptionAutoRefreshMinutes?: number;
   fingerprintProtectionByDefault?: boolean;
   uiLanguage?: UiLanguage;
+  autoLaunch?: boolean;
+  autoLaunchMinimized?: boolean;
 }
 
 export interface AppStateSnapshot {

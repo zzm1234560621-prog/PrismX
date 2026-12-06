@@ -43,6 +43,8 @@ import { aggregateTrafficSnapshot, createInitialTrafficRateState, matchConnectio
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { SubscriptionAutoRefresher, computeSubscriptionNodeDiff } from '../src/main/core/subscriptionRefresher.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
+import { AUTOSTART_MINIMIZED_FLAG, applyLinuxAutostart, buildLinuxAutostartDesktopEntry, isLaunchedMinimized, resolveAutoLaunchExec } from '../src/main/system/autoLaunch.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
 import type { AppRouteRule, ProxyNode, ProxyProtocol, TunSettings } from '../src/shared/types.ts';
 
 // ---------------------------------------------------------------------------
@@ -3278,6 +3280,92 @@ describe('Clash API traffic, subscription refresher, rule codec & fingerprint pr
       assert.equal(again.getBrowserSettings().fingerprintProtectionByDefault, false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('AutoLaunch resolves per-OS commands, builds/writes XDG desktop entry, and persists in StateStore', async () => {
+    const winCmd = resolveAutoLaunchExec({
+      platform: 'win32',
+      isPackaged: true,
+      execPath: 'C:\\Program Files\\PrismX\\PrismX.exe',
+      appPath: 'C:\\Program Files\\PrismX\\resources\\app',
+      minimized: true,
+    });
+    assert.deepEqual(winCmd, {
+      path: 'C:\\Program Files\\PrismX\\PrismX.exe',
+      args: [AUTOSTART_MINIMIZED_FLAG],
+    });
+
+    const devCmd = resolveAutoLaunchExec({
+      platform: 'win32',
+      isPackaged: false,
+      execPath: 'C:\\repo\\node_modules\\electron\\dist\\electron.exe',
+      appPath: 'C:\\repo',
+      minimized: false,
+    });
+    assert.deepEqual(devCmd, {
+      path: 'C:\\repo\\node_modules\\electron\\dist\\electron.exe',
+      args: ['C:\\repo'],
+    });
+
+    const linuxLauncherCmd = resolveAutoLaunchExec({
+      platform: 'linux',
+      isPackaged: true,
+      execPath: '/opt/prismx/prismx',
+      appPath: '/opt/prismx/resources/app',
+      minimized: true,
+      existsSync: (p) => p.replace(/\\/g, '/') === '/opt/prismx/prismx-launch.sh',
+    });
+    assert.deepEqual(linuxLauncherCmd, {
+      path: '/opt/prismx/prismx-launch.sh',
+      args: [AUTOSTART_MINIMIZED_FLAG],
+    });
+
+    const entry = buildLinuxAutostartDesktopEntry({
+      path: '/opt/PrismX App/prismx-launch.sh',
+      args: [AUTOSTART_MINIMIZED_FLAG],
+    });
+    assert.ok(entry.includes('[Desktop Entry]'));
+    assert.ok(entry.includes('Exec="/opt/PrismX App/prismx-launch.sh" --autostart-minimized'));
+    assert.ok(entry.includes('X-GNOME-Autostart-enabled=true'));
+
+    assert.equal(isLaunchedMinimized(['PrismX.exe', AUTOSTART_MINIMIZED_FLAG]), true);
+    assert.equal(isLaunchedMinimized(['PrismX.exe']), false);
+
+    const xdgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-xdg-autostart-'));
+    const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-store-autostart-'));
+    try {
+      const desktopPath = applyLinuxAutostart({
+        enabled: true,
+        execPath: '/opt/prismx/prismx-launch.sh',
+        args: [AUTOSTART_MINIMIZED_FLAG],
+        xdgConfigHome: xdgDir,
+      });
+      assert.equal(fs.existsSync(desktopPath), true);
+      assert.ok(fs.readFileSync(desktopPath, 'utf8').includes('--autostart-minimized'));
+
+      applyLinuxAutostart({
+        enabled: false,
+        execPath: '/opt/prismx/prismx-launch.sh',
+        args: [],
+        xdgConfigHome: xdgDir,
+      });
+      assert.equal(fs.existsSync(desktopPath), false);
+
+      const { StateStore } = await import('../src/main/storage/store');
+      const store = new StateStore(storeDir);
+      store.load();
+      assert.equal(store.getBrowserSettings().autoLaunch, false);
+      assert.equal(store.getBrowserSettings().autoLaunchMinimized, false);
+
+      store.setBrowserSettings({ autoLaunch: true, autoLaunchMinimized: true });
+      const reloaded = new StateStore(storeDir);
+      reloaded.load();
+      assert.equal(reloaded.getBrowserSettings().autoLaunch, true);
+      assert.equal(reloaded.getBrowserSettings().autoLaunchMinimized, true);
+    } finally {
+      fs.rmSync(xdgDir, { recursive: true, force: true });
+      fs.rmSync(storeDir, { recursive: true, force: true });
     }
   });
 });

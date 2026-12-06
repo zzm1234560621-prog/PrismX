@@ -71,6 +71,7 @@ import {
 } from './core/systemProxy';
 import { parseProxyInput } from './parsers/proxyParser';
 import { createDefaultAiSettings, StateStore } from './storage/store';
+import { applyAutoLaunchSetting, isLaunchedMinimized } from './system/autoLaunch';
 import { listRunningProcesses, scanInstalledApps } from './system/processScanner';
 
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
@@ -2412,7 +2413,25 @@ function registerIpcHandlers(): void {
   ipcMain.handle('systemProxy:disable', () => disableSystemProxy());
   ipcMain.handle('systemProxy:restore', () => restoreSystemProxy());
   ipcMain.handle('browser:updateSettings', async (_event, patch: Partial<BrowserSettings>) => {
+    const prevAutoLaunch = Boolean(store.getBrowserSettings().autoLaunch);
     const next = store.setBrowserSettings(patch);
+    if (patch.autoLaunch !== undefined || patch.autoLaunchMinimized !== undefined) {
+      const res = applyAutoLaunchSetting(app, {
+        enabled: Boolean(next.autoLaunch),
+        minimized: Boolean(next.autoLaunchMinimized),
+      });
+      if (!res.ok) {
+        if (patch.autoLaunch !== undefined) {
+          store.setBrowserSettings({ autoLaunch: prevAutoLaunch });
+        }
+        appendAppLog('warn', `更新开机自启设置失败: ${res.error || '未知错误'}`);
+        broadcastState();
+        throw new Error(res.error || '更新开机自启设置失败');
+      }
+      if (patch.autoLaunch !== undefined) {
+        appendAppLog('info', next.autoLaunch ? '已开启开机自动启动' : '已关闭开机自动启动');
+      }
+    }
     if (patch.subscriptionAutoRefreshMinutes !== undefined) {
       subAutoRefresher?.updateInterval(next.subscriptionAutoRefreshMinutes ?? 0);
     }
@@ -2879,7 +2898,23 @@ async function initApp(): Promise<void> {
 
   clashApiClient = new ClashApiClient();
   registerIpcHandlers();
-  await createBrowserWindow({ initialTab: { url: 'about:home', nodeId: 'direct' } });
+  if (!isSmokeTest && !capturePreviewDir && store.getBrowserSettings().autoLaunch) {
+    const res = applyAutoLaunchSetting(app, {
+      enabled: true,
+      minimized: Boolean(store.getBrowserSettings().autoLaunchMinimized),
+    });
+    if (!res.ok) {
+      appendAppLog('warn', `同步开机自启配置失败: ${res.error || '未知错误'}`);
+    }
+  }
+  const startMinimized = !isSmokeTest && !capturePreviewDir && isLaunchedMinimized();
+  const mainCtx = await createBrowserWindow({
+    show: !startMinimized,
+    initialTab: { url: 'about:home', nodeId: 'direct' },
+  });
+  if (startMinimized && !mainCtx.win.isDestroyed()) {
+    mainCtx.win.minimize();
+  }
 
   if (store.getNodes().length > 0) {
     try {
