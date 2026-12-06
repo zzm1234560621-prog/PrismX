@@ -416,6 +416,8 @@ export class SingboxManager {
   private helperAuth?: TunHelperAuth;
   private browserClashApi: ClashApiEndpoint | null = null;
   private tunClashApi: ClashApiEndpoint | null = null;
+  private suspendedForwarding: Array<{ index: number; alias: string; family: 'ipv4' | 'ipv6' }> = [];
+  private forwardingLoopWarned = false;
   private logTailTimer?: NodeJS.Timeout;
   private logTailOffset = 0;
   private shuttingDown = false;
@@ -704,6 +706,7 @@ export class SingboxManager {
     const isAdmin = await this.checkIsAdmin();
     this.status.isProcessAdmin = isAdmin;
     this.status.tunError = undefined;
+    this.forwardingLoopWarned = false;
 
     this.tunClashApi = clashApi;
     try {
@@ -774,7 +777,12 @@ export class SingboxManager {
       const child = this.directTunChild;
       this.directTunChild = undefined;
       await terminateChild(child);
+      await this.restoreWindowsForwarding();
       this.appendLog('tun-core', 'info', 'TUN 内核已停止');
+    }
+
+    if (mode !== 'none') {
+      await this.flushWindowsDnsCache();
     }
 
     this.helperAuth = undefined;
@@ -836,6 +844,7 @@ export class SingboxManager {
   // ---------------------------------------------------------------------------
 
   private async startDirectTun(): Promise<void> {
+    await this.suspendWindowsForwarding();
     const child = this.spawnCore(['run', '-c', this.tunConfigPath], 'tun-core');
     this.directTunChild = child;
     this.tunMode = 'direct';
@@ -879,8 +888,110 @@ export class SingboxManager {
     }
 
     if (process.platform === 'win32') {
+      await this.flushWindowsDnsCache();
+    }
+  }
+
+  private async flushWindowsDnsCache(): Promise<void> {
+    if (process.platform !== 'win32') return;
+    try {
+      await execFileAsync('ipconfig.exe', ['/flushdns'], 4000);
+    } catch {
+      // best-effort only
+    }
+  }
+
+  /**
+   * Direct-mode counterpart to `tun-helper.cjs`: temporarily suspend Windows IP
+   * forwarding on active default-route interfaces (in memory-only `store=active`)
+   * so outbound sockets do not loop back into `PrismXTUN`.
+   */
+  private async suspendWindowsForwarding(): Promise<void> {
+    if (process.platform !== 'win32') return;
+    const psScript = [
+      "$idxs = Get-NetRoute -DestinationPrefix '0.0.0.0/0','::/0' -ErrorAction SilentlyContinue |",
+      "  Where-Object { $_.InterfaceAlias -ne 'PrismXTUN' } |",
+      '  Select-Object -ExpandProperty InterfaceIndex -Unique;',
+      '$hits = @();',
+      'foreach ($i in $idxs) {',
+      '  Get-NetIPInterface -InterfaceIndex $i -ErrorAction SilentlyContinue |',
+      "    Where-Object { $_.Forwarding -eq 'Enabled' } |",
+      '    ForEach-Object {',
+      '      $hits += [PSCustomObject]@{ index = [int]$_.InterfaceIndex; alias = [string]$_.InterfaceAlias; family = [string]$_.AddressFamily }',
+      '    }',
+      '};',
+      "if ($hits.Count -gt 0) { ConvertTo-Json -InputObject @($hits) -Compress } else { '[]' }",
+    ].join(' ');
+
+    let raw = '';
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+        5000
+      );
+      raw = stdout.trim();
+    } catch {
+      return;
+    }
+
+    if (!raw || raw === '[]') return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as { index?: unknown; alias?: unknown; family?: unknown };
+      const index = Number(rec.index);
+      const alias = typeof rec.alias === 'string' && rec.alias ? rec.alias : `#${index}`;
+      const family: 'ipv4' | 'ipv6' | null =
+        rec.family === 'IPv6' ? 'ipv6' : rec.family === 'IPv4' ? 'ipv4' : null;
+      if (!Number.isInteger(index) || index <= 0 || !family) continue;
+
       try {
-        execFile('ipconfig.exe', ['/flushdns'], { windowsHide: true, timeout: 4000 }, () => {});
+        await execFileAsync(
+          'netsh.exe',
+          ['interface', family, 'set', 'interface', String(index), 'forwarding=disabled', 'store=active'],
+          4000
+        );
+        if (!this.suspendedForwarding.some((e) => e.index === index && e.family === family)) {
+          this.suspendedForwarding.push({ index, alias, family });
+        }
+        this.appendLog(
+          'tun-core',
+          'info',
+          `已临时暂停 ${alias} (ifIndex=${index}) 的 ${family.toUpperCase()} 转发以避免 Windows TUN 路由环路`
+        );
+      } catch (err) {
+        this.appendLog(
+          'tun-core',
+          'warn',
+          `暂停 ${alias} 的 ${family.toUpperCase()} 转发失败: ${errorMessage(err)}`
+        );
+      }
+    }
+  }
+
+  private async restoreWindowsForwarding(): Promise<void> {
+    if (process.platform !== 'win32' || this.suspendedForwarding.length === 0) return;
+    const entries = this.suspendedForwarding.splice(0, this.suspendedForwarding.length);
+    for (const entry of entries) {
+      try {
+        await execFileAsync(
+          'netsh.exe',
+          ['interface', entry.family, 'set', 'interface', String(entry.index), 'forwarding=enabled', 'store=active'],
+          4000
+        );
+        this.appendLog(
+          'tun-core',
+          'info',
+          `已恢复 ${entry.alias} (ifIndex=${entry.index}) 的 ${entry.family.toUpperCase()} 转发`
+        );
       } catch {
         // best-effort only
       }
@@ -1461,6 +1572,19 @@ export class SingboxManager {
       this.onLogCallback?.(entry);
     } catch {
       // a broken listener must never break core management
+    }
+
+    if (
+      source === 'tun-core' &&
+      !this.forwardingLoopWarned &&
+      /forwarding is enabled on/i.test(message)
+    ) {
+      this.forwardingLoopWarned = true;
+      this.appendLog(
+        'tun-core',
+        'warn',
+        '检测到 Windows 物理网卡开启了 IP 转发（如移动热点 / ICS / 虚拟交换机），会导致 TUN 出口回环断网；请重启 TUN 或关闭移动热点'
+      );
     }
   }
 

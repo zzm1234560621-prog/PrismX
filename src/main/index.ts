@@ -2357,10 +2357,37 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('tun:start', async () => {
+    const sysProxyBefore = await getSystemProxyStatus().catch(() => null);
+    let pausedSystemProxy = false;
+    if (sysProxyBefore?.enabled) {
+      try {
+        await disableSystemProxy();
+        pausedSystemProxy = true;
+        appendAppLog(
+          'info',
+          `开启 TUN 前已自动暂停系统代理 (${sysProxyBefore.server || 'System Proxy'})，停止 TUN 后将自动恢复`
+        );
+      } catch (err) {
+        appendAppLog(
+          'warn',
+          `尝试暂停系统代理失败: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
     const settings = store.setTunSettings({ enabled: true });
-    const status = await singbox.startTun(store.getNodes(), store.getAppRules(), settings);
-    broadcastState();
-    return status;
+    try {
+      const status = await singbox.startTun(store.getNodes(), store.getAppRules(), settings);
+      broadcastState();
+      return status;
+    } catch (err) {
+      store.setTunSettings({ enabled: false });
+      if (pausedSystemProxy) {
+        await restoreSystemProxy().catch(() => {});
+      }
+      broadcastState();
+      throw err;
+    }
   });
 
   ipcMain.handle('tun:stop', async () => {

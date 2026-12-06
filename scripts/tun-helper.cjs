@@ -99,6 +99,8 @@ let currentPort = null;
 let watchdogTimer = null;
 let server = null;
 let logStream = null;
+const suspendedForwarding = [];
+let cleanedUpWindowsState = false;
 
 /* -------------------------------------------------------------------------- */
 /* logging                                                                    */
@@ -309,6 +311,116 @@ function flushWindowsDnsCache() {
   }
 }
 
+function flushWindowsDnsCacheSync() {
+  if (process.platform !== 'win32') return;
+  try {
+    execFileSync('ipconfig.exe', ['/flushdns'], {
+      windowsHide: true,
+      timeout: 4000,
+      stdio: 'ignore',
+    });
+  } catch {
+    // best-effort only
+  }
+}
+
+/**
+ * Windows ignores socket interface binding (`IP_UNICAST_IF`) whenever IPv4/IPv6
+ * forwarding is enabled on the egress adapter (e.g. Mobile Hotspot / ICS /
+ * hypervisor virtual routers), routing sing-box's own outbound dials back into
+ * PrismXTUN. Temporarily disable forwarding in the memory-only `active` store
+ * while TUN owns the default route, then restore it on stop.
+ */
+function suspendWindowsForwarding() {
+  if (process.platform !== 'win32') return;
+  const psScript = [
+    "$idxs = Get-NetRoute -DestinationPrefix '0.0.0.0/0','::/0' -ErrorAction SilentlyContinue |",
+    "  Where-Object { $_.InterfaceAlias -ne 'PrismXTUN' } |",
+    '  Select-Object -ExpandProperty InterfaceIndex -Unique;',
+    '$hits = @();',
+    'foreach ($i in $idxs) {',
+    '  Get-NetIPInterface -InterfaceIndex $i -ErrorAction SilentlyContinue |',
+    "    Where-Object { $_.Forwarding -eq 'Enabled' } |",
+    '    ForEach-Object {',
+    '      $hits += [PSCustomObject]@{ index = [int]$_.InterfaceIndex; alias = [string]$_.InterfaceAlias; family = [string]$_.AddressFamily }',
+    '    }',
+    '};',
+    "if ($hits.Count -gt 0) { ConvertTo-Json -InputObject @($hits) -Compress } else { '[]' }",
+  ].join(' ');
+
+  let raw = '';
+  try {
+    raw = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+      { timeout: 5000, windowsHide: true, encoding: 'utf8' }
+    ).trim();
+  } catch (err) {
+    logLine(`[helper] failed to query interface forwarding state: ${err.message}`);
+    return;
+  }
+
+  if (!raw || raw === '[]') return;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  const items = Array.isArray(parsed) ? parsed : [parsed];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const index = Number(item.index);
+    const alias = typeof item.alias === 'string' && item.alias ? item.alias : `#${index}`;
+    const family = item.family === 'IPv6' ? 'ipv6' : item.family === 'IPv4' ? 'ipv4' : null;
+    if (!Number.isInteger(index) || index <= 0 || !family) continue;
+
+    try {
+      execFileSync(
+        'netsh.exe',
+        ['interface', family, 'set', 'interface', String(index), 'forwarding=disabled', 'store=active'],
+        { timeout: 4000, windowsHide: true, stdio: 'ignore' }
+      );
+      if (!suspendedForwarding.some((e) => e.index === index && e.family === family)) {
+        suspendedForwarding.push({ index, alias, family });
+      }
+      logLine(
+        `[helper] temporarily disabled ${family} forwarding on ${alias} (ifIndex=${index}) to prevent Windows TUN routing loop`
+      );
+    } catch (err) {
+      logLine(
+        `[helper] failed to disable ${family} forwarding on ${alias} (ifIndex=${index}): ${err.message}`
+      );
+    }
+  }
+}
+
+function restoreWindowsForwarding() {
+  if (process.platform !== 'win32' || suspendedForwarding.length === 0) return;
+  const entries = suspendedForwarding.splice(0, suspendedForwarding.length);
+  for (const entry of entries) {
+    try {
+      execFileSync(
+        'netsh.exe',
+        ['interface', entry.family, 'set', 'interface', String(entry.index), 'forwarding=enabled', 'store=active'],
+        { timeout: 4000, windowsHide: true, stdio: 'ignore' }
+      );
+      logLine(`[helper] restored ${entry.family} forwarding on ${entry.alias} (ifIndex=${entry.index})`);
+    } catch (err) {
+      logLine(
+        `[helper] failed to restore ${entry.family} forwarding on ${entry.alias} (ifIndex=${entry.index}): ${err.message}`
+      );
+    }
+  }
+}
+
+function cleanupWindowsTunState() {
+  if (cleanedUpWindowsState) return;
+  cleanedUpWindowsState = true;
+  restoreWindowsForwarding();
+  flushWindowsDnsCacheSync();
+}
+
 function spawnSingbox() {
   let proc;
   try {
@@ -399,6 +511,7 @@ function shutdown(code) {
   child = null;
 
   const finish = () => {
+    cleanupWindowsTunState();
     // Remove the handshake file only once sing-box is on its way out, so the
     // parent never sees a status file pointing at a live elevated process.
     removeStatusFile();
@@ -484,6 +597,7 @@ async function handleReload(res) {
       await stopRecord(previous);
     }
 
+    suspendWindowsForwarding();
     const record = spawnSingbox();
     if (record) lastError = null;
     writeStatusFile();
@@ -617,6 +731,7 @@ function startWatchdog() {
 }
 
 function start() {
+  suspendWindowsForwarding();
   spawnSingbox();
 
   server.listen(0, '127.0.0.1', () => {

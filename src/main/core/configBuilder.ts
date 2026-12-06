@@ -460,6 +460,7 @@ export function buildTunConfig(
     ? referenced.find((node) => node.id === defaultResolvedId) ?? null
     : null;
   const strictRoute = Boolean(tunSettings?.strictRoute);
+  const ipv4OnlyDns = Boolean(tunSettings?.ipv4OnlyDns);
   const stack =
     tunSettings?.stack === 'system' || tunSettings?.stack === 'mixed' || tunSettings?.stack === 'gvisor'
       ? tunSettings.stack
@@ -479,7 +480,7 @@ export function buildTunConfig(
       type: 'tun',
       tag: TUN_INBOUND_TAG,
       ...tunInterfaceProps,
-      address: [TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6],
+      address: ipv4OnlyDns ? [TUN_GATEWAY_ADDRESS] : [TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6],
       mtu: TUN_MTU,
       auto_route: true,
       strict_route: strictRoute,
@@ -525,7 +526,6 @@ export function buildTunConfig(
   });
 
   // --- dns -------------------------------------------------------------------
-  const ipv4OnlyDns = Boolean(tunSettings?.ipv4OnlyDns);
   const dnsServers: DnsServerConfig[] = [{ tag: LOCAL_DNS_TAG, type: 'local' }];
   for (const node of referenced) {
     dnsServers.push({
@@ -580,10 +580,29 @@ export function buildTunConfig(
   };
 
   // --- route -----------------------------------------------------------------
+  // FakeIP assigns synthetic addresses inside `198.18.0.0/15` (and `fc00::/18`),
+  // which `sing-box` considers `ip_is_private`. Exclude those CIDRs when FakeIP
+  // is active so per-app proxy rules evaluate instead of short-circuiting to `direct`.
+  const fakeipCidrs = ipv4OnlyDns
+    ? [FAKEIP_INET4_RANGE]
+    : [FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE];
+  const privateDirectRule: RouteRuleConfig =
+    referenced.length > 0
+      ? {
+          type: 'logical',
+          mode: 'and',
+          rules: [
+            { ip_is_private: true },
+            { ip_cidr: fakeipCidrs, invert: true },
+          ],
+          outbound: DIRECT_OUTBOUND_TAG,
+        }
+      : { ip_is_private: true, outbound: DIRECT_OUTBOUND_TAG };
+
   const routeRules: RouteRuleConfig[] = [
     { action: 'sniff' },
     { protocol: 'dns', action: 'hijack-dns' },
-    { ip_is_private: true, outbound: DIRECT_OUTBOUND_TAG },
+    privateDirectRule,
     // Prevent TUN from capturing the separate browser-core sing-box process
     { process_name: ['sing-box.exe', 'sing-box'], outbound: DIRECT_OUTBOUND_TAG },
   ];

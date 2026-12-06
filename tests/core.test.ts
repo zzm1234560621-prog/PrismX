@@ -94,6 +94,28 @@ function safeRemove(target: string): void {
   }
 }
 
+function isPrivateDirectRule(
+  rule: Record<string, unknown> | undefined,
+  expectedExcludedCidrs?: string[]
+): boolean {
+  if (!rule || rule.outbound !== 'direct') return false;
+  if (rule.ip_is_private === true) {
+    return !expectedExcludedCidrs || expectedExcludedCidrs.length === 0;
+  }
+  if (rule.type === 'logical' && rule.mode === 'and' && Array.isArray(rule.rules)) {
+    const subRules = rule.rules as Array<Record<string, unknown>>;
+    const hasPrivate = subRules.some((r) => r.ip_is_private === true);
+    const cidrExclude = subRules.find((r) => r.invert === true && Array.isArray(r.ip_cidr));
+    if (!hasPrivate || !cidrExclude) return false;
+    if (expectedExcludedCidrs) {
+      const cidrs = cidrExclude.ip_cidr as string[];
+      return expectedExcludedCidrs.every((c) => cidrs.includes(c));
+    }
+    return true;
+  }
+  return false;
+}
+
 /** Run `sing-box check -c <file>` and capture output through a temp log file (no pipes). */
 function runSingboxCheck(config: unknown, label: string): { status: number; output: string } {
   const dir = tempDir('mrb-check-');
@@ -919,7 +941,11 @@ describe(
       assert.ok(
         config.route.rules.some((rule) => rule.protocol === 'dns' && rule.action === 'hijack-dns')
       );
-      assert.ok(config.route.rules.some((rule) => rule.ip_is_private === true && rule.outbound === 'direct'));
+      assert.ok(
+        config.route.rules.some((rule) =>
+          isPrivateDirectRule(rule as Record<string, unknown>, [FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE])
+        )
+      );
 
       assertCheckOk(runSingboxCheck(config, 'tun-per-app'), 'TUN config');
     });
@@ -2305,7 +2331,11 @@ describe(
           assert.equal(tunCfg.route.final, 'direct');
           assert.equal(tunCfg.dns.final, 'local-dns');
           assert.ok(tunCfg.dns.rules?.some((r) => Array.isArray((r as Record<string, unknown>)['process_name']) && ((r as Record<string, unknown>)['process_name'] as string[]).includes('sing-box.exe') && r.server === 'local-dns'));
-          assert.ok(tunCfg.route.rules.some((r) => r.ip_is_private === true && r.outbound === 'direct'));
+          assert.ok(
+            tunCfg.route.rules.some((r) =>
+              isPrivateDirectRule(r as Record<string, unknown>, [FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE])
+            )
+          );
           assert.ok(tunCfg.route.rules.some((r) => Array.isArray((r as Record<string, unknown>)['process_name']) && ((r as Record<string, unknown>)['process_name'] as string[]).includes('sing-box.exe') && r.outbound === 'direct'));
 
           const pathRuleIdx = tunCfg.route.rules.findIndex((r) => Array.isArray((r as Record<string, unknown>)['process_path']));
@@ -2331,7 +2361,9 @@ describe(
             ],
             route: {
               ...tunCfg.route,
-              rules: tunCfg.route.rules.filter((r) => r.ip_is_private !== true && r.protocol !== 'dns'),
+              rules: tunCfg.route.rules.filter(
+                (r) => !isPrivateDirectRule(r as Record<string, unknown>) && r.protocol !== 'dns'
+              ),
             },
           };
 
@@ -2570,12 +2602,19 @@ describe('Cross-platform TUN rule ordering, macOS/Linux builders & process parse
       [],
       { enabled: true, defaultOutbound: parsed.nodes[0].id, strictRoute: false, ipv4OnlyDns: true }
     );
+    assert.deepEqual(v4Tun.inbounds[0].address, [TUN_GATEWAY_ADDRESS]);
     assert.equal(v4Tun.dns.strategy, 'ipv4_only');
     assert.deepEqual(v4Tun.dns.rules?.[1], {
       query_type: ['AAAA'],
       action: 'predefined',
       rcode: 'NOERROR',
     });
+    assert.ok(
+      v4Tun.route.rules.some((r) =>
+        isPrivateDirectRule(r as Record<string, unknown>, [FAKEIP_INET4_RANGE])
+      ),
+      'ipv4OnlyDns TUN config must exclude FakeIP IPv4 CIDR from ip_is_private direct bypass'
+    );
     const fakeip = v4Tun.dns.servers.find((s) => s.tag === FAKEIP_DNS_TAG);
     assert.ok(fakeip);
     assert.equal(fakeip.type, 'fakeip');
@@ -2594,6 +2633,11 @@ describe('Cross-platform TUN rule ordering, macOS/Linux builders & process parse
       strictRoute: false,
       ipv4OnlyDns: true,
     });
+    assert.deepEqual(directOnlyTun.inbounds[0].address, [TUN_GATEWAY_ADDRESS]);
+    assert.ok(
+      directOnlyTun.route.rules.some((r) => r.ip_is_private === true && r.outbound === 'direct'),
+      'direct-only TUN config should keep plain ip_is_private direct rule'
+    );
     assert.equal(
       directOnlyTun.dns.servers.some((s) => s.tag === FAKEIP_DNS_TAG),
       false,
