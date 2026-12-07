@@ -284,36 +284,73 @@ export default function BrowserWorkspace({
 
   // 同步单视图 / 分屏视口边界到 Electron WebContentsView
   useEffect(() => {
+    // rAF 合帧 + 签名去重：一帧内多次 ResizeObserver 回调只发一次 IPC，
+    // 且边界未变化时直接跳过，避免 WebContentsView.setBounds 抖动掉帧。
+    let rafId = 0;
+    const cancelFrame = () => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
     if (isSplit) {
       const leftEl = splitLeftRef.current;
       const rightEl = splitRightRef.current;
       if (!leftEl || !rightEl) return;
+      let lastRectSig = '';
       const pushSplit = () => {
-        void api.setSplitBounds(measureRect(leftEl), measureRect(rightEl)).catch(() => {});
+        const left = measureRect(leftEl);
+        const right = measureRect(rightEl);
+        const sig = `${left.x},${left.y},${left.width},${left.height}|${right.x},${right.y},${right.width},${right.height}`;
+        if (sig === lastRectSig) return;
+        lastRectSig = sig;
+        void api.setSplitBounds(left, right).catch(() => {});
+      };
+      const scheduleSplit = () => {
+        if (rafId) return;
+        rafId = window.requestAnimationFrame(() => {
+          rafId = 0;
+          pushSplit();
+        });
       };
       pushSplit();
-      const ro = new ResizeObserver(pushSplit);
+      const ro = new ResizeObserver(scheduleSplit);
       ro.observe(leftEl);
       ro.observe(rightEl);
-      window.addEventListener('resize', pushSplit);
+      window.addEventListener('resize', scheduleSplit);
       return () => {
+        cancelFrame();
         ro.disconnect();
-        window.removeEventListener('resize', pushSplit);
+        window.removeEventListener('resize', scheduleSplit);
       };
     }
 
     const el = viewportRef.current;
     if (!el) return;
+    let lastRectSig = '';
     const pushBounds = () => {
-      void api.setBrowserBounds(measureRect(el)).catch(() => {});
+      const rect = measureRect(el);
+      const sig = `${rect.x},${rect.y},${rect.width},${rect.height}`;
+      if (sig === lastRectSig) return;
+      lastRectSig = sig;
+      void api.setBrowserBounds(rect).catch(() => {});
+    };
+    const scheduleBounds = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        pushBounds();
+      });
     };
     pushBounds();
-    const ro = new ResizeObserver(pushBounds);
+    const ro = new ResizeObserver(scheduleBounds);
     ro.observe(el);
-    window.addEventListener('resize', pushBounds);
+    window.addEventListener('resize', scheduleBounds);
     return () => {
+      cancelFrame();
       ro.disconnect();
-      window.removeEventListener('resize', pushBounds);
+      window.removeEventListener('resize', scheduleBounds);
     };
   }, [isSplit, rightPanel, findOpen, activeTab?.id, splitTab?.id, isHome]);
 

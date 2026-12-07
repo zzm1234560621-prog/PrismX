@@ -638,6 +638,7 @@ export interface ElectronAPI {
   windowToggleFullscreen: () => Promise<boolean>;
   windowClose: () => Promise<void>;
   windowIsMaximized: () => Promise<boolean>;
+  setWindowTheme?: (theme: 'light' | 'dark') => Promise<void>;
 
   // Subscriptions to Main push events
   onTabsUpdated: (cb: (payload: { tabs: BrowserTabState[]; activeTabId: string | null; splitTabId: string | null }) => void) => () => void;

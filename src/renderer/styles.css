@@ -162,7 +162,23 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   color: var(--text-soft);
   cursor: pointer;
   position: relative;
-  transition: background 0.12s ease;
+  transition:
+    background 0.14s ease,
+    color 0.14s ease,
+    flex-basis 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: tabEnter 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  will-change: transform, opacity;
+}
+
+@keyframes tabEnter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .edge-tab-inner {
@@ -331,6 +347,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 /* Row 2: Edge / Chrome Address & Action Toolbar -------------------------- */
 
 .edge-toolbar {
+  position: relative;
   height: 44px;
   display: flex;
   align-items: center;
@@ -374,6 +391,54 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 .toolbar-actions { display: flex; align-items: center; gap: 5px; flex: 0 0 auto; }
+
+/* Toolbar top loading progress — 2px, GPU-composited --------------------- */
+
+.toolbar-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  pointer-events: none;
+  opacity: 0;
+  overflow: hidden;
+  transition: opacity 0.2s ease;
+  z-index: 2;
+}
+
+.toolbar-progress::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 38%;
+  border-radius: 99px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--accent) 30%,
+    #7dd3fc 62%,
+    transparent 100%
+  );
+  box-shadow: 0 0 8px rgba(11, 87, 208, 0.55);
+  transform: translate3d(-120%, 0, 0);
+  will-change: transform;
+}
+
+.toolbar-progress.is-loading {
+  opacity: 1;
+}
+
+.toolbar-progress.is-loading::before {
+  animation: progressSlide 1.05s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes progressSlide {
+  from { transform: translate3d(-120%, 0, 0); }
+  to { transform: translate3d(360%, 0, 0); }
+}
 
 .route-trigger {
   height: 30px;
@@ -599,6 +664,19 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   display: flex;
   flex-direction: column;
   min-height: 0;
+  animation: drawerSlideIn 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+@keyframes drawerSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
 }
 
 .drawer-head {
@@ -1131,6 +1209,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .edge-tab.is-dragging {
   opacity: 0.72;
   transform: scale(0.98);
+  transition: none;
+  animation: none;
 }
 .edge-tab.is-detaching {
   outline: 2px dashed var(--accent);
@@ -1854,6 +1934,166 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   background: var(--amber-soft);
   color: var(--amber-text);
   border-color: rgba(245, 158, 11, 0.32);
+}
+
+/* ======================================================================== *
+ * Motion layer — 60/120fps, GPU-composited (transform + opacity only).
+ * ======================================================================== */
+
+/* View / page entrance ---------------------------------------------------- */
+
+@keyframes viewFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.home-shell,
+.view-scroll,
+.ai-hub,
+.newtab-page,
+.aihub-main {
+  animation: viewFadeIn 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Find bar drop-in -------------------------------------------------------- */
+
+@keyframes slideDownIn {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.find-bar,
+.findbar {
+  animation: slideDownIn 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Modal & toast ----------------------------------------------------------- */
+
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes modalPopIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.modal-backdrop {
+  animation: fadeIn 140ms ease-out both;
+}
+
+.modal-card,
+.modal {
+  animation: modalPopIn 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.toast {
+  animation: toastIn 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+/* Crisp control transitions + subtle press feedback ----------------------- */
+
+.icon-btn,
+.tool-pill-btn,
+.route-trigger,
+.btn,
+.quick-tile,
+.edge-menu-item,
+.drawer-row,
+.edge-newtab-btn,
+.tab-close {
+  transition:
+    background-color 0.14s ease,
+    color 0.14s ease,
+    border-color 0.14s ease,
+    box-shadow 0.14s ease,
+    opacity 0.14s ease,
+    transform 0.1s cubic-bezier(0.2, 0.8, 0.2, 1);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.icon-btn:active:not(:disabled),
+.tool-pill-btn:active:not(:disabled),
+.route-trigger:active:not(:disabled),
+.btn:active:not(:disabled),
+.edge-newtab-btn:active:not(:disabled),
+.tab-close:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.quick-tile:active:not(:disabled),
+.edge-menu-item:active:not(:disabled),
+.drawer-row:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+/* Reduced motion: keep layout identical, drop the motion ------------------ */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .edge-tab,
+  .proxy-drawer,
+  .home-shell,
+  .view-scroll,
+  .ai-hub,
+  .newtab-page,
+  .aihub-main,
+  .find-bar,
+  .findbar,
+  .modal-backdrop,
+  .modal-card,
+  .modal,
+  .toast,
+  .toolbar-progress::before {
+    animation: none !important;
+  }
+
+  .toolbar-progress.is-loading::before {
+    transform: translate3d(0, 0, 0);
+    width: 100%;
+    opacity: 0.6;
+  }
 }
 
 

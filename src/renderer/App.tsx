@@ -158,6 +158,10 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    // 原生窗口主题同步：让 Windows 标题栏 / 边框 / 背景跟随应用主题
+    if (hasApi()) {
+      void api.setWindowTheme?.(theme).catch(() => {});
+    }
     try {
       window.localStorage.setItem(THEME_KEY, theme);
     } catch {
@@ -1321,6 +1325,12 @@ export default function App() {
                 <MoreHorizontalIcon size={16} />
               </button>
           </div>
+
+          {/* 工具栏顶部 2px 发光加载进度条（GPU 合成，加载中才可见） */}
+          <div
+            className={`toolbar-progress${view === 'browser' && activeTab?.isLoading ? ' is-loading' : ''}`}
+            aria-hidden="true"
+          />
         </div>
 
         {/* Main Content Area */}

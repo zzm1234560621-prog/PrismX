@@ -75,11 +75,18 @@ import { applyAutoLaunchSetting, isLaunchedMinimized } from './system/autoLaunch
 import { listRunningProcesses, scanInstalledApps } from './system/processScanner';
 
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
+app.commandLine.appendSwitch('enable-smooth-scrolling');
+app.commandLine.appendSwitch('enable-features', 'BackForwardCache,ParallelDownloading');
 
 const isSmokeTest =
   process.argv.includes('--smoke-test') ||
   process.env.PRISMX_SMOKE_TEST === '1' ||
   process.env.MULTIROUTE_SMOKE_TEST === '1';
+
+if (!isSmokeTest) {
+  app.commandLine.appendSwitch('enable-gpu-rasterization');
+  app.commandLine.appendSwitch('enable-zero-copy');
+}
 
 const captureArg = process.argv.find((a) => a.startsWith('--capture-preview='));
 const capturePreviewDir = captureArg ? captureArg.slice('--capture-preview='.length) : null;
@@ -2516,6 +2523,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('window:isMaximized', (event) =>
     Boolean(getWindowContext(event)?.win.isMaximized())
   );
+  ipcMain.handle('window:setTheme', (event, theme: 'light' | 'dark') => {
+    getWindowContext(event)?.tabManager.setThemeBackground(theme === 'dark' ? 'dark' : 'light');
+  });
 }
 
 async function runSmokeTest(): Promise<void> {
@@ -2835,6 +2845,7 @@ async function createBrowserWindow(options?: {
   };
 
   const tm = new TabManager(win, () => store.getNodes(), {
+    enableSpareTab: !isSmokeTest,
     getBrowserSettings: () => store.getBrowserSettings(),
     onProxyFallbackWarning: (requestedTargetId) => {
       appendAppLog(

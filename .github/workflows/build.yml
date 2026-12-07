@@ -182,6 +182,10 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **Spare Pre-Warmed Tabs, LRU Instant Switch & Silky UI Motion (v1.4.4)**:
+            - **Chromium Engine Boost + Spare Tab Warmup**: Enabled \`BackForwardCache\`, \`ParallelDownloading\`, smooth scrolling, GPU rasterization/zero-copy, and a pre-warmed spare \`WebContentsView\` so new tabs and links open without cold renderer spawn delay.
+            - **Zero-Flicker LRU Tab Keep-Attached + Dark-Safe Views**: Keeps up to 6 recently active web tabs attached in compositor memory while syncing Dark/Light backgrounds to \`WebContentsView\`, coalesces tab IPC at 16ms, and rAF-dedupes ResizeObserver bounds updates.
+            - **Silky 60/120fps Animations**: Added a 2px glowing top loading bar in \`.edge-toolbar\`, GPU-composited slide/pop transitions for tabs, drawers, find bar, modals, and toasts, tactile press feedback, and \`prefers-reduced-motion\` support.
           - **Tab Width & Chrome-Grade Downloads Fix (v1.4.3)**:
             - **Full-Width Few Tabs + Smooth Compression**: Moved \`container-type: inline-size\` onto \`.edge-tab-inner\` so 1–5 open tabs stay full \`216px\` width instead of collapsing to \`40px\`, while gracefully shrinking when many tabs fill the strip.
             - **Atomic \`.crdownload\` Downloads + Length Safety + Toolbar Progress**: Downloads now stage into \`<file>.crdownload\` and atomically rename on completion (so partial/locked files never appear as broken PDFs), sanitize/bound filenames under Windows \`MAX_PATH\`, and show live progress in a toolbar pill and toasts.
