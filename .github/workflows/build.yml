@@ -182,6 +182,10 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **Error Page Recovery, Working Reload & Proxy-Race Fix (v1.5.2)**:
+            - **No More Solid Dark Blank Pages**: Replaced blank uncommitted `WebContentsView` screens on `did-fail-load` with an inline themed error card (`无法访问此网站` + Chromium error code + one-click retry & node-switch hints) while keeping the original `tab.state.url` intact.
+            - **Working Toolbar Reload on Failed First Load**: Fixed `TabManager.reload()` calling `wc.reload()` on uncommitted `""` WebContents (no-op); failed/error-page tabs now cleanly re-invoke `loadInTab(tab, tab.state.url)`.
+            - **Zero-Race Route-Switch -> Immediate Navigate**: Serialized `pendingProxyPromise` before `loadInTab()` and skipped `closeAllConnections()` on `about:home`, so searching right after picking a country/node never fires on the old route or drops sockets.
           - **Synthetic Linux Font Persona & Canvas Font Probe Interception (v1.5.1)**:
             - Expanded \`winExclusiveFonts\` under Linux OS emulation (including Segoe variants, Cascadia, DengXian/FangSong/KaiTi, Batang/Gulim/MingLiU, and legacy Windows system fonts), synthesized real Linux families (\`DejaVu Sans\`, \`Liberation Sans\`, \`Ubuntu\`, \`Cantarell\`, \`Noto Sans\`, \`FreeSans\`) via \`@font-face\`, hooked \`CanvasRenderingContext2D.prototype.font\` / \`OffscreenCanvasRenderingContext2D.prototype.font\` setters to strip masked Windows font names from Canvas width probes, and updated \`FontFaceSet.prototype.check\`.
           - **Normal Chrome Baseline & Full History Session Resume (v1.5.0)**:

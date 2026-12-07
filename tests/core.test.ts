@@ -43,6 +43,8 @@ import { allocateLocalPort, decodeBase64Flexible, parseProxyInput } from '../src
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { parseAndMergeAppRules, serializeAppRules } from '../src/shared/appRulesCodec.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
+import { buildLoadErrorPageUrl, describeLoadError, isErrorPageUrl } from '../src/shared/errorPage.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildChromeBaselineScript, buildFingerprintInjectionScript, buildStandardChromeClientHints, deriveFingerprintProfile, isSameSiteUrl, sanitizeChromeUserAgent } from '../src/shared/fingerprintProfile.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { aggregateTrafficSnapshot, createInitialTrafficRateState, matchConnectionToRule } from '../src/main/core/clashApiClient.ts';
@@ -4097,5 +4099,22 @@ describe('Security warnings, secret encryption, browser urltest, Bypass CN & spe
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('describeLoadError and buildLoadErrorPageUrl generate safe themed error pages instead of blank views', () => {
+    const proxyErr = describeLoadError(-130, 'ERR_PROXY_CONNECTION_FAILED');
+    assert.ok(proxyErr.title.includes('代理'));
+
+    const dnsErr = describeLoadError(-105, 'ERR_NAME_NOT_RESOLVED');
+    assert.ok(dnsErr.title.includes('DNS'));
+
+    const rawUrl = 'https://www.google.com/search?q=<script>alert(1)</script>';
+    const errUrl = buildLoadErrorPageUrl(rawUrl, -7, 'ERR_TIMED_OUT', true);
+    assert.equal(isErrorPageUrl(errUrl), true);
+    const html = decodeURIComponent(errUrl.slice('data:text/html;charset=utf-8,'.length));
+    assert.equal(html.includes('<script>alert(1)</script>'), false);
+    assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+    assert.ok(html.includes('重新加载'));
+    assert.ok(html.includes('#181b20'));
   });
 });

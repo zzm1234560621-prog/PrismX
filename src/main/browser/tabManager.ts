@@ -26,6 +26,7 @@ import {
   type TabFingerprintProfile,
 } from '../../shared/fingerprintProfile';
 import { allocateUniqueFilePath, sanitizeDownloadFilename } from '../../shared/downloadFilename';
+import { buildLoadErrorPageUrl, isErrorPageUrl } from '../../shared/errorPage';
 import { buildSearchUrl } from '../../shared/searchEngines';
 
 export const HOME_URL = 'about:home';
@@ -125,6 +126,8 @@ interface ManagedTab {
   activeFingerprint?: TabFingerprintProfile | null;
   appliedLocale?: string;
   appliedTimezone?: string;
+  pendingProxyPromise?: Promise<void>;
+  hasLoadError?: boolean;
 }
 
 function splitHost(value: string): string {
@@ -511,6 +514,7 @@ export class TabManager {
           wc.navigationHistory.clear();
         } catch {}
       }
+      tab.hasLoadError = false;
       tab.state.url = HOME_URL;
       tab.state.title = tab.state.incognito ? '无痕新标签页' : HOME_TITLE;
       tab.state.favicon = undefined;
@@ -522,6 +526,7 @@ export class TabManager {
       return;
     }
 
+    tab.hasLoadError = false;
     tab.state.url = target;
     tab.state.favicon = undefined;
     tab.state.isLoading = true;
@@ -586,10 +591,22 @@ export class TabManager {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.state.url === HOME_URL) return;
     const wc = tab.view.webContents;
-    if (!wc.isDestroyed()) {
-      if (ignoreCache) wc.reloadIgnoringCache();
-      else wc.reload();
+    if (wc.isDestroyed()) return;
+    const currentUrl = wc.getURL();
+    if (
+      tab.hasLoadError ||
+      !currentUrl ||
+      currentUrl === 'about:blank' ||
+      isErrorPageUrl(currentUrl)
+    ) {
+      tab.hasLoadError = false;
+      tab.state.isLoading = true;
+      this.emitTabs();
+      void this.loadInTab(tab, tab.state.url);
+      return;
     }
+    if (ignoreCache) wc.reloadIgnoringCache();
+    else wc.reload();
   }
 
   stop(tabId: string): void {
@@ -610,34 +627,42 @@ export class TabManager {
     tab.state.nodeId = nextNodeId;
     this.emitTabs();
 
-    try {
-      tab.appliedPort = await this.applyProxyToSession(tab.ses, nextNodeId);
-    } catch (err) {
-      console.warn('[TabManager] failed to update proxy for tab:', err);
-    }
-    for (const candidate of this.tabs.values()) {
-      if (candidate !== tab && candidate.ses === tab.ses) {
-        candidate.state.nodeId = nextNodeId;
-        candidate.appliedPort = tab.appliedPort;
-      }
-    }
-    this.emitTabs();
-    if (tab.state.url !== HOME_URL) {
+    const proxyTask = (async () => {
       try {
-        await tab.ses.closeAllConnections();
+        tab.appliedPort = await this.applyProxyToSession(tab.ses, nextNodeId);
       } catch (err) {
-        console.warn('[TabManager] failed to close tab connections:', err);
+        console.warn('[TabManager] failed to update proxy for tab:', err);
       }
-    } else {
-      void tab.ses.closeAllConnections().catch(() => {});
+      for (const candidate of this.tabs.values()) {
+        if (candidate !== tab && candidate.ses === tab.ses) {
+          candidate.state.nodeId = nextNodeId;
+          candidate.appliedPort = tab.appliedPort;
+        }
+      }
+      this.emitTabs();
+      if (tab.state.url !== HOME_URL) {
+        try {
+          await tab.ses.closeAllConnections();
+        } catch (err) {
+          console.warn('[TabManager] failed to close tab connections:', err);
+        }
+      }
+    })();
+
+    tab.pendingProxyPromise = proxyTask;
+    try {
+      await proxyTask;
+    } finally {
+      if (tab.pendingProxyPromise === proxyTask) {
+        tab.pendingProxyPromise = undefined;
+      }
     }
 
     await this.applyLocaleEmulation(tab, { blockOnPortGeo: false });
     this.warmPortGeoAndReapply(tab.appliedPort);
 
     if (reloadAfter && tab.state.url !== HOME_URL) {
-      const wc = tab.view.webContents;
-      if (!wc.isDestroyed()) wc.reloadIgnoringCache();
+      this.reload(tab.state.id, true);
     }
   }
 
@@ -1138,11 +1163,20 @@ export class TabManager {
   private async loadInTab(tab: ManagedTab, url: string): Promise<void> {
     const wc = tab.view.webContents;
     if (wc.isDestroyed()) return;
+    if (tab.pendingProxyPromise) {
+      await tab.pendingProxyPromise.catch(() => {});
+      if (wc.isDestroyed() || !this.isLive(tab)) return;
+    }
+    tab.hasLoadError = false;
     try {
       await wc.loadURL(url);
     } catch (err) {
-      console.warn('[TabManager] failed to load url:', url, err);
-      if (this.tabs.get(tab.state.id) === tab) {
+      if (isErrorPageUrl(url)) return;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (!/ERR_ABORTED|-3\b/i.test(errMsg)) {
+        console.warn('[TabManager] failed to load url:', url, err);
+      }
+      if (this.tabs.get(tab.state.id) === tab && !tab.hasLoadError) {
         tab.state.isLoading = false;
         this.emitTabs();
       }
@@ -1824,10 +1858,13 @@ export class TabManager {
 
     const onTitleUpdated = (_event: Electron.Event, title: string) => {
       if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
+      const currentUrl = wc.getURL();
+      if (isErrorPageUrl(currentUrl)) return;
       const nextTitle = (title ?? '').trim();
       if (nextTitle) {
         tab.state.title = nextTitle;
         if (
+          !tab.hasLoadError &&
           !tab.state.incognito &&
           tab.state.url &&
           !tab.state.url.startsWith('about:') &&
@@ -1852,7 +1889,9 @@ export class TabManager {
     const onStopLoading = () => {
       if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
       const currentUrl = wc.getURL();
-      if (currentUrl) tab.state.url = currentUrl;
+      if (currentUrl && !isErrorPageUrl(currentUrl)) {
+        tab.state.url = currentUrl;
+      }
       tab.state.isLoading = false;
       this.syncHistory(tab);
       this.emitTabs();
@@ -1861,6 +1900,13 @@ export class TabManager {
 
     const onDidNavigate = (_event: Electron.Event, url: string) => {
       if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
+      if (isErrorPageUrl(url)) {
+        tab.state.isLoading = false;
+        this.emitTabs();
+        this.syncViewAttachment();
+        return;
+      }
+      tab.hasLoadError = false;
       if (url) tab.state.url = url;
       tab.state.isLoading = false;
       this.syncHistory(tab);
@@ -1871,6 +1917,7 @@ export class TabManager {
 
     const onDidNavigateInPage = (_event: Electron.Event, url: string) => {
       if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
+      if (isErrorPageUrl(url)) return;
       if (url) tab.state.url = url;
       this.syncHistory(tab);
       this.scheduleEmitTabs();
@@ -1887,18 +1934,36 @@ export class TabManager {
     const onDidFailLoad = (
       _event: Electron.Event,
       errorCode: number,
-      _errorDescription: string,
+      errorDescription: string,
       validatedURL: string,
       isMainFrame: boolean
     ) => {
       if (!this.isLive(tab) || !isMainFrame || tab.state.url === HOME_URL) return;
-      if (errorCode === -3) return;
+      if (errorCode === -3 || isErrorPageUrl(validatedURL)) return;
+      tab.hasLoadError = true;
       tab.state.isLoading = false;
-      if (!tab.state.title || tab.state.title === validatedURL) {
+      const targetUrl =
+        validatedURL && !isErrorPageUrl(validatedURL) ? validatedURL : tab.state.url;
+      tab.state.url = targetUrl;
+      if (
+        !tab.state.title ||
+        tab.state.title === HOME_TITLE ||
+        tab.state.title === '无痕新标签页' ||
+        tab.state.title === targetUrl
+      ) {
         tab.state.title = '无法访问此网站';
       }
       this.syncHistory(tab);
       this.emitTabs();
+      if (!wc.isDestroyed()) {
+        const errPageUrl = buildLoadErrorPageUrl(
+          targetUrl,
+          errorCode,
+          errorDescription,
+          this.backgroundColor !== '#ffffff',
+        );
+        void wc.loadURL(errPageUrl).catch(() => {});
+      }
     };
 
     const onConsoleMessage = (
