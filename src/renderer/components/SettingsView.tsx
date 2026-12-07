@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { AppStateSnapshot, LogEntry, SearchEngineId, UiLanguage } from '../../shared/types';
+import type { AppStateSnapshot, LogEntry, SearchEngineId, StealthOsProfile, UiLanguage } from '../../shared/types';
 import { SEARCH_ENGINE_PRESETS } from '../../shared/searchEngines';
 import { api } from '../lib/api';
 import { errorMessage } from '../lib/format';
@@ -241,6 +241,67 @@ export default function SettingsView({
               ) : null}
             </div>
             <div style={{ marginTop: 12 }}>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  checked={Boolean(browserSettings?.ultimateStealthMode)}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    void api
+                      .updateBrowserSettings({ ultimateStealthMode: enabled })
+                      .then(onRefresh)
+                      .then(() =>
+                        ui.notify(
+                          enabled
+                            ? t('已开启顶级伪装模式（全维度指纹与出口环境对齐）', 'Ultimate Stealth Mode enabled')
+                            : t('已关闭顶级伪装模式', 'Ultimate Stealth Mode disabled'),
+                          'success',
+                        ),
+                      );
+                  }}
+                />
+                <span>
+                  {t(
+                    '启用顶级伪装模式（一键同步出口时区/语言/地理位置 + Client Hints + OS 匹配 + Canvas/WebGL/Audio/Rect/WebRTC 全维防护）',
+                    'Enable Ultimate Stealth Mode (auto-sync exit timezone/locale/geolocation + Client Hints + OS match + Canvas/WebGL/Audio/Rect/WebRTC shielding)',
+                  )}
+                </span>
+              </label>
+              <div style={{ marginTop: 8, paddingLeft: 22, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>
+                    {t('伪装操作系统 (OS Persona)：', 'Stealth OS Persona:')}
+                  </span>
+                  <select
+                    className="select"
+                    value={browserSettings?.stealthOsProfile ?? 'auto'}
+                    onChange={(e) =>
+                      void api
+                        .updateBrowserSettings({ stealthOsProfile: e.target.value as StealthOsProfile })
+                        .then(onRefresh)
+                    }
+                  >
+                    <option value="auto">
+                      {t(
+                        '自动匹配（推荐：代理出口用 Linux 消除 Whoer Win/Linux 冲突，直连用本机）',
+                        'Auto (Recommended: Linux on proxy to fix Whoer Win/Linux mismatch, Host on direct)',
+                      )}
+                    </option>
+                    <option value="linux">{t('强制 Linux（桌面 Chrome 134）', 'Force Linux (Desktop Chrome 134)')}</option>
+                    <option value="win">{t('强制 Windows（桌面 Chrome 134）', 'Force Windows (Desktop Chrome 134)')}</option>
+                    <option value="mac">{t('强制 macOS（桌面 Chrome 134）', 'Force macOS (Desktop Chrome 134)')}</option>
+                    <option value="host">{t('始终跟随本机系统', 'Always match host OS')}</option>
+                  </select>
+                </label>
+              </div>
+              <p className="card-sub" style={{ marginTop: 4, paddingLeft: 22 }}>
+                {t(
+                  '说明：多数代理服务器运行在 Linux 内核上（TCP/IP p0f 指纹为 Linux）。选择“自动匹配”会在代理标签页将浏览器 UA、Client Hints 与 WebGL 一并对齐为桌面 Linux，避免 Whoer 等检测站出现 Win10.0 / Linux 扣分。',
+                  'Note: Most proxy VPS servers run Linux (TCP p0f fingerprint = Linux). "Auto" aligns UA, Client Hints and WebGL to desktop Linux on proxied tabs so sites like Whoer do not flag a Win10.0 / Linux mismatch.',
+                )}
+              </p>
+            </div>
+            <div style={{ marginTop: 10 }}>
               <label className="toggle-switch">
                 <input
                   type="checkbox"

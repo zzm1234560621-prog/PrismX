@@ -29,7 +29,7 @@ import { CountryHealthMonitor, collectActiveTargets, computeResolvedTunSignature
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { computeNodeQualityScore, pickBestNodeWithHysteresis, pickFastestNode } from '../src/shared/countryGroups.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { getCountryLocale, resolveLocaleForTarget } from '../src/shared/countryLocale.ts';
+import { COUNTRY_LOCALES, getCountryLocale, resolveLocaleForTarget } from '../src/shared/countryLocale.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildSearchUrl, getSearchEngineDisplay } from '../src/shared/searchEngines.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -3245,6 +3245,85 @@ describe('Clash API traffic, subscription refresher, rule codec & fingerprint pr
     assert.doesNotThrow(() => {
       new Function(script);
     });
+  });
+
+  test('Ultimate Stealth profile derives Client Hints, Linux OS override, geolocation jitter, and valid script', () => {
+    for (const [code, profile] of Object.entries(COUNTRY_LOCALES)) {
+      assert.ok(
+        Number.isFinite(profile.latitude) && profile.latitude >= -90 && profile.latitude <= 90,
+        `${code} missing valid latitude`,
+      );
+      assert.ok(
+        Number.isFinite(profile.longitude) && profile.longitude >= -180 && profile.longitude <= 180,
+        `${code} missing valid longitude`,
+      );
+    }
+
+    const jp = getCountryLocale('JP');
+    assert.ok(jp);
+    const linuxStealthA = deriveFingerprintProfile('persist:stealth-a', jp, 'win32', {
+      osOverride: 'linux',
+      ultimateStealth: true,
+    });
+    const linuxStealthB = deriveFingerprintProfile('persist:stealth-b', jp, 'win32', {
+      osOverride: 'linux',
+      ultimateStealth: true,
+    });
+
+    assert.equal(linuxStealthA.ultimateStealth, true);
+    assert.equal(linuxStealthA.osFamily, 'linux');
+    assert.equal(linuxStealthA.platform, 'Linux x86_64');
+    assert.ok(linuxStealthA.userAgent.includes('X11; Linux x86_64'));
+    assert.equal(linuxStealthA.userAgentMetadata.platform, 'Linux');
+    assert.equal(linuxStealthA.secChUaPlatform, '"Linux"');
+    assert.equal(linuxStealthA.secChUaMobile, '?0');
+    assert.ok(typeof linuxStealthA.latitude === 'number' && Math.abs(linuxStealthA.latitude - jp.latitude) <= 0.025);
+    assert.ok(typeof linuxStealthA.longitude === 'number' && Math.abs(linuxStealthA.longitude - jp.longitude) <= 0.025);
+    assert.notEqual(linuxStealthA.seed, linuxStealthB.seed);
+
+    const script = buildFingerprintInjectionScript(linuxStealthA);
+    assert.ok(script.includes('userAgentData'));
+    assert.ok(script.includes('AudioBuffer'));
+    assert.ok(script.includes('getBoundingClientRect'));
+    assert.ok(script.includes('getBattery'));
+    assert.ok(script.includes('enumerateDevices'));
+    assert.ok(script.includes('doNotTrack'));
+    assert.ok(script.includes('maskAsNative'));
+    assert.doesNotThrow(() => {
+      new Function(script);
+    });
+  });
+
+  test('StateStore persists and sanitizes ultimateStealthMode and stealthOsProfile', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-store-stealth-settings-'));
+    try {
+      const { StateStore } = await import('../src/main/storage/store');
+      const store = new StateStore(dir);
+      store.load();
+      assert.equal(store.getBrowserSettings().ultimateStealthMode, false);
+      assert.equal(store.getBrowserSettings().stealthOsProfile, 'auto');
+
+      store.setBrowserSettings({
+        ultimateStealthMode: true,
+        stealthOsProfile: 'linux',
+      });
+      assert.equal(store.getBrowserSettings().ultimateStealthMode, true);
+      assert.equal(store.getBrowserSettings().stealthOsProfile, 'linux');
+
+      const reloaded = new StateStore(dir);
+      const loaded = reloaded.load();
+      assert.equal(loaded.browserSettings.ultimateStealthMode, true);
+      assert.equal(loaded.browserSettings.stealthOsProfile, 'linux');
+
+      // Invalid OS profile value on disk falls back safely to 'auto'.
+      const raw = JSON.parse(fs.readFileSync(reloaded.getStatePath(), 'utf8')) as Record<string, unknown>;
+      (raw['browserSettings'] as Record<string, unknown>)['stealthOsProfile'] = 'bogus-os';
+      fs.writeFileSync(reloaded.getStatePath(), JSON.stringify(raw, null, 2));
+      const sanitized = new StateStore(dir).load();
+      assert.equal(sanitized.browserSettings.stealthOsProfile, 'auto');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('StateStore persists and clamps subscriptionAutoRefreshMinutes and fingerprintProtectionByDefault', async () => {

@@ -1095,6 +1095,38 @@ export default function App() {
               <span>{activeRoutePillText}</span>
             </button>
 
+            <button
+              type="button"
+              data-nav="stealth"
+              className={`tool-pill-btn${snapshot.browserSettings?.ultimateStealthMode ? ' is-stealth' : ''}`}
+              title={t(
+                '顶级伪装模式：自动同步出口时区/语言/地理位置 + Client Hints + OS 匹配 + Canvas/WebGL/Audio/WebRTC 防护 — 点击一键开关',
+                'Ultimate Stealth Mode: auto-sync exit timezone/locale/geolocation + Client Hints + OS match + Canvas/WebGL/Audio/WebRTC shielding — Click to toggle'
+              )}
+              onClick={() => {
+                const nextEnabled = !snapshot.browserSettings?.ultimateStealthMode;
+                void api
+                  .updateBrowserSettings({ ultimateStealthMode: nextEnabled })
+                  .then(async () => {
+                    await Promise.all([refreshState(), refreshTabs()]);
+                    if (view === 'browser' && activeTab && activeTab.url !== HOME_URL) {
+                      await api.reloadTab(activeTab.id).catch(() => {});
+                    }
+                    notify(
+                      nextEnabled
+                        ? t('已开启顶级伪装模式（全维度指纹与出口环境对齐）', 'Ultimate Stealth Mode enabled (full anti-detect & exit alignment)')
+                        : t('已关闭顶级伪装模式', 'Ultimate Stealth Mode disabled'),
+                      'success',
+                    );
+                  })
+                  .catch((err) => notify(errorMessage(err), 'error'));
+              }}
+            >
+              <ShieldIcon size={14} />
+              <span>{t('顶级伪装', 'Stealth')}</span>
+              {snapshot.browserSettings?.ultimateStealthMode ? <span className="stealth-dot" /> : null}
+            </button>
+
             {enabledQuickExtensions.map((ext) => (
               <button
                 key={ext.id}

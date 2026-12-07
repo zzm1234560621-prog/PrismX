@@ -470,12 +470,16 @@ export type SearchEngineId = 'bing' | 'google' | 'duckduckgo' | 'baidu' | 'custo
 
 export type UiLanguage = 'zh-CN' | 'en-US';
 
+export type StealthOsProfile = 'auto' | 'host' | 'linux' | 'win' | 'mac';
+
 export interface BrowserSettings {
   searchEngine: SearchEngineId;
   customSearchUrl?: string;
   alignLocaleWithExit?: boolean;
   subscriptionAutoRefreshMinutes?: number;
   fingerprintProtectionByDefault?: boolean;
+  ultimateStealthMode?: boolean;
+  stealthOsProfile?: StealthOsProfile;
   uiLanguage?: UiLanguage;
   autoLaunch?: boolean;
   autoLaunchMinimized?: boolean;

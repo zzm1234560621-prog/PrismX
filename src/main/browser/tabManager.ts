@@ -17,6 +17,7 @@ import { resolveLocaleForTarget, type CountryLocaleProfile } from '../../shared/
 import {
   buildFingerprintInjectionScript,
   deriveFingerprintProfile,
+  type TabFingerprintProfile,
 } from '../../shared/fingerprintProfile';
 import { buildSearchUrl } from '../../shared/searchEngines';
 
@@ -73,6 +74,7 @@ interface ManagedTab {
   fingerprintScriptRegistered?: boolean;
   userAgentOverridden?: boolean;
   defaultUserAgent?: string;
+  activeFingerprint?: TabFingerprintProfile | null;
 }
 
 function splitHost(value: string): string {
@@ -203,9 +205,10 @@ export class TabManager {
     const nodeId = options.nodeId?.trim() || DIRECT_NODE_ID;
     const url = normalizeUrl(options.url ?? '', this.callbacks.getBrowserSettings?.());
     const ses = session.fromPartition(partition);
+    const browserSettings = this.callbacks.getBrowserSettings?.();
     const fingerprintProtection =
       options.fingerprintProtection ??
-      Boolean(this.callbacks.getBrowserSettings?.().fingerprintProtectionByDefault);
+      Boolean(browserSettings?.ultimateStealthMode || browserSettings?.fingerprintProtectionByDefault);
 
     this.bindDownloadsForSession(ses);
     this.bindLocaleHeadersForSession(ses);
@@ -254,7 +257,7 @@ export class TabManager {
     tab.disposeListeners = this.wireTabEvents(tab);
 
     view.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
-    void this.applyLocaleEmulation(tab);
+    await this.applyLocaleEmulation(tab);
 
     // Give every WebContentsView logical viewport bounds immediately so background
     // or parallel multi-IP tabs never stay at 0x0 before their first attachment.
@@ -900,9 +903,46 @@ export class TabManager {
     return resolveLocaleForTarget(this.getNodes(), nodeId);
   }
 
+  private resolveEffectiveFingerprint(tab: ManagedTab): TabFingerprintProfile | null {
+    const settings = this.callbacks.getBrowserSettings?.();
+    const ultimateStealth = Boolean(settings?.ultimateStealthMode);
+    const fpEnabled = ultimateStealth || Boolean(tab.state.fingerprintProtection);
+    if (!fpEnabled) return null;
+
+    const localeProfile = this.resolveTabLocale(tab.state.nodeId, true);
+    const stealthOs = settings?.stealthOsProfile ?? 'auto';
+    const osOverride: 'host' | 'win' | 'mac' | 'linux' =
+      stealthOs === 'auto'
+        ? ultimateStealth && tab.state.nodeId !== DIRECT_NODE_ID
+          ? 'linux'
+          : 'host'
+        : stealthOs;
+
+    return deriveFingerprintProfile(tab.state.partition, localeProfile, process.platform, {
+      osOverride,
+      ultimateStealth,
+    });
+  }
+
   private bindLocaleHeadersForSession(ses: Session): void {
     if (this.localeBoundSessions.has(ses)) return;
     this.localeBoundSessions.add(ses);
+
+    const STRIPPED_STEALTH_HEADERS = new Set([
+      'accept-language',
+      'user-agent',
+      'sec-ch-ua',
+      'sec-ch-ua-platform',
+      'sec-ch-ua-mobile',
+      'sec-ch-ua-full-version-list',
+      'sec-ch-ua-platform-version',
+      'sec-ch-ua-arch',
+      'sec-ch-ua-bitness',
+      'sec-ch-ua-model',
+      'sec-ch-ua-wow64',
+      'dnt',
+      'sec-gpc',
+    ]);
 
     ses.webRequest.onBeforeSendHeaders((details, callback) => {
       const passthrough = () => callback({ requestHeaders: details.requestHeaders });
@@ -919,19 +959,51 @@ export class TabManager {
         return;
       }
 
-      const fpEnabled = Boolean(tab.state.fingerprintProtection);
+      const fp = tab.activeFingerprint ?? this.resolveEffectiveFingerprint(tab);
+      if (fp) {
+        const presentLower = new Set(Object.keys(details.requestHeaders).map((k) => k.toLowerCase()));
+        const nextHeaders: Record<string, string | string[]> = {};
+        for (const [k, v] of Object.entries(details.requestHeaders)) {
+          if (!STRIPPED_STEALTH_HEADERS.has(k.toLowerCase())) {
+            nextHeaders[k] = v;
+          }
+        }
+        nextHeaders['Accept-Language'] = fp.acceptLanguage;
+        nextHeaders['User-Agent'] = fp.userAgent;
+        nextHeaders['Sec-CH-UA'] = fp.secChUa;
+        nextHeaders['Sec-CH-UA-Platform'] = fp.secChUaPlatform;
+        nextHeaders['Sec-CH-UA-Mobile'] = fp.secChUaMobile;
+
+        if (presentLower.has('sec-ch-ua-full-version-list')) {
+          nextHeaders['Sec-CH-UA-Full-Version-List'] = fp.secChUaFullVersionList;
+        }
+        if (presentLower.has('sec-ch-ua-platform-version')) {
+          nextHeaders['Sec-CH-UA-Platform-Version'] = `"${fp.userAgentMetadata.platformVersion}"`;
+        }
+        if (presentLower.has('sec-ch-ua-arch')) {
+          nextHeaders['Sec-CH-UA-Arch'] = `"${fp.userAgentMetadata.architecture}"`;
+        }
+        if (presentLower.has('sec-ch-ua-bitness')) {
+          nextHeaders['Sec-CH-UA-Bitness'] = `"${fp.userAgentMetadata.bitness}"`;
+        }
+        if (presentLower.has('sec-ch-ua-model')) {
+          nextHeaders['Sec-CH-UA-Model'] = `"${fp.userAgentMetadata.model}"`;
+        }
+        if (presentLower.has('sec-ch-ua-wow64')) {
+          nextHeaders['Sec-CH-UA-WoW64'] = fp.userAgentMetadata.wow64 ? '?1' : '?0';
+        }
+        callback({ requestHeaders: nextHeaders });
+        return;
+      }
+
       const alignEnabled = Boolean(this.callbacks.getBrowserSettings?.().alignLocaleWithExit);
-      if (!fpEnabled && !alignEnabled) {
+      if (!alignEnabled) {
         passthrough();
         return;
       }
 
-      const profile = this.resolveTabLocale(tab.state.nodeId, fpEnabled);
-      // Fingerprint protection always speaks a locale (matching the UA); alignment
-      // alone only rewrites headers when the exit node actually resolves.
-      const acceptLanguage =
-        profile?.acceptLanguage ?? (fpEnabled ? DEFAULT_ACCEPT_LANGUAGE : null);
-      if (!acceptLanguage) {
+      const profile = this.resolveTabLocale(tab.state.nodeId, false);
+      if (!profile?.acceptLanguage) {
         passthrough();
         return;
       }
@@ -942,7 +1014,7 @@ export class TabManager {
           nextHeaders[k] = v;
         }
       }
-      nextHeaders['Accept-Language'] = acceptLanguage;
+      nextHeaders['Accept-Language'] = profile.acceptLanguage;
       callback({ requestHeaders: nextHeaders });
     });
   }
@@ -951,13 +1023,12 @@ export class TabManager {
     const wc = tab.view.webContents;
     if (wc.isDestroyed() || wc.isDevToolsOpened()) return;
 
-    const fpEnabled = Boolean(tab.state.fingerprintProtection);
-    const localeProfile = this.resolveTabLocale(tab.state.nodeId, fpEnabled);
+    const fp = this.resolveEffectiveFingerprint(tab);
+    tab.activeFingerprint = fp;
+    const localeProfile = this.resolveTabLocale(tab.state.nodeId, Boolean(fp));
 
     try {
-      if (fpEnabled) {
-        const fp = deriveFingerprintProfile(tab.state.partition, localeProfile, process.platform);
-
+      if (fp) {
         if (!wc.debugger.isAttached()) {
           wc.debugger.attach('1.3');
         }
@@ -995,6 +1066,7 @@ export class TabManager {
           userAgent: fp.userAgent,
           acceptLanguage: fp.acceptLanguage,
           platform: fp.platform,
+          userAgentMetadata: fp.userAgentMetadata,
         });
         wc.setUserAgent(fp.userAgent);
         tab.userAgentOverridden = true;
@@ -1003,6 +1075,15 @@ export class TabManager {
           timezoneId: fp.timezone ?? '',
         });
         await wc.debugger.sendCommand('Emulation.setLocaleOverride', { locale: fp.locale });
+        if (typeof fp.latitude === 'number' && typeof fp.longitude === 'number') {
+          await wc.debugger.sendCommand('Emulation.setGeolocationOverride', {
+            latitude: fp.latitude,
+            longitude: fp.longitude,
+            accuracy: fp.accuracy ?? 65,
+          });
+        } else {
+          await wc.debugger.sendCommand('Emulation.clearGeolocationOverride').catch(() => {});
+        }
         return;
       }
 
@@ -1030,6 +1111,10 @@ export class TabManager {
             userAgent: defaultUserAgent,
           });
         }
+      }
+
+      if (wc.debugger.isAttached()) {
+        await wc.debugger.sendCommand('Emulation.clearGeolocationOverride').catch(() => {});
       }
 
       if (localeProfile) {

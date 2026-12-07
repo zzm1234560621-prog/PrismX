@@ -24,6 +24,7 @@ import type {
   McpServerInfo,
   ProxyNode,
   SearchEngineId,
+  StealthOsProfile,
   TrafficSnapshot,
   ViewportBounds,
 } from '../../shared/types';
@@ -1042,7 +1043,11 @@ export default function BrowserWorkspace({
                     <span className="badge badge-success">
                       <LayersIcon size={11} /> {t('WebRTC 防泄漏', 'WebRTC Leak Protection')}
                     </span>
-                    {activeTab?.fingerprintProtection ? (
+                    {browserSettings.ultimateStealthMode ? (
+                      <span className="badge badge-success">
+                        <ShieldIcon size={11} /> {t('顶级伪装已开启', 'Ultimate Stealth ON')}
+                      </span>
+                    ) : activeTab?.fingerprintProtection ? (
                       <span className="badge badge-success">
                         <ShieldIcon size={11} /> {t('指纹保护', 'Fingerprint Protection')}
                       </span>
@@ -1052,8 +1057,67 @@ export default function BrowserWorkspace({
                   <label className="drawer-toggle">
                     <input
                       type="checkbox"
-                      disabled={!activeTab}
-                      checked={Boolean(activeTab?.fingerprintProtection)}
+                      checked={Boolean(browserSettings.ultimateStealthMode)}
+                      onChange={(e) => {
+                        const enabled = e.target.checked;
+                        void api
+                          .updateBrowserSettings({ ultimateStealthMode: enabled })
+                          .then(async () => {
+                            await Promise.all([onStateRefresh(), onTabsRefresh()]);
+                            if (reloadOnSwitch && activeTab && activeTab.url !== HOME_URL) {
+                              await api.reloadTab(activeTab.id).catch(() => {});
+                            }
+                            ui.notify(
+                              enabled
+                                ? t('已开启顶级伪装模式', 'Ultimate Stealth Mode enabled')
+                                : t('已关闭顶级伪装模式', 'Ultimate Stealth Mode disabled'),
+                              'success',
+                            );
+                          })
+                          .catch((err) => ui.notify(errorMessage(err), 'error'));
+                      }}
+                    />
+                    <span>{t('顶级伪装模式（全维度指纹 / 时区语言定位 / OS 匹配）', 'Ultimate Stealth Mode (Full Fingerprint / Locale & Geo / OS Match)')}</span>
+                  </label>
+
+                  {browserSettings.ultimateStealthMode ? (
+                    <div className="kv-row" style={{ marginTop: 4 }}>
+                      <span>{t('OS 伪装策略', 'OS Persona')}</span>
+                      <select
+                        className="select"
+                        style={{ maxWidth: 195, height: 28, fontSize: 12 }}
+                        value={browserSettings.stealthOsProfile ?? 'auto'}
+                        onChange={(e) => {
+                          const osProfile = e.target.value as StealthOsProfile;
+                          void api
+                            .updateBrowserSettings({ stealthOsProfile: osProfile })
+                            .then(async () => {
+                              await onStateRefresh();
+                              if (reloadOnSwitch && activeTab && activeTab.url !== HOME_URL) {
+                                await api.reloadTab(activeTab.id).catch(() => {});
+                              }
+                              ui.notify(
+                                t('已更新伪装 OS 策略', 'Stealth OS persona updated'),
+                                'success',
+                              );
+                            })
+                            .catch((err) => ui.notify(errorMessage(err), 'error'));
+                        }}
+                      >
+                        <option value="auto">{t('自动 (代理用 Linux / 直连用本机)', 'Auto (Linux on Proxy / Host on Direct)')}</option>
+                        <option value="linux">Linux (Chrome 134)</option>
+                        <option value="win">Windows 10/11 (Chrome 134)</option>
+                        <option value="mac">macOS (Chrome 134)</option>
+                        <option value="host">{t('始终跟随本机系统', 'Always Match Host OS')}</option>
+                      </select>
+                    </div>
+                  ) : null}
+
+                  <label className="drawer-toggle">
+                    <input
+                      type="checkbox"
+                      disabled={!activeTab || Boolean(browserSettings.ultimateStealthMode)}
+                      checked={Boolean(browserSettings.ultimateStealthMode || activeTab?.fingerprintProtection)}
                       onChange={(e) => {
                         if (!activeTab) return;
                         const enabled = e.target.checked;
@@ -1076,7 +1140,10 @@ export default function BrowserWorkspace({
                           );
                       }}
                     />
-                    <span>{t('强防关联指纹保护（Canvas / WebGL / UA）', 'Strong anti-correlation fingerprint protection (Canvas / WebGL / UA)')}</span>
+                    <span>
+                      {t('强防关联指纹保护（Canvas / WebGL / UA）', 'Strong anti-correlation fingerprint protection (Canvas / WebGL / UA)')}
+                      {browserSettings.ultimateStealthMode ? t(' · 已由顶级伪装全局接管', ' · Managed by Ultimate Stealth') : ''}
+                    </span>
                   </label>
 
                   {activeTab ? (

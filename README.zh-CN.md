@@ -53,9 +53,10 @@
 
 ## 🚀 核心能力
 
-### 1. 多 IP 隔离 Chromium 工作台
+### 1. 多 IP 隔离 Chromium 工作台与「顶级伪装模式」
 - **每标签页独立 IP + 内核 `urltest` 热切**：每个标签页拥有独立的 Chromium `Session`（`persist:tab-*` 或无痕 `incognito-*`），各自绑定专属 `127.0.0.1:<localPort>` `sing-box` `mixed` 入口（`21001+`）；选定「按国家自动最快」时自动接入 `40001+` 原生 `urltest` 测速组实现无感秒切，Cookie 与身份完全隔离。
-- **防泄漏、指纹与回退警示**：默认禁用非代理 UDP（WebRTC 防真实 IP 泄露），目标节点不可用时自动保留连接回退直连并在日志给出警示，支持**随出口国家自动对齐语言与时区**及按标签开关 **Canvas / WebGL / UA / Platform 强防关联保护**。
+- **一键「顶级伪装模式」**：在浏览器顶部工具栏或路由抽屉一键开启：全自动对齐出口国家**时区、语言、`Accept-Language` 与地理位置（Geolocation）**，同步 HTTP 请求头与 JS **Client Hints（`Sec-CH-UA*` 与 `navigator.userAgentData`）**，内置 **OS 伪装策略**（`自动匹配` 在代理节点下自动使用桌面 Linux UA/WebGL 以消除 Whoer `Win10.0 / Linux` TCP p0f 扣分，直连恢复本机），彻底消除新建标签页首屏竞态，并提供 **`Function.prototype.toString` 伪装 + WebRTC + Canvas / WebGL / AudioContext / DOMRect / Battery / MediaDevices** 全维度防关联与防自动化检测加固。
+- **防泄漏、指纹与回退警示**：默认禁用非代理 UDP（WebRTC 防真实 IP 泄露），目标节点不可用时自动保留连接回退直连并在日志给出警示，支持随出口国家自动对齐语言与时区及单标签开关防关联保护。
 - **Edge / Chrome 体验、开机自启与双语设置**：无边框窗口（macOS 原生交通灯）、设置内一键切换简体中文 / English、支持**三端开机自启（含静默最小化）**、浅色/深色主题、左右分屏、书签、历史、下载管理、页内查找、缩放、截图与打印。
 - **标签页跨窗口拖拽**：向上下左右拉出标签栏即可拆成独立窗口，拖回另一窗口顶部标签栏自动无缝合并。
 

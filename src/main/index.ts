@@ -2454,6 +2454,14 @@ function registerIpcHandlers(): void {
     if (patch.subscriptionAutoRefreshMinutes !== undefined) {
       subAutoRefresher?.updateInterval(next.subscriptionAutoRefreshMinutes ?? 0);
     }
+    if (patch.ultimateStealthMode !== undefined) {
+      appendAppLog(
+        'info',
+        next.ultimateStealthMode
+          ? `已开启顶级伪装模式（OS 策略: ${next.stealthOsProfile ?? 'auto'}）`
+          : '已关闭顶级伪装模式'
+      );
+    }
     await Promise.all(
       [...windows.values()]
         .filter((ctx) => !ctx.win.isDestroyed())

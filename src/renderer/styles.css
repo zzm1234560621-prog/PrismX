@@ -341,8 +341,14 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   border-color: rgba(11, 87, 208, 0.28);
   color: var(--accent);
 }
+.tool-pill-btn.is-stealth {
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.36);
+  color: var(--green);
+}
 
-.tun-dot {
+.tun-dot,
+.stealth-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;

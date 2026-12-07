@@ -12,6 +12,7 @@ import type {
   HistoryItem,
   InstalledExtension,
   ProxyNode,
+  StealthOsProfile,
   Subscription,
   TunSettings,
 } from '../../shared/types';
@@ -141,6 +142,8 @@ export function createDefaultBrowserSettings(): BrowserSettings {
     alignLocaleWithExit: false,
     subscriptionAutoRefreshMinutes: 0,
     fingerprintProtectionByDefault: false,
+    ultimateStealthMode: false,
+    stealthOsProfile: 'auto',
     uiLanguage: 'zh-CN',
     autoLaunch: false,
     autoLaunchMinimized: false,
@@ -305,6 +308,19 @@ function sanitizeBrowserSettings(value: unknown): BrowserSettings {
     typeof value['fingerprintProtectionByDefault'] === 'boolean'
       ? value['fingerprintProtectionByDefault']
       : defaults.fingerprintProtectionByDefault;
+  const ultimateStealthMode =
+    typeof value['ultimateStealthMode'] === 'boolean'
+      ? value['ultimateStealthMode']
+      : defaults.ultimateStealthMode;
+  const rawStealthOs = value['stealthOsProfile'];
+  const stealthOsProfile: StealthOsProfile =
+    rawStealthOs === 'auto' ||
+    rawStealthOs === 'host' ||
+    rawStealthOs === 'linux' ||
+    rawStealthOs === 'win' ||
+    rawStealthOs === 'mac'
+      ? rawStealthOs
+      : (defaults.stealthOsProfile ?? 'auto');
   const uiLanguage =
     value['uiLanguage'] === 'en-US' || value['uiLanguage'] === 'zh-CN'
       ? value['uiLanguage']
@@ -321,6 +337,8 @@ function sanitizeBrowserSettings(value: unknown): BrowserSettings {
     alignLocaleWithExit,
     subscriptionAutoRefreshMinutes,
     fingerprintProtectionByDefault,
+    ultimateStealthMode,
+    stealthOsProfile,
     uiLanguage,
     autoLaunch,
     autoLaunchMinimized,
