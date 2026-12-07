@@ -2821,6 +2821,16 @@ async function createBrowserWindow(options?: {
     safeSend(win, 'events:windowMaximized', false);
   });
 
+  let historyBroadcastTimer: NodeJS.Timeout | null = null;
+  const scheduleHistoryBroadcast = () => {
+    if (historyBroadcastTimer) clearTimeout(historyBroadcastTimer);
+    historyBroadcastTimer = setTimeout(() => {
+      historyBroadcastTimer = null;
+      broadcastState();
+    }, 600);
+    historyBroadcastTimer.unref?.();
+  };
+
   const tm = new TabManager(win, () => store.getNodes(), {
     getBrowserSettings: () => store.getBrowserSettings(),
     onProxyFallbackWarning: (requestedTargetId) => {
@@ -2845,14 +2855,18 @@ async function createBrowserWindow(options?: {
       broadcastDownloads();
     },
     onHistoryVisit: ({ url, title, nodeId }) => {
-      store.addHistoryEntry({
-        id: `hist_${crypto.randomBytes(5).toString('hex')}`,
-        url,
-        title,
-        nodeId,
-        visitedAt: Date.now(),
-      });
-      broadcastState();
+      store.addHistoryEntry(
+        {
+          id: `hist_${crypto.randomBytes(5).toString('hex')}`,
+          url,
+          title,
+          nodeId,
+          visitedAt: Date.now(),
+        },
+        false,
+      );
+      store.schedulePersist(2000);
+      scheduleHistoryBroadcast();
     },
     onSessionCreated: async (ses) => {
       if (!extensionManager) return;

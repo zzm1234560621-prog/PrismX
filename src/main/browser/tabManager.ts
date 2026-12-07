@@ -209,6 +209,7 @@ export class TabManager {
     const nodeId = options.nodeId?.trim() || DIRECT_NODE_ID;
     const url = normalizeUrl(options.url ?? '', this.callbacks.getBrowserSettings?.());
     const ses = session.fromPartition(partition);
+    const customPartition = Boolean(options.partition?.trim());
     const browserSettings = this.callbacks.getBrowserSettings?.();
     const fingerprintProtection =
       options.fingerprintProtection ??
@@ -216,13 +217,17 @@ export class TabManager {
 
     this.bindDownloadsForSession(ses);
     this.bindLocaleHeadersForSession(ses);
-    await this.callbacks.onSessionCreated?.(ses);
+    void Promise.resolve(this.callbacks.onSessionCreated?.(ses)).catch((err) => {
+      console.warn('[TabManager] background extension sync failed:', err);
+    });
 
     let appliedPort: number | null = null;
-    try {
-      appliedPort = await this.applyProxyToSession(ses, nodeId);
-    } catch (err) {
-      console.warn('[TabManager] failed to apply proxy for new tab:', err);
+    if (nodeId !== DIRECT_NODE_ID || customPartition) {
+      try {
+        appliedPort = await this.applyProxyToSession(ses, nodeId);
+      } catch (err) {
+        console.warn('[TabManager] failed to apply proxy for new tab:', err);
+      }
     }
 
     const view = new WebContentsView({
@@ -261,7 +266,6 @@ export class TabManager {
     tab.disposeListeners = this.wireTabEvents(tab);
 
     view.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
-    await this.applyLocaleEmulation(tab);
 
     // Give every WebContentsView logical viewport bounds immediately so background
     // or parallel multi-IP tabs never stay at 0x0 before their first attachment.
@@ -280,7 +284,12 @@ export class TabManager {
     this.emitTabs();
 
     if (url !== HOME_URL) {
-      await this.loadInTab(tab, url);
+      void (async () => {
+        await this.applyLocaleEmulation(tab);
+        await this.loadInTab(tab, url);
+      })();
+    } else {
+      void this.applyLocaleEmulation(tab);
     }
 
     return { ...state };
@@ -373,7 +382,7 @@ export class TabManager {
     this.syncViewAttachment();
     this.emitTabs();
 
-    await this.loadInTab(tab, target);
+    void this.loadInTab(tab, target);
   }
 
   goBack(tabId: string): void {
@@ -1089,29 +1098,25 @@ export class TabManager {
     tab.activeFingerprint = fp;
     const localeProfile = this.resolveTabLocale(tab.state.nodeId, Boolean(fp));
 
+    if (
+      !fp &&
+      !localeProfile &&
+      !wc.debugger.isAttached() &&
+      !tab.fingerprintScriptId &&
+      !tab.userAgentOverridden
+    ) {
+      return;
+    }
+
     try {
       if (fp) {
         if (!wc.debugger.isAttached()) {
           wc.debugger.attach('1.3');
         }
-        await this.sendCdpCommand(wc, 'Page.enable');
 
-        if (tab.fingerprintScriptId) {
-          const previousId = tab.fingerprintScriptId;
-          tab.fingerprintScriptId = undefined;
-          tab.fingerprintScriptRegistered = false;
-          await this.sendCdpCommand(wc, 'Page.removeScriptToEvaluateOnNewDocument', {
-            identifier: previousId,
-          });
-        }
-
-        const scriptRes = await this.sendCdpCommand(wc, 'Page.addScriptToEvaluateOnNewDocument', {
-          source: buildFingerprintInjectionScript(fp),
-        });
-        const scriptResult = scriptRes.value as { identifier?: string } | undefined;
-        tab.fingerprintScriptId =
-          typeof scriptResult?.identifier === 'string' ? scriptResult.identifier : undefined;
-        tab.fingerprintScriptRegistered = Boolean(tab.fingerprintScriptId);
+        const previousScriptId = tab.fingerprintScriptId;
+        tab.fingerprintScriptId = undefined;
+        tab.fingerprintScriptRegistered = false;
 
         if (!tab.defaultUserAgent) {
           tab.defaultUserAgent = wc.getUserAgent() || undefined;
@@ -1133,7 +1138,16 @@ export class TabManager {
           wow64: fp.userAgentMetadata.wow64,
         };
 
-        await Promise.all([
+        const [, , scriptRes] = await Promise.all([
+          this.sendCdpCommand(wc, 'Page.enable'),
+          previousScriptId
+            ? this.sendCdpCommand(wc, 'Page.removeScriptToEvaluateOnNewDocument', {
+                identifier: previousScriptId,
+              })
+            : Promise.resolve(),
+          this.sendCdpCommand(wc, 'Page.addScriptToEvaluateOnNewDocument', {
+            source: buildFingerprintInjectionScript(fp),
+          }),
           (async () => {
             const uaRes = await this.sendCdpCommand(wc, 'Emulation.setUserAgentOverride', {
               userAgent: fp.userAgent,
@@ -1167,6 +1181,11 @@ export class TabManager {
               })
             : this.sendCdpCommand(wc, 'Emulation.clearGeolocationOverride'),
         ]);
+
+        const scriptResult = scriptRes.value as { identifier?: string } | undefined;
+        tab.fingerprintScriptId =
+          typeof scriptResult?.identifier === 'string' ? scriptResult.identifier : undefined;
+        tab.fingerprintScriptRegistered = Boolean(tab.fingerprintScriptId);
         return;
       }
 
@@ -1269,11 +1288,12 @@ export class TabManager {
     const wc = tab.view.webContents;
     if (wc.isDestroyed()) return () => {};
 
-    wc.setWindowOpenHandler(({ url: popupUrl }) => {
+    wc.setWindowOpenHandler(({ url: popupUrl, disposition }) => {
       void this.createTab({
         url: popupUrl,
         nodeId: tab.state.nodeId,
         incognito: Boolean(tab.state.incognito),
+        background: disposition === 'background-tab',
         fingerprintProtection: tab.state.fingerprintProtection,
       });
       return { action: 'deny' };

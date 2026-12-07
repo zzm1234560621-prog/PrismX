@@ -294,6 +294,13 @@ export default function App() {
     };
   }, [notify]);
 
+  // Keep the active tab visible inside the horizontally scrolled strip.
+  useEffect(() => {
+    tabsScrollRef.current
+      ?.querySelector('.edge-tab.is-active')
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [activeTabId, tabs.length]);
+
   const overlayOpen = overlays.length > 0;
   useEffect(() => {
     if (!hasApi()) return;
@@ -398,31 +405,32 @@ export default function App() {
           ...(incognito ? { incognito: true } : {}),
         });
         setView('browser');
-        await refreshTabs();
       } catch (err) {
         notify(t(`新建标签页失败：${errorMessage(err)}`, `Failed to create tab: ${errorMessage(err)}`), 'error');
       }
     },
-    [notify, refreshTabs, t],
+    [notify, t],
   );
 
   const closeTab = useCallback(
     async (tabId: string) => {
       await api.closeTab(tabId);
-      await refreshTabs();
     },
-    [refreshTabs],
+    [],
   );
 
   const activateTab = useCallback(
     async (tabId: string) => {
       setView('browser');
-      if (tabId !== activeTabId) {
-        await api.activateTab(tabId);
-        await refreshTabs();
+      // Optimistically flip the active tab so the strip repaints on the same frame;
+      // the main process pushes `events:tabsUpdated` right after the IPC call.
+      setActiveTabId(tabId);
+      if (tabId === splitTabId) {
+        setSplitTabId(null);
       }
+      void api.activateTab(tabId);
     },
-    [activeTabId, refreshTabs],
+    [splitTabId],
   );
 
   const navigate = useCallback(
@@ -432,13 +440,11 @@ export default function App() {
       setView('browser');
       if (!activeTab) {
         await api.createTab({ url: target });
-        await refreshTabs();
         return;
       }
       await api.navigateTab(activeTab.id, target);
-      await refreshTabs();
     },
-    [activeTab, refreshTabs],
+    [activeTab],
   );
 
   const goHome = useCallback(async () => {
@@ -889,85 +895,93 @@ export default function App() {
 
         {/* Edge / Chrome Row 1: Tab Strip + Native Window Controls */}
         <header className="edge-tabstrip">
-          <div ref={tabsScrollRef} className="edge-tabs-scroll" role="tablist" aria-label={t('标签页', 'Tabs')}>
-            {tabs.map((tab, tabIdx) => {
-              const isCur = view === 'browser' && tab.id === activeTab?.id;
-              const isDragging = dragUi?.tabId === tab.id;
-              const isDetaching = isDragging && dragUi?.detaching;
-              const isAiControlled = agentStatus?.activeAgentTabId === tab.id;
-              const cCode = extractCountryCode(tab.nodeId);
-              const badgeLabel =
-                tab.nodeId === DIRECT_NODE_ID
-                  ? t('直连', 'Direct')
-                  : cCode
-                    ? `${getCountryInfoByCode(cCode).code} ${countryName(cCode, getCountryInfoByCode(cCode).name)}`
-                    : truncate(resolveTargetNode(nodes, tab.nodeId)?.name ?? t('失效', 'Missing'), 7);
-              const accent = nodeAccent(tab.nodeId);
-              const defaultTabTitle = tab.url === HOME_URL
-                ? tab.incognito
-                  ? t('无痕新标签页', 'Private New Tab')
-                  : t('新标签页', 'New Tab')
-                : tab.title || t('新标签页', 'New Tab');
+          <div className="edge-tabs-bar">
+            <div ref={tabsScrollRef} className="edge-tabs-scroll" role="tablist" aria-label={t('标签页', 'Tabs')}>
+              {tabs.map((tab, tabIdx) => {
+                const isCur = view === 'browser' && tab.id === activeTab?.id;
+                const isDragging = dragUi?.tabId === tab.id;
+                const isDetaching = isDragging && dragUi?.detaching;
+                const isAiControlled = agentStatus?.activeAgentTabId === tab.id;
+                const cCode = extractCountryCode(tab.nodeId);
+                const badgeLabel =
+                  tab.nodeId === DIRECT_NODE_ID
+                    ? t('直连', 'Direct')
+                    : cCode
+                      ? `${getCountryInfoByCode(cCode).code} ${countryName(cCode, getCountryInfoByCode(cCode).name)}`
+                      : truncate(resolveTargetNode(nodes, tab.nodeId)?.name ?? t('失效', 'Missing'), 7);
+                const accent = nodeAccent(tab.nodeId);
+                const defaultTabTitle = tab.url === HOME_URL
+                  ? tab.incognito
+                    ? t('无痕新标签页', 'Private New Tab')
+                    : t('新标签页', 'New Tab')
+                  : tab.title || t('新标签页', 'New Tab');
 
-              return (
-                <div
-                  key={tab.id}
-                  data-tab-index={tabIdx}
-                  role="tab"
-                  aria-selected={isCur}
-                  tabIndex={0}
-                  className={`edge-tab${isCur ? ' is-active' : ''}${isDragging ? ' is-dragging' : ''}${isDetaching ? ' is-detaching' : ''}`}
-                  onPointerDown={(e) => onTabPointerDown(e, tab, tabIdx, badgeLabel)}
-                  onClick={() => {
-                    if (dragMovedRef.current) return;
-                    void activateTab(tab.id);
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    void api.showTabContextMenu(tab.id);
-                  }}
-                  onAuxClick={(e) => {
-                    if (e.button === 1) {
-                      e.preventDefault();
-                      void closeTab(tab.id);
-                    }
-                  }}
-                  title={tab.incognito ? `[${t('隐私模式', 'Private')}] ${defaultTabTitle}` : defaultTabTitle}
-                >
-                  <TabFavicon tab={tab} />
-                  <span className="edge-tab-title">
-                    {tab.incognito ? t('隐私 · ', 'Private · ') : ''}
-                    {defaultTabTitle}
-                  </span>
-                  {isAiControlled ? (
-                    <span className="tab-ai-badge" title={t('AI Agent 最近操作过此标签页', 'Recently controlled by AI Agent')}>
-                      AI
-                    </span>
-                  ) : null}
-                  <span
-                    className="tab-route-badge"
-                    style={
-                      tab.nodeId !== DIRECT_NODE_ID
-                        ? { borderColor: accent.border, color: accent.color, background: accent.background }
-                        : undefined
-                    }
-                  >
-                    {badgeLabel}
-                  </span>
-                  <button
-                    type="button"
-                    className="tab-close"
-                    aria-label={t('关闭标签页', 'Close tab')}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void closeTab(tab.id);
+                return (
+                  <div
+                    key={tab.id}
+                    data-tab-index={tabIdx}
+                    role="tab"
+                    aria-selected={isCur}
+                    tabIndex={0}
+                    className={`edge-tab${isCur ? ' is-active' : ''}${isDragging ? ' is-dragging' : ''}${isDetaching ? ' is-detaching' : ''}${tab.nodeId !== DIRECT_NODE_ID ? ' is-proxied' : ' is-direct'}`}
+                    onPointerDown={(e) => onTabPointerDown(e, tab, tabIdx, badgeLabel)}
+                    onClick={() => {
+                      if (dragMovedRef.current) return;
+                      void activateTab(tab.id);
                     }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      void api.showTabContextMenu(tab.id);
+                    }}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        void closeTab(tab.id);
+                      }
+                    }}
+                    title={tab.incognito ? `[${t('隐私模式', 'Private')}] ${defaultTabTitle}` : defaultTabTitle}
                   >
-                    <CloseIcon size={11} />
-                  </button>
-                </div>
-              );
-            })}
+                    <div className="edge-tab-inner">
+                      <TabFavicon tab={tab} />
+                      <span className="edge-tab-title">
+                        {tab.incognito ? t('隐私 · ', 'Private · ') : ''}
+                        {defaultTabTitle}
+                      </span>
+                      {isAiControlled ? (
+                        <span className="tab-ai-badge" title={t('AI Agent 最近操作过此标签页', 'Recently controlled by AI Agent')}>
+                          AI
+                        </span>
+                      ) : null}
+                      <span
+                        className="tab-route-dot"
+                        style={tab.nodeId !== DIRECT_NODE_ID ? { background: accent.color } : undefined}
+                      />
+                      <span
+                        className="tab-route-badge"
+                        style={
+                          tab.nodeId !== DIRECT_NODE_ID
+                            ? { borderColor: accent.border, color: accent.color, background: accent.background }
+                            : undefined
+                        }
+                      >
+                        {badgeLabel}
+                      </span>
+                      <button
+                        type="button"
+                        className="tab-close"
+                        aria-label={t('关闭标签页', 'Close tab')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void closeTab(tab.id);
+                        }}
+                      >
+                        <CloseIcon size={11} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
 
             <button
               type="button"

@@ -182,7 +182,10 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
-          - **Instant Ultimate Stealth Mode + CDP Fixes (v1.4.1 + v1.4.0) / 秒开「顶级伪装模式」与 CDP 对齐修复（v1.4.1）**:
+          - **Instant Navigation + Chrome-Style Shrinking Tabs (v1.4.2)**:
+            - **Zero-Block Link & Tab Switching**: \`createTab()\` and \`navigate()\` emit tab state & attach viewports immediately without waiting for page load, extension sync, or redundant \`direct\` proxy setup; background tabs (\`Ctrl+Click\`) open silently without stealing focus; CDP commands pipeline in a single batch and navigation history writes asynchronously.
+            - **Chrome-Style Auto-Shrinking Tab Strip**: Tabs shrink smoothly (\`flex: 0 1 216px\`, \`min-width: 40px\`) with CSS \`@container\` progressive compaction (dot route indicator, hover-only close buttons on narrow inactive tabs, and permanently pinned \`+\` button).
+          - **Instant Ultimate Stealth Mode + CDP Fixes (v1.4.0 – v1.4.1) / 秒开「顶级伪装模式」与 CDP 对齐修复**:
             - **Zero-Freeze Toggle**: Memoized \`safeStorage\`/DPAPI encrypted secret caching in \`StateStore\` eliminates synchronous 2–5s freezes on settings toggles, paired with optimistic instant toolbar feedback and non-blocking state broadcasts.
             - **Real City Timezone & Coordinates**: Exit IP lookup now captures real \`exitTimezone\`, \`exitLat\`, and \`exitLon\` so multi-timezone countries (e.g., US New York vs Los Angeles) match the node's exact city, plus aligned \`navigator.languages\` ordering.
             - **CDP Emulation Order & Cache-Free Reload**: Calls \`wc.setUserAgent()\` before CDP \`Emulation.setUserAgentOverride\` (preserving \`userAgentMetadata\`), isolates CDP commands with timeouts and \`setLocaleOverride\` reset guards, and reloads active tabs ignoring cache.
