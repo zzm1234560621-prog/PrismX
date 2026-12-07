@@ -24,7 +24,7 @@ import { Modal } from './components/Modal';
 import SettingsView from './components/SettingsView';
 import type { SettingsTab } from './components/SettingsView';
 import { api, DIRECT_NODE_ID, HOME_TITLE, HOME_URL, hasApi } from './lib/api';
-import { errorMessage, formatLatency, nodeAccent, truncate } from './lib/format';
+import { errorMessage, formatBytes, formatLatency, nodeAccent, truncate } from './lib/format';
 import { useI18n } from './lib/i18n';
 import {
   AlertIcon,
@@ -33,6 +33,7 @@ import {
   BotIcon,
   CloseIcon,
   CodeIcon,
+  DownloadIcon,
   GlobeIcon,
   HomeIcon,
   LockIcon,
@@ -131,6 +132,7 @@ export default function App() {
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const tabsScrollRef = useRef<HTMLDivElement | null>(null);
   const requestedIpSet = useRef(new Set<string>());
+  const prevDownloadStateRef = useRef(new Map<string, DownloadItem['state']>());
   const dragRef = useRef<{
     tabId: string;
     index: number;
@@ -255,7 +257,33 @@ export default function App() {
     const offDropHighlight = api.onTabDropHighlight((highlighted) => {
       setDropHighlight(highlighted);
     });
-    const offDownloads = api.onDownloadsUpdated((items) => setDownloads(items));
+    const offDownloads = api.onDownloadsUpdated((items) => {
+      const prevMap = prevDownloadStateRef.current;
+      for (const item of items) {
+        const prev = prevMap.get(item.id);
+        if (!prev && item.state === 'progressing') {
+          notify(
+            t(
+              `开始下载：${truncate(item.filename, 28)}（完成后自动保存）`,
+              `Downloading: ${truncate(item.filename, 28)}`,
+            ),
+            'info',
+          );
+        } else if (prev === 'progressing' && item.state === 'completed') {
+          notify(
+            t(`下载完成：${truncate(item.filename, 28)}`, `Download complete: ${truncate(item.filename, 28)}`),
+            'success',
+          );
+        } else if (prev === 'progressing' && item.state === 'interrupted') {
+          notify(
+            t(`下载中断：${truncate(item.filename, 28)}`, `Download interrupted: ${truncate(item.filename, 28)}`),
+            'error',
+          );
+        }
+        prevMap.set(item.id, item.state);
+      }
+      setDownloads(items);
+    });
     const offFind = api.onFindResult((res) => setFindResult(res));
     const offMax = api.onWindowMaximized((max) => setIsMaximized(max));
     const offSubRefreshed = api.onSubscriptionRefreshed?.((notice) => {
@@ -337,6 +365,10 @@ export default function App() {
   const enabledQuickExtensions = useMemo(
     () => extensions.filter((ext) => ext.enabled && ext.chromeId).slice(0, 5),
     [extensions],
+  );
+  const activeDownloads = useMemo(
+    () => downloads.filter((d) => d.state === 'progressing'),
+    [downloads],
   );
   const countryGroups = useMemo(() => groupNodesByCountry(nodes), [nodes]);
 
@@ -942,41 +974,43 @@ export default function App() {
                     title={tab.incognito ? `[${t('隐私模式', 'Private')}] ${defaultTabTitle}` : defaultTabTitle}
                   >
                     <div className="edge-tab-inner">
-                      <TabFavicon tab={tab} />
-                      <span className="edge-tab-title">
-                        {tab.incognito ? t('隐私 · ', 'Private · ') : ''}
-                        {defaultTabTitle}
-                      </span>
-                      {isAiControlled ? (
-                        <span className="tab-ai-badge" title={t('AI Agent 最近操作过此标签页', 'Recently controlled by AI Agent')}>
-                          AI
+                      <div className="edge-tab-content">
+                        <TabFavicon tab={tab} />
+                        <span className="edge-tab-title">
+                          {tab.incognito ? t('隐私 · ', 'Private · ') : ''}
+                          {defaultTabTitle}
                         </span>
-                      ) : null}
-                      <span
-                        className="tab-route-dot"
-                        style={tab.nodeId !== DIRECT_NODE_ID ? { background: accent.color } : undefined}
-                      />
-                      <span
-                        className="tab-route-badge"
-                        style={
-                          tab.nodeId !== DIRECT_NODE_ID
-                            ? { borderColor: accent.border, color: accent.color, background: accent.background }
-                            : undefined
-                        }
-                      >
-                        {badgeLabel}
-                      </span>
-                      <button
-                        type="button"
-                        className="tab-close"
-                        aria-label={t('关闭标签页', 'Close tab')}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void closeTab(tab.id);
-                        }}
-                      >
-                        <CloseIcon size={11} />
-                      </button>
+                        {isAiControlled ? (
+                          <span className="tab-ai-badge" title={t('AI Agent 最近操作过此标签页', 'Recently controlled by AI Agent')}>
+                            AI
+                          </span>
+                        ) : null}
+                        <span
+                          className="tab-route-dot"
+                          style={tab.nodeId !== DIRECT_NODE_ID ? { background: accent.color } : undefined}
+                        />
+                        <span
+                          className="tab-route-badge"
+                          style={
+                            tab.nodeId !== DIRECT_NODE_ID
+                              ? { borderColor: accent.border, color: accent.color, background: accent.background }
+                              : undefined
+                          }
+                        >
+                          {badgeLabel}
+                        </span>
+                        <button
+                          type="button"
+                          className="tab-close"
+                          aria-label={t('关闭标签页', 'Close tab')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void closeTab(tab.id);
+                          }}
+                        >
+                          <CloseIcon size={11} />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -1229,6 +1263,25 @@ export default function App() {
                 <span>{t('软件分流', 'App Routing')}</span>
                 {core.tunRunning ? <span className="tun-dot" /> : null}
               </button>
+
+              {activeDownloads.length > 0 || (view === 'browser' && rightPanel === 'downloads') ? (
+                <button
+                  type="button"
+                  data-nav="downloads"
+                  className={`tool-pill-btn${activeDownloads.length > 0 || (view === 'browser' && rightPanel === 'downloads') ? ' is-active' : ''}`}
+                  title={t('查看下载进度与文件', 'View downloads')}
+                  onClick={() => togglePanel('downloads')}
+                >
+                  <DownloadIcon size={14} />
+                  <span>
+                    {activeDownloads.length > 0
+                      ? activeDownloads[0].totalBytes > 0
+                        ? `${Math.min(99, Math.round((activeDownloads[0].receivedBytes / activeDownloads[0].totalBytes) * 100))}%`
+                        : formatBytes(activeDownloads[0].receivedBytes)
+                      : t('下载', 'Downloads')}
+                  </span>
+                </button>
+              ) : null}
 
               <button
                 type="button"

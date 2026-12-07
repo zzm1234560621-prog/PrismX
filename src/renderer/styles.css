@@ -151,8 +151,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .edge-tab {
   -webkit-app-region: no-drag;
-  container-type: inline-size;
   height: 32px;
+  width: 216px;
   flex: 0 1 216px;
   min-width: 40px;
   max-width: 224px;
@@ -166,6 +166,13 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 .edge-tab-inner {
+  container-type: inline-size;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+}
+
+.edge-tab-content {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -251,12 +258,12 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 @container (max-width: 112px) {
-  .edge-tab-inner { padding: 0 6px; gap: 5px; }
+  .edge-tab-content { padding: 0 6px; gap: 5px; }
   .edge-tab:not(.is-active):not(:hover) .tab-close { display: none; }
 }
 
 @container (max-width: 58px) {
-  .edge-tab:not(.is-active):not(:hover) .edge-tab-inner {
+  .edge-tab:not(.is-active):not(:hover) .edge-tab-content {
     justify-content: center;
     padding: 0 4px;
   }

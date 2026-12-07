@@ -2167,8 +2167,11 @@ function registerIpcHandlers(): void {
   ipcMain.handle('downloads:get', () => downloadsList);
   ipcMain.handle('downloads:open', async (_event, id: string) => {
     const found = downloadsList.find((d) => d.id === id);
-    if (found?.savePath && fs.existsSync(found.savePath)) {
-      await shell.openPath(found.savePath);
+    if (found?.state === 'completed' && found.savePath && fs.existsSync(found.savePath)) {
+      const errMsg = await shell.openPath(found.savePath);
+      if (errMsg) {
+        throw new Error(errMsg);
+      }
     }
   });
   ipcMain.handle('downloads:show', (_event, id: string) => {

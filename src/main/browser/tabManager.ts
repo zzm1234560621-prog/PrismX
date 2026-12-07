@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
-import { session, WebContentsView } from 'electron';
+import { app, session, WebContentsView } from 'electron';
 import type { BrowserWindow, NativeImage, NavigationHistory, Session, WebContents } from 'electron';
 import type {
   BrowserSettings,
@@ -19,6 +20,7 @@ import {
   deriveFingerprintProfile,
   type TabFingerprintProfile,
 } from '../../shared/fingerprintProfile';
+import { allocateUniqueFilePath, sanitizeDownloadFilename } from '../../shared/downloadFilename';
 import { buildSearchUrl } from '../../shared/searchEngines';
 
 export const HOME_URL = 'about:home';
@@ -1255,31 +1257,106 @@ export class TabManager {
     ses.on('will-download', (_event, item) => {
       const id = `dl_${crypto.randomBytes(5).toString('hex')}`;
       const startedAt = Date.now();
-      const emitItem = (state: DownloadItem['state']) => {
+      const downloadsDir = app.getPath('downloads');
+      try {
+        fs.mkdirSync(downloadsDir, { recursive: true });
+      } catch {}
+
+      const safeFilename = sanitizeDownloadFilename(item.getFilename() || 'download');
+      const finalTargetPath = allocateUniqueFilePath(downloadsDir, safeFilename, (p) =>
+        fs.existsSync(p),
+      );
+      let tempPath = `${finalTargetPath}.crdownload`;
+      try {
+        item.setSavePath(tempPath);
+      } catch (err) {
+        console.warn('[TabManager] failed to set .crdownload save path:', err);
+        tempPath = item.getSavePath() || finalTargetPath;
+      }
+
+      const emitItem = (
+        state: DownloadItem['state'],
+        overrides?: Partial<
+          Pick<DownloadItem, 'filename' | 'savePath' | 'receivedBytes' | 'totalBytes'>
+        >,
+      ) => {
         this.callbacks.onDownloadUpdate?.({
           id,
-          filename: item.getFilename() || path.basename(item.getSavePath() || 'download'),
+          filename: overrides?.filename ?? path.basename(finalTargetPath),
           url: item.getURL(),
-          savePath: item.getSavePath() || '',
-          receivedBytes: item.getReceivedBytes(),
-          totalBytes: item.getTotalBytes(),
+          savePath: overrides?.savePath ?? '',
+          receivedBytes: overrides?.receivedBytes ?? item.getReceivedBytes(),
+          totalBytes: overrides?.totalBytes ?? item.getTotalBytes(),
           state,
           startedAt,
         });
       };
 
       emitItem('progressing');
+      let lastUpdateEmitAt = startedAt;
+      let lastState: string = 'progressing';
+
       item.on('updated', (_e, dlState) => {
-        emitItem(dlState === 'interrupted' ? 'interrupted' : 'progressing');
+        const mappedState: DownloadItem['state'] =
+          dlState === 'interrupted' ? 'interrupted' : 'progressing';
+        const now = Date.now();
+        if (mappedState !== lastState || now - lastUpdateEmitAt >= 200) {
+          lastUpdateEmitAt = now;
+          lastState = mappedState;
+          emitItem(mappedState);
+        }
       });
+
       item.once('done', (_e, dlState) => {
-        emitItem(
-          dlState === 'completed'
-            ? 'completed'
-            : dlState === 'cancelled'
-              ? 'cancelled'
-              : 'interrupted',
-        );
+        if (dlState === 'completed') {
+          let resolvedFinal = finalTargetPath;
+          const actualTempPath = item.getSavePath() || tempPath;
+          try {
+            if (actualTempPath && actualTempPath !== resolvedFinal) {
+              if (fs.existsSync(resolvedFinal)) {
+                resolvedFinal = allocateUniqueFilePath(
+                  downloadsDir,
+                  path.basename(finalTargetPath),
+                  (p) => fs.existsSync(p),
+                );
+              }
+              try {
+                fs.renameSync(actualTempPath, resolvedFinal);
+              } catch {
+                fs.copyFileSync(actualTempPath, resolvedFinal);
+                fs.rmSync(actualTempPath, { force: true });
+              }
+            }
+          } catch (err) {
+            console.warn('[TabManager] failed to finalize download file:', err);
+            resolvedFinal = actualTempPath;
+          }
+
+          let finalBytes = item.getReceivedBytes();
+          try {
+            if (resolvedFinal && fs.existsSync(resolvedFinal)) {
+              finalBytes = fs.statSync(resolvedFinal).size;
+            }
+          } catch {}
+
+          emitItem('completed', {
+            filename: path.basename(resolvedFinal),
+            savePath: resolvedFinal,
+            receivedBytes: finalBytes,
+            totalBytes: Math.max(finalBytes, item.getTotalBytes()),
+          });
+          return;
+        }
+
+        const actualTempPath = item.getSavePath() || tempPath;
+        if (actualTempPath) {
+          try {
+            if (fs.existsSync(actualTempPath)) {
+              fs.rmSync(actualTempPath, { force: true });
+            }
+          } catch {}
+        }
+        emitItem(dlState === 'cancelled' ? 'cancelled' : 'interrupted', { savePath: '' });
       });
     });
   }

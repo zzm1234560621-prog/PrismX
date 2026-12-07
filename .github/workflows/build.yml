@@ -182,6 +182,9 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **Tab Width & Chrome-Grade Downloads Fix (v1.4.3)**:
+            - **Full-Width Few Tabs + Smooth Compression**: Moved \`container-type: inline-size\` onto \`.edge-tab-inner\` so 1–5 open tabs stay full \`216px\` width instead of collapsing to \`40px\`, while gracefully shrinking when many tabs fill the strip.
+            - **Atomic \`.crdownload\` Downloads + Length Safety + Toolbar Progress**: Downloads now stage into \`<file>.crdownload\` and atomically rename on completion (so partial/locked files never appear as broken PDFs), sanitize/bound filenames under Windows \`MAX_PATH\`, and show live progress in a toolbar pill and toasts.
           - **Instant Navigation + Chrome-Style Shrinking Tabs (v1.4.2)**:
             - **Zero-Block Link & Tab Switching**: \`createTab()\` and \`navigate()\` emit tab state & attach viewports immediately without waiting for page load, extension sync, or redundant \`direct\` proxy setup; background tabs (\`Ctrl+Click\`) open silently without stealing focus; CDP commands pipeline in a single batch and navigation history writes asynchronously.
             - **Chrome-Style Auto-Shrinking Tab Strip**: Tabs shrink smoothly (\`flex: 0 1 216px\`, \`min-width: 40px\`) with CSS \`@container\` progressive compaction (dot route indicator, hover-only close buttons on narrow inactive tabs, and permanently pinned \`+\` button).

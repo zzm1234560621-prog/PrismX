@@ -2365,14 +2365,19 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
                           <span className="panel-list-title">{truncate(d.filename, 26)}</span>
                           <span className="panel-list-sub">
                             {d.state === 'progressing'
-                              ? t(
-                                  `下载中 ${d.totalBytes > 0 ? Math.round((d.receivedBytes / d.totalBytes) * 100) : 0}%`,
-                                  `Downloading ${d.totalBytes > 0 ? Math.round((d.receivedBytes / d.totalBytes) * 100) : 0}%`,
-                                )
+                              ? d.totalBytes > 0
+                                ? t(
+                                    `下载中 ${Math.round((d.receivedBytes / d.totalBytes) * 100)}% (${formatBytes(d.receivedBytes)} / ${formatBytes(d.totalBytes)})`,
+                                    `Downloading ${Math.round((d.receivedBytes / d.totalBytes) * 100)}% (${formatBytes(d.receivedBytes)} / ${formatBytes(d.totalBytes)})`,
+                                  )
+                                : t(
+                                    `下载中 (${formatBytes(d.receivedBytes)})`,
+                                    `Downloading (${formatBytes(d.receivedBytes)})`,
+                                  )
                               : d.state === 'completed'
                                 ? t(
-                                    `已完成 (${Math.max(1, Math.round(d.totalBytes / 1024))} KB)`,
-                                    `Completed (${Math.max(1, Math.round(d.totalBytes / 1024))} KB)`,
+                                    `已完成 (${formatBytes(d.totalBytes)})`,
+                                    `Completed (${formatBytes(d.totalBytes)})`,
                                   )
                                 : t('已取消 / 失败', 'Canceled / failed')}
                           </span>

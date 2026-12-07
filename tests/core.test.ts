@@ -51,6 +51,8 @@ import { SubscriptionAutoRefresher, computeSubscriptionNodeDiff } from '../src/m
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { AUTOSTART_MINIMIZED_FLAG, applyLinuxAutostart, buildLinuxAutostartDesktopEntry, isLaunchedMinimized, resolveAutoLaunchExec } from '../src/main/system/autoLaunch.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
+import { allocateUniqueFilePath, sanitizeDownloadFilename } from '../src/shared/downloadFilename.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
 import type { AppRouteRule, ProxyNode, ProxyProtocol, TunSettings } from '../src/shared/types.ts';
 
 // ---------------------------------------------------------------------------
@@ -3370,6 +3372,27 @@ describe('Clash API traffic, subscription refresher, rule codec & fingerprint pr
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('sanitizeDownloadFilename & allocateUniqueFilePath bound filename length, preserve extensions, and skip .crdownload collisions', () => {
+    const longPdf =
+      'Western Civilization_ Volume II_ Since 1500 (MindTap Course - Jackson J_ Spielvogel - 11, 2020 - Wadsworth; Cengage Learning - 9780357362990 - 9a5828754bd6ccd73e348ae7a0bdc84d - Anna’s Archive-500-1080.pdf';
+    const sanitized = sanitizeDownloadFilename(longPdf, 120);
+    assert.ok(sanitized.length <= 120, `expected <=120 chars, got ${sanitized.length}`);
+    assert.ok(sanitized.endsWith('.pdf'));
+
+    assert.equal(sanitizeDownloadFilename('report<2026>:v1|2?.pdf'), 'report_2026__v1_2_.pdf');
+    assert.equal(sanitizeDownloadFilename('folder/sub\\file*name".pdf'), 'file_name_.pdf');
+    assert.equal(sanitizeDownloadFilename(`${'x'.repeat(200)}.tar.gz`, 80).endsWith('.tar.gz'), true);
+    assert.ok(sanitizeDownloadFilename(`${'x'.repeat(200)}.tar.gz`, 80).length <= 80);
+
+    const dlDir = path.join('C:', 'dl');
+    const existing = new Set<string>([
+      path.join(dlDir, 'book.pdf'),
+      path.join(dlDir, 'book (1).pdf.crdownload'),
+    ]);
+    const nextPath = allocateUniqueFilePath(dlDir, 'book.pdf', (p) => existing.has(p));
+    assert.equal(nextPath, path.join(dlDir, 'book (2).pdf'));
   });
 
   test('StateStore persists and clamps subscriptionAutoRefreshMinutes and fingerprintProtectionByDefault', async () => {
