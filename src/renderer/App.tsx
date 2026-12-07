@@ -1489,6 +1489,7 @@ export default function App() {
               agentLogs={agentLogs}
               rightPanel={rightPanel}
               theme={theme}
+              isFullscreen={isFullscreen}
               findOpen={findOpen}
               findQuery={findQuery}
               findResult={findResult}

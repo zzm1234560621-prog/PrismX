@@ -96,6 +96,7 @@ export interface BrowserWorkspaceProps {
   agentLogs: AgentActionLogEntry[];
   rightPanel: RightPanelMode;
   theme: 'light' | 'dark';
+  isFullscreen?: boolean;
   findOpen: boolean;
   findQuery: string;
   findResult: FindResultPayload | null;
@@ -156,6 +157,7 @@ export default function BrowserWorkspace({
   agentLogs,
   rightPanel,
   theme,
+  isFullscreen = false,
   findOpen,
   findQuery,
   findResult,
@@ -354,7 +356,7 @@ export default function BrowserWorkspace({
       ro.disconnect();
       window.removeEventListener('resize', scheduleBounds);
     };
-  }, [isSplit, rightPanel, findOpen, activeTab?.id, splitTab?.id, isHome]);
+  }, [isSplit, rightPanel, findOpen, activeTab?.id, splitTab?.id, isHome, isFullscreen]);
 
   const effectiveNodeId = switchingTarget ?? activeTab?.nodeId ?? DIRECT_NODE_ID;
 

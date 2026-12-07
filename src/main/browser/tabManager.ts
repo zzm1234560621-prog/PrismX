@@ -234,8 +234,22 @@ export class TabManager {
     }
   }
 
+  private isEffectiveFullscreen(): boolean {
+    if (this.win.isDestroyed()) return false;
+    if (!this.win.isFullScreen()) {
+      this.htmlFullscreenTabId = null;
+      this.windowFullscreen = false;
+      return false;
+    }
+    return Boolean(this.htmlFullscreenTabId || this.windowFullscreen);
+  }
+
   setWindowFullscreen(fullscreen: boolean): void {
     this.windowFullscreen = Boolean(fullscreen);
+    if (!this.windowFullscreen) {
+      this.htmlFullscreenTabId = null;
+      this.callbacks.onFullscreenChanged?.(false);
+    }
     this.syncViewAttachment();
   }
 
@@ -839,13 +853,16 @@ export class TabManager {
   setViewportBounds(bounds: ViewportBounds): void {
     const normalized = normalizeBounds(bounds);
     if (!normalized) return;
-    this.viewportBounds = normalized;
+    const isFs = this.isEffectiveFullscreen();
+    if (!isFs || normalized.y > 0) {
+      this.viewportBounds = normalized;
+    }
 
     if (!this.browserVisible || this.splitTabId) return;
     const active = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
     if (!active || active.state.url === HOME_URL) return;
     if (this.win.isDestroyed() || active.view.webContents.isDestroyed()) return;
-    if (this.htmlFullscreenTabId === active.state.id) {
+    if (isFs) {
       active.view.setBounds(this.getFullWindowBounds());
       return;
     }
@@ -1140,13 +1157,15 @@ export class TabManager {
     const hasPositiveSize = (b: ViewportBounds | null): b is ViewportBounds =>
       Boolean(b && b.width > 0 && b.height > 0);
 
-    const htmlFsTab = this.htmlFullscreenTabId ? this.tabs.get(this.htmlFullscreenTabId) : undefined;
+    const isFs = this.isEffectiveFullscreen();
+    const htmlFsTab =
+      isFs && this.htmlFullscreenTabId ? this.tabs.get(this.htmlFullscreenTabId) : undefined;
 
     if (this.browserVisible) {
       if (htmlFsTab && !htmlFsTab.view.webContents.isDestroyed()) {
         desired.set(htmlFsTab.state.id, { tab: htmlFsTab, bounds: this.getFullWindowBounds() });
         this.touchTabLru(htmlFsTab.state.id);
-      } else if (split) {
+      } else if (split && !isFs) {
         if (active && active.state.url !== HOME_URL && hasPositiveSize(this.splitLeftBounds)) {
           desired.set(active.state.id, { tab: active, bounds: this.splitLeftBounds });
           this.touchTabLru(active.state.id);
@@ -1155,9 +1174,12 @@ export class TabManager {
           desired.set(split.state.id, { tab: split, bounds: this.splitRightBounds });
           this.touchTabLru(split.state.id);
         }
-      } else if (active && active.state.url !== HOME_URL && hasPositiveSize(this.viewportBounds)) {
-        desired.set(active.state.id, { tab: active, bounds: this.viewportBounds });
-        this.touchTabLru(active.state.id);
+      } else if (active && active.state.url !== HOME_URL) {
+        const targetBounds = isFs ? this.getFullWindowBounds() : this.viewportBounds;
+        if (hasPositiveSize(targetBounds)) {
+          desired.set(active.state.id, { tab: active, bounds: targetBounds });
+          this.touchTabLru(active.state.id);
+        }
       }
     }
 
@@ -2185,7 +2207,9 @@ export class TabManager {
       if (this.htmlFullscreenTabId === tab.state.id) {
         this.htmlFullscreenTabId = null;
       }
-      this.callbacks.onFullscreenChanged?.(this.windowFullscreen);
+      const stillWinFs = !this.win.isDestroyed() && this.win.isFullScreen();
+      this.windowFullscreen = stillWinFs;
+      this.callbacks.onFullscreenChanged?.(stillWinFs);
       this.syncViewAttachment();
     };
 

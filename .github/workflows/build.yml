@@ -182,6 +182,8 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **Clean Fullscreen Exit Recovery (v1.5.5)**:
+            - Made `TabManager` fullscreen state self-healing via `this.win.isFullScreen()`, clears `htmlFullscreenTabId` cleanly on `leave-full-screen` / `leave-html-full-screen`, preserves normal `viewportBounds` (`y > 0`) while fullscreen is active, and forces `BrowserWorkspace` to re-measure `#browser-viewport` on `isFullscreen` transitions so the tab strip and toolbar always reappear uncovered.
           - **True Edge-to-Edge Fullscreen (v1.5.4)**:
             - Hides `.edge-tabstrip` and `.edge-toolbar` when entering HTML5 video fullscreen (e.g., YouTube) or `F11` window fullscreen, sizes the active `WebContentsView` cleanly to `(0, 0, contentWidth, contentHeight)` (`enter-html-full-screen` / `leave-html-full-screen` / `resize`), and forwards `F11` keystrokes from focused webviews to toggle fullscreen.
           - **Drag Link to New Tab, Webpage Context Menu & Full Session Inheritance (v1.5.3)**:
