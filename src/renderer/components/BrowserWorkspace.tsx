@@ -1086,7 +1086,7 @@ export default function BrowserWorkspace({
                     </span>
                     {browserSettings.ultimateStealthMode ? (
                       <span className="badge badge-success">
-                        <ShieldIcon size={11} /> {t('顶级伪装已开启', 'Ultimate Stealth ON')}
+                        <ShieldIcon size={11} /> {t('伪装已开启', 'Stealth ON')}
                       </span>
                     ) : activeTab?.fingerprintProtection ? (
                       <span className="badge badge-success">
@@ -1110,15 +1110,15 @@ export default function BrowserWorkspace({
                             }
                             ui.notify(
                               enabled
-                                ? t('已开启顶级伪装模式', 'Ultimate Stealth Mode enabled')
-                                : t('已关闭顶级伪装模式', 'Ultimate Stealth Mode disabled'),
+                                ? t('已开启伪装模式', 'Stealth Mode enabled')
+                                : t('已关闭伪装模式', 'Stealth Mode disabled'),
                               'success',
                             );
                           })
                           .catch((err) => ui.notify(errorMessage(err), 'error'));
                       }}
                     />
-                    <span>{t('顶级伪装模式（全维度指纹 / 时区语言定位 / OS 匹配）', 'Ultimate Stealth Mode (Full Fingerprint / Locale & Geo / OS Match)')}</span>
+                    <span>{t('伪装模式（全维度指纹 / 时区语言定位 / OS 匹配）', 'Stealth Mode (Full Fingerprint / Locale & Geo / OS Match)')}</span>
                   </label>
 
                   {browserSettings.ultimateStealthMode ? (
@@ -1183,7 +1183,7 @@ export default function BrowserWorkspace({
                     />
                     <span>
                       {t('强防关联指纹保护（Canvas / WebGL / UA）', 'Strong anti-correlation fingerprint protection (Canvas / WebGL / UA)')}
-                      {browserSettings.ultimateStealthMode ? t(' · 已由顶级伪装全局接管', ' · Managed by Ultimate Stealth') : ''}
+                      {browserSettings.ultimateStealthMode ? t(' · 已由伪装模式全局接管', ' · Managed by Stealth') : ''}
                     </span>
                   </label>
 

@@ -253,8 +253,8 @@ export default function SettingsView({
                       .then(() =>
                         ui.notify(
                           enabled
-                            ? t('已开启顶级伪装模式（全维度指纹与出口环境对齐）', 'Ultimate Stealth Mode enabled')
-                            : t('已关闭顶级伪装模式', 'Ultimate Stealth Mode disabled'),
+                            ? t('已开启伪装模式（全维度指纹与出口环境对齐）', 'Stealth Mode enabled')
+                            : t('已关闭伪装模式', 'Stealth Mode disabled'),
                           'success',
                         ),
                       );
@@ -262,8 +262,8 @@ export default function SettingsView({
                 />
                 <span>
                   {t(
-                    '启用顶级伪装模式（一键同步出口时区/语言/地理位置 + Client Hints + OS 匹配 + Canvas/WebGL/Audio/Rect/WebRTC 全维防护）',
-                    'Enable Ultimate Stealth Mode (auto-sync exit timezone/locale/geolocation + Client Hints + OS match + Canvas/WebGL/Audio/Rect/WebRTC shielding)',
+                    '启用伪装模式（一键同步出口时区/语言/地理位置 + Client Hints + OS 匹配 + Canvas/WebGL/Audio/Rect/WebRTC 全维防护）',
+                    'Enable Stealth Mode (auto-sync exit timezone/locale/geolocation + Client Hints + OS match + Canvas/WebGL/Audio/Rect/WebRTC shielding)',
                   )}
                 </span>
               </label>
