@@ -9,6 +9,7 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, safeStorage,
 
 import { parseAndMergeAppRules, serializeAppRules } from '../shared/appRulesCodec';
 import { extractCountryCode, resolveTargetNode } from '../shared/countryGroups';
+import { sanitizeChromeUserAgent } from '../shared/fingerprintProfile';
 import type {
   AgentActionLogEntry,
   AgentPageSnapshot,
@@ -75,6 +76,7 @@ import { applyAutoLaunchSetting, isLaunchedMinimized } from './system/autoLaunch
 import { listRunningProcesses, scanInstalledApps } from './system/processScanner';
 
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
+app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 app.commandLine.appendSwitch('enable-smooth-scrolling');
 app.commandLine.appendSwitch('enable-features', 'BackForwardCache,ParallelDownloading');
 
@@ -1629,10 +1631,38 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle(
     'tabs:create',
-    async (event, options?: { url?: string; nodeId?: string; incognito?: boolean }) => {
+    async (
+      event,
+      options?: {
+        url?: string;
+        nodeId?: string;
+        incognito?: boolean;
+        partition?: string;
+        fingerprintProtection?: boolean;
+        zoomFactor?: number;
+      }
+    ) => {
       const ctx = getWindowContext(event);
       if (!ctx) throw new Error('Browser window context not found');
-      const created = await ctx.tabManager.createTab(options);
+      const rawPartition = typeof options?.partition === 'string' ? options.partition.trim() : '';
+      const safePartition =
+        /^persist:tab-[a-zA-Z0-9_-]{1,80}$/.test(rawPartition) && !options?.incognito
+          ? rawPartition
+          : undefined;
+      const safeZoom =
+        typeof options?.zoomFactor === 'number' && Number.isFinite(options.zoomFactor)
+          ? Math.min(3, Math.max(0.25, Math.round(options.zoomFactor * 100) / 100))
+          : undefined;
+      const created = await ctx.tabManager.createTab({
+        url: options?.url,
+        nodeId: options?.nodeId,
+        incognito: options?.incognito,
+        ...(safePartition ? { partition: safePartition } : {}),
+        ...(typeof options?.fingerprintProtection === 'boolean'
+          ? { fingerprintProtection: options.fingerprintProtection }
+          : {}),
+        ...(typeof safeZoom === 'number' ? { zoomFactor: safeZoom } : {}),
+      });
       ensureTargetExitIpInBackground(created.nodeId);
       ensureTargetFreshInBackground(created.nodeId);
       return created;
@@ -2207,6 +2237,23 @@ function registerIpcHandlers(): void {
     async (_event, opts: { cache?: boolean; cookies?: boolean; history?: boolean; downloads?: boolean }) => {
       for (const ctx of windows.values()) {
         await ctx.tabManager.clearAllSessionsData({ cache: opts.cache, cookies: opts.cookies });
+      }
+      if (opts.cache || opts.cookies) {
+        const partitions = new Set<string>();
+        for (const h of store.getHistory()) {
+          if (h.partition && /^persist:tab-[a-zA-Z0-9_-]{1,80}$/.test(h.partition)) {
+            partitions.add(h.partition);
+          }
+        }
+        await Promise.all(
+          [...partitions].map(async (partition) => {
+            try {
+              const ses = session.fromPartition(partition);
+              if (opts.cache) await ses.clearCache().catch(() => {});
+              if (opts.cookies) await ses.clearStorageData().catch(() => {});
+            } catch {}
+          }),
+        );
       }
       if (opts.history) store.clearHistory();
       if (opts.downloads) {
@@ -2879,7 +2926,7 @@ async function createBrowserWindow(options?: {
       }
       broadcastDownloads();
     },
-    onHistoryVisit: ({ url, title, nodeId }) => {
+    onHistoryVisit: ({ url, title, nodeId, partition, fingerprintProtection, zoomFactor }) => {
       store.addHistoryEntry(
         {
           id: `hist_${crypto.randomBytes(5).toString('hex')}`,
@@ -2887,11 +2934,20 @@ async function createBrowserWindow(options?: {
           title,
           nodeId,
           visitedAt: Date.now(),
+          ...(partition && partition.startsWith('persist:') ? { partition } : {}),
+          ...(typeof fingerprintProtection === 'boolean' ? { fingerprintProtection } : {}),
+          ...(typeof zoomFactor === 'number' && Number.isFinite(zoomFactor) ? { zoomFactor } : {}),
         },
         false,
       );
       store.schedulePersist(2000);
       scheduleHistoryBroadcast();
+    },
+    onHistoryTitleUpdate: ({ url, partition, title }) => {
+      if (store.updateHistoryTitle(url, partition, title)) {
+        store.schedulePersist(2000);
+        scheduleHistoryBroadcast();
+      }
     },
     onSessionCreated: async (ses) => {
       if (!extensionManager) return;
@@ -3177,6 +3233,12 @@ async function runPreviewCapture(outDir: string): Promise<void> {
 app
   .whenReady()
   .then(async () => {
+    try {
+      app.userAgentFallback = sanitizeChromeUserAgent(
+        app.userAgentFallback,
+        process.versions.chrome,
+      );
+    } catch {}
     if (!isSmokeTest && !capturePreviewDir && !hasSingleInstanceLock) {
       return;
     }

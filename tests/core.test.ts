@@ -43,7 +43,7 @@ import { allocateLocalPort, decodeBase64Flexible, parseProxyInput } from '../src
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { parseAndMergeAppRules, serializeAppRules } from '../src/shared/appRulesCodec.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { buildFingerprintInjectionScript, deriveFingerprintProfile } from '../src/shared/fingerprintProfile.ts';
+import { buildChromeBaselineScript, buildFingerprintInjectionScript, buildStandardChromeClientHints, deriveFingerprintProfile, isSameSiteUrl, sanitizeChromeUserAgent } from '../src/shared/fingerprintProfile.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { aggregateTrafficSnapshot, createInitialTrafficRateState, matchConnectionToRule } from '../src/main/core/clashApiClient.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -4022,5 +4022,76 @@ describe('Security warnings, secret encryption, browser urltest, Bypass CN & spe
     const res = await lookupExitInfo(closedPort, 250, undefined, { geoOnly: true });
     assert.equal(res, null);
     assert.ok(Date.now() - started < 1200, 'geoOnly should fail fast without slow IP-only fallbacks');
+  });
+
+  test('normal Chrome baseline helpers sanitize Electron UA, normalize Client Hints, compile shim & match same-site URLs', () => {
+    const dirtyUa =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) prismx/1.5.0 Chrome/134.0.6998.165 Electron/35.7.5 Safari/537.36';
+    const cleanUa = sanitizeChromeUserAgent(dirtyUa, '134.0.6998.165');
+    assert.equal(cleanUa.includes('Electron/'), false);
+    assert.equal(cleanUa.includes('prismx/'), false);
+    assert.ok(cleanUa.includes('Chrome/134.0.6998.165 Safari/537.36'));
+
+    const hints = buildStandardChromeClientHints('134.0.6998.165');
+    assert.ok(hints.secChUa.includes('"Google Chrome";v="134"'));
+    assert.ok(hints.secChUaFullVersionList.includes('"Google Chrome";v="134.0.6998.165"'));
+
+    const baselineScript = buildChromeBaselineScript('134.0.6998.165');
+    assert.ok(baselineScript.includes('window.chrome'));
+    assert.ok(baselineScript.includes('userAgentData'));
+    assert.doesNotThrow(() => {
+      new Function(baselineScript);
+    });
+
+    assert.equal(isSameSiteUrl('https://www.reddit.com/r/all', 'https://old.reddit.com/prefs'), true);
+    assert.equal(isSameSiteUrl('https://a.example.co.uk/1', 'https://b.example.co.uk/2'), true);
+    assert.equal(isSameSiteUrl('https://www.bing.com/search?q=reddit', 'https://www.reddit.com/'), false);
+    assert.equal(isSameSiteUrl('about:home', 'https://www.reddit.com/'), false);
+  });
+
+  test('StateStore persists history partition/environment metadata and updates live history titles', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-history-session-'));
+    try {
+      const store = new StateStore(dir);
+      store.load();
+      const now = Date.now();
+      store.addHistoryEntry({
+        id: 'h1',
+        url: 'https://www.reddit.com/',
+        title: 'https://www.reddit.com/',
+        nodeId: 'country:US',
+        visitedAt: now,
+        partition: 'persist:tab-alpha',
+        fingerprintProtection: true,
+        zoomFactor: 1.25,
+      });
+      // Different partition for the same URL within 15s stays separate.
+      store.addHistoryEntry({
+        id: 'h2',
+        url: 'https://www.reddit.com/',
+        title: 'Reddit Account 2',
+        nodeId: 'country:JP',
+        visitedAt: now + 1000,
+        partition: 'persist:tab-beta',
+        fingerprintProtection: false,
+        zoomFactor: 1,
+      });
+      assert.equal(store.getHistory().length, 2);
+      assert.equal(store.updateHistoryTitle('https://www.reddit.com/', 'persist:tab-alpha', 'Reddit - Dive into anything'), true);
+      store.save();
+
+      const reloaded = new StateStore(dir);
+      reloaded.load();
+      const alpha = reloaded.getHistory().find((h) => h.id === 'h1');
+      assert.ok(alpha);
+      assert.equal(alpha.title, 'Reddit - Dive into anything');
+      assert.equal(alpha.partition, 'persist:tab-alpha');
+      assert.equal(alpha.nodeId, 'country:US');
+      assert.equal(alpha.fingerprintProtection, true);
+      assert.equal(alpha.zoomFactor, 1.25);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

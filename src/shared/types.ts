@@ -97,6 +97,9 @@ export interface HistoryItem {
   url: string;
   nodeId: string;
   visitedAt: number;
+  partition?: string;
+  fingerprintProtection?: boolean;
+  zoomFactor?: number;
 }
 
 export interface DownloadItem {

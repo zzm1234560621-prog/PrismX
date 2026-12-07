@@ -182,6 +182,9 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **Normal Chrome Baseline & Full History Session Resume (v1.5.0)**:
+            - **Anti-WAF Chrome Baseline (Works Even With Stealth Off)**: Strips \`Electron/\` and \`prismx/\` tokens from \`app.userAgentFallback\` and outbound \`User-Agent\` headers, normalizes \`Sec-CH-UA\` / \`navigator.userAgentData\` to include \`"Google Chrome"\`, enables \`disable-blink-features=AutomationControlled\`, and injects a lightweight \`window.chrome\` baseline shim.
+            - **Full History Session Resume**: Non-incognito visits (including SPA navigations and live titles) persist \`{ partition, nodeId, fingerprintProtection, zoomFactor }\`. Clicking any history entry restores its exact Cookie jar, storage, outbound exit, fingerprint setting, and zoom level (plus \`+\` opens in a fresh isolated tab, and \`data:clearAll\` also cleans archived history partitions). Same-site \`target="_blank"\` links automatically share the active tab's persistent session partition.
           - **Instant Country/Node Switching & Complete Linux Font Mask (v1.4.6)**:
             - **Zero-Wait Country & Node Switching**: Clicking a country/node on \`about:home\` or in the Route Drawer now updates the tab immediately (with instant optimistic highlight and click deduplication so double-clicks never stack duplicate toasts) while moving \`ensurePortGeo\` city timezone resolution into a non-blocking background warmup (with geo-only fast lookup and a 350ms navigation cap).
             - **Complete Windows Font Mask for Linux Persona**: Expands \`__prismx_font_mask\` across all Windows-exclusive probe fonts (normal & italic weights), injects via \`MutationObserver\` at earliest \`<html>\` creation, covers same-origin \`<iframe>\` \`contentDocument\`/\`contentWindow\`, and hooks \`FontFaceSet.prototype.check\`.

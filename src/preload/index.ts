@@ -55,8 +55,14 @@ const api: ElectronAPI = {
 
   // Browser Tabs & Edge Tools
   getTabs: () => ipcRenderer.invoke('tabs:getAll'),
-  createTab: (options?: { url?: string; nodeId?: string; incognito?: boolean }) =>
-    ipcRenderer.invoke('tabs:create', options),
+  createTab: (options?: {
+    url?: string;
+    nodeId?: string;
+    incognito?: boolean;
+    partition?: string;
+    fingerprintProtection?: boolean;
+    zoomFactor?: number;
+  }) => ipcRenderer.invoke('tabs:create', options),
   closeTab: (tabId: string) => ipcRenderer.invoke('tabs:close', tabId),
   activateTab: (tabId: string) => ipcRenderer.invoke('tabs:activate', tabId),
   navigateTab: (tabId: string, urlOrQuery: string) => ipcRenderer.invoke('tabs:navigate', tabId, urlOrQuery),

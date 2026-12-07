@@ -14,6 +14,7 @@ import type {
   BrowserTabState,
   DownloadItem,
   FindResultPayload,
+  HistoryItem,
   LogEntry,
 } from '../shared/types';
 import AppRoutingView from './components/AppRoutingView';
@@ -443,6 +444,32 @@ export default function App() {
         setView('browser');
       } catch (err) {
         notify(t(`新建标签页失败：${errorMessage(err)}`, `Failed to create tab: ${errorMessage(err)}`), 'error');
+      }
+    },
+    [notify, t],
+  );
+
+  const resumeHistoryEntry = useCallback(
+    async (item: HistoryItem) => {
+      try {
+        await api.createTab({
+          url: item.url,
+          nodeId: item.nodeId || DIRECT_NODE_ID,
+          ...(item.partition ? { partition: item.partition } : {}),
+          ...(typeof item.fingerprintProtection === 'boolean'
+            ? { fingerprintProtection: item.fingerprintProtection }
+            : {}),
+          ...(typeof item.zoomFactor === 'number' ? { zoomFactor: item.zoomFactor } : {}),
+        });
+        setView('browser');
+        notify(
+          item.partition
+            ? t('已恢复历史会话（保留当时 Cookie 与出口环境）', 'History session resumed (cookies and outbound environment restored)')
+            : t('已按历史出口重新打开页面', 'Reopened page using its historical outbound route'),
+          'success',
+        );
+      } catch (err) {
+        notify(t(`恢复历史会话失败：${errorMessage(err)}`, `Failed to resume history session: ${errorMessage(err)}`), 'error');
       }
     },
     [notify, t],
@@ -1362,6 +1389,7 @@ export default function App() {
               onClearAgentLogs={handleClearAgentLogs}
               onDownloadsRefresh={async () => setDownloads(await api.getDownloads().catch(() => []))}
               onCreateTab={createTab}
+              onResumeHistory={resumeHistoryEntry}
               onActivateTab={activateTab}
               onCloseSplit={() => void api.setSplitTab(null).then(refreshTabs)}
               onToggleSplit={() => void toggleSplitView()}

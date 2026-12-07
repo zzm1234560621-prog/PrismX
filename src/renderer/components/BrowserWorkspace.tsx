@@ -107,6 +107,7 @@ export interface BrowserWorkspaceProps {
   onClearAgentLogs: () => Promise<void>;
   onDownloadsRefresh: () => Promise<void>;
   onCreateTab: (nodeId?: string, url?: string, incognito?: boolean) => Promise<void>;
+  onResumeHistory: (item: HistoryItem) => Promise<void>;
   onActivateTab: (tabId: string) => Promise<void>;
   onCloseSplit: () => void;
   onToggleSplit: () => void;
@@ -166,6 +167,7 @@ export default function BrowserWorkspace({
   onClearAgentLogs,
   onDownloadsRefresh,
   onCreateTab,
+  onResumeHistory,
   onActivateTab,
   onCloseSplit,
   onToggleSplit,
@@ -2342,30 +2344,65 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
                 {history.length === 0 ? (
                   <div className="empty-inline">{t('暂无浏览历史记录。', 'No browsing history yet.')}</div>
                 ) : (
-                  <div className="drawer-list">
-                    {history.map((item) => (
-                      <div key={item.id} className="panel-list-item">
-                        <button
-                          type="button"
-                          className="panel-list-main"
-                          onClick={() => void onNavigate(item.url)}
-                        >
-                          <span className="panel-list-title">{truncate(item.title || item.url, 26)}</span>
-                          <span className="panel-list-sub">
-                            {formatClock(new Date(item.visitedAt).toISOString())} · {truncate(item.url, 28)}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          title={t('在新标签页打开', 'Open in new tab')}
-                          onClick={() => void onCreateTab(activeTab?.nodeId, item.url)}
-                        >
-                          <PlusIcon size={13} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
+                  <>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 8 }}>
+                      {t(
+                        '点击记录将恢复当时的 Cookie、登录态与出口环境继续浏览',
+                        'Click an entry to resume with its original cookies, login session, and outbound route',
+                      )}
+                    </div>
+                    <div className="drawer-list">
+                      {history.map((item) => {
+                        const histCode = extractCountryCode(item.nodeId);
+                        const histNode = resolveTargetNode(nodes, item.nodeId);
+                        const routeBadge =
+                          item.nodeId === DIRECT_NODE_ID || !item.nodeId
+                            ? t('直连', 'Direct')
+                            : histCode
+                              ? `${histCode} ${countryName(histCode, getCountryInfoByCode(histCode).name)}`
+                              : histNode
+                                ? truncate(histNode.name, 14)
+                                : item.nodeId;
+                        return (
+                          <div key={item.id} className="panel-list-item">
+                            <button
+                              type="button"
+                              className="panel-list-main"
+                              onClick={() => void onResumeHistory(item)}
+                            >
+                              <span className="panel-list-title">{truncate(item.title || item.url, 26)}</span>
+                              <span className="panel-list-sub" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4 }}>
+                                <span>{formatClock(new Date(item.visitedAt).toISOString())}</span>
+                                <span className="cc-badge">{routeBadge}</span>
+                                {item.partition ? (
+                                  <span
+                                    style={{
+                                      fontSize: 10.5,
+                                      padding: '1px 5px',
+                                      borderRadius: 4,
+                                      background: 'rgba(16, 185, 129, 0.14)',
+                                      color: 'var(--success, #10b981)',
+                                    }}
+                                  >
+                                    {t('Cookie 会话', 'Cookie Session')}
+                                  </span>
+                                ) : null}
+                                <span>{truncate(item.url, 24)}</span>
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title={t('用全新独立环境打开（不含历史 Cookie）', 'Open in a fresh isolated session (without historical cookies)')}
+                              onClick={() => void onCreateTab(activeTab?.nodeId, item.url)}
+                            >
+                              <PlusIcon size={13} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
                 )}
               </div>
             </>

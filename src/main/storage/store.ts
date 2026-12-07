@@ -716,11 +716,35 @@ export class StateStore {
 
   addHistoryEntry(entry: HistoryItem, persist = true): HistoryItem[] {
     const filtered = this.state.history.filter(
-      (h) => !(h.url === entry.url && Math.abs(entry.visitedAt - h.visitedAt) < 15000),
+      (h) =>
+        !(
+          h.url === entry.url &&
+          (h.partition ?? '') === (entry.partition ?? '') &&
+          Math.abs(entry.visitedAt - h.visitedAt) < 15000
+        ),
     );
     this.state.history = [entry, ...filtered].slice(0, 500);
     if (persist) this.persist();
     return this.state.history;
+  }
+
+  updateHistoryTitle(url: string, partition: string | undefined, title: string): boolean {
+    const nextTitle = title.trim();
+    if (!nextTitle) return false;
+    const targetPartition = partition ?? '';
+    const limit = Math.min(20, this.state.history.length);
+    const now = Date.now();
+    for (let i = 0; i < limit; i += 1) {
+      const h = this.state.history[i];
+      if (h.url !== url || (h.partition ?? '') !== targetPartition) continue;
+      if (h.title === nextTitle) return false;
+      if (!h.title || h.title === h.url || Math.abs(now - h.visitedAt) < 30000) {
+        this.state.history[i] = { ...h, title: nextTitle };
+        return true;
+      }
+      return false;
+    }
+    return false;
   }
 
   clearHistory(persist = true): void {

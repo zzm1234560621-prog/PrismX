@@ -259,6 +259,227 @@ export function deriveFingerprintProfile(
   };
 }
 
+function buildChromeMaskSnippet(chromeHintsJson: string): string {
+  return `
+  try {
+    var existingChrome = (typeof window.chrome === 'object' && window.chrome !== null) ? window.chrome : {};
+    var ensureProp = function (obj, key, val) {
+      if (!(key in obj)) {
+        Object.defineProperty(obj, key, { configurable: true, enumerable: true, writable: true, value: val });
+      }
+    };
+    ensureProp(existingChrome, 'app', {
+      isInstalled: false,
+      InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+      RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+      getDetails: maskAsNative(function getDetails() { return null; }, 'getDetails'),
+      getIsInstalled: maskAsNative(function getIsInstalled() { return false; }, 'getIsInstalled'),
+      runningState: maskAsNative(function runningState() { return 'cannot_run'; }, 'runningState'),
+    });
+    ensureProp(existingChrome, 'csi', maskAsNative(function csi() {
+      return { onloadT: Date.now(), pageT: typeof performance !== 'undefined' ? performance.now() : 0, startE: Date.now(), tran: 15 };
+    }, 'csi'));
+    ensureProp(existingChrome, 'loadTimes', maskAsNative(function loadTimes() {
+      var nowSec = Date.now() / 1000;
+      return {
+        requestTime: nowSec,
+        startLoadTime: nowSec,
+        commitLoadTime: nowSec,
+        finishDocumentLoadTime: nowSec,
+        finishLoadTime: nowSec,
+        firstPaintTime: nowSec,
+        firstPaintAfterLoadTime: 0,
+        navigationType: 'Other',
+        wasFetchedViaSpdy: true,
+        wasNpnNegotiated: true,
+        npnNegotiatedProtocol: 'h2',
+        wasAlternateProtocolAvailable: false,
+        connectionInfo: 'h2',
+      };
+    }, 'loadTimes'));
+    ensureProp(existingChrome, 'runtime', {
+      OnInstalledReason: { CHROME_UPDATE: 'chrome_update', INSTALL: 'install', SHARED_MODULE_UPDATE: 'shared_module_update', UPDATE: 'update' },
+      OnRestartRequiredReason: { APP_UPDATE: 'app_update', OS_UPDATE: 'os_update', PERIODIC: 'periodic' },
+      PlatformArch: { ARM: 'arm', ARM64: 'arm64', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
+      PlatformNaclArch: { ARM: 'arm', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
+      PlatformOs: { ANDROID: 'android', CROS: 'cros', LINUX: 'linux', MAC: 'mac', OPENBSD: 'openbsd', WIN: 'win' },
+      RequestUpdateCheckStatus: { NO_UPDATE: 'no_update', THROTTLED: 'throttled', UPDATE_AVAILABLE: 'update_available' },
+    });
+    if (window.chrome !== existingChrome) {
+      Object.defineProperty(window, 'chrome', {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: existingChrome,
+      });
+    }
+  } catch (e) {}
+  try {
+    var hintMeta = ${chromeHintsJson};
+    if (hintMeta && typeof navigator !== 'undefined' && navigator.userAgentData) {
+      var curUad = navigator.userAgentData;
+      var hasChromeBrand = Array.isArray(curUad.brands) && curUad.brands.some(function (b) { return b && b.brand === 'Google Chrome'; });
+      if (!hasChromeBrand && typeof curUad.getHighEntropyValues === 'function') {
+        var normBrands = hintMeta.brands.map(function (b) { return { brand: b.brand, version: b.version }; });
+        var normFull = hintMeta.fullVersionList.map(function (b) { return { brand: b.brand, version: b.version }; });
+        var wrappedUad = {
+          brands: normBrands,
+          mobile: Boolean(curUad.mobile),
+          platform: curUad.platform || 'Windows',
+          getHighEntropyValues: maskAsNative(function getHighEntropyValues(hints) {
+            return curUad.getHighEntropyValues(hints).then(function (vals) {
+              var next = Object.assign({}, vals);
+              if (Array.isArray(next.brands)) next.brands = normBrands.slice();
+              if (Array.isArray(next.fullVersionList)) next.fullVersionList = normFull.slice();
+              if (typeof next.uaFullVersion === 'string') next.uaFullVersion = hintMeta.fullVersion;
+              return next;
+            });
+          }, 'getHighEntropyValues'),
+          toJSON: maskAsNative(function toJSON() {
+            return { brands: normBrands.slice(), mobile: Boolean(curUad.mobile), platform: curUad.platform || 'Windows' };
+          }, 'toJSON'),
+        };
+        Object.defineProperty(Navigator.prototype, 'userAgentData', {
+          configurable: true,
+          enumerable: true,
+          get: maskAsNative(function () { return wrappedUad; }, 'get userAgentData'),
+        });
+      }
+    }
+  } catch (e) {}`;
+}
+
+export function sanitizeChromeUserAgent(rawUa: string, chromeVersion?: string): string {
+  const ver =
+    typeof chromeVersion === 'string' && /^\d+\.\d+/.test(chromeVersion.trim())
+      ? chromeVersion.trim()
+      : CHROME_FULL;
+  const cleaned = String(rawUa || '')
+    .replace(/\s*Electron\/[^\s]+/gi, '')
+    .replace(/\s*(?:prismx|multiroute-browser)\/[^\s]+/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!cleaned || !/Chrome\/\d+/i.test(cleaned)) {
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${ver} Safari/537.36`;
+  }
+  return cleaned;
+}
+
+export function buildStandardChromeClientHints(chromeVersion?: string): {
+  secChUa: string;
+  secChUaFullVersionList: string;
+  brands: UserAgentBrandVersion[];
+  fullVersionList: UserAgentBrandVersion[];
+  fullVersion: string;
+} {
+  const full =
+    typeof chromeVersion === 'string' && /^\d+\.\d+/.test(chromeVersion.trim())
+      ? chromeVersion.trim()
+      : CHROME_FULL;
+  const major = full.split('.')[0] || CHROME_MAJOR;
+  const brands: UserAgentBrandVersion[] = [
+    { brand: 'Chromium', version: major },
+    { brand: 'Not:A-Brand', version: '24' },
+    { brand: 'Google Chrome', version: major },
+  ];
+  const fullVersionList: UserAgentBrandVersion[] = [
+    { brand: 'Chromium', version: full },
+    { brand: 'Not:A-Brand', version: '24.0.0.0' },
+    { brand: 'Google Chrome', version: full },
+  ];
+  return {
+    secChUa: formatBrandHeader(brands),
+    secChUaFullVersionList: formatBrandHeader(fullVersionList),
+    brands,
+    fullVersionList,
+    fullVersion: full,
+  };
+}
+
+const TWO_LEVEL_SLD = new Set(['co', 'com', 'net', 'org', 'gov', 'edu', 'ac', 'sch', 'me']);
+
+function extractSiteKey(hostname: string): string {
+  const host = hostname.toLowerCase().replace(/\.+$/, '');
+  if (!host || host === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':')) {
+    return host;
+  }
+  const parts = host.split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  if (parts.length >= 3 && parts[parts.length - 1].length === 2 && TWO_LEVEL_SLD.has(parts[parts.length - 2])) {
+    return parts.slice(-3).join('.');
+  }
+  return parts.slice(-2).join('.');
+}
+
+export function isSameSiteUrl(fromUrl: string, toUrl: string): boolean {
+  try {
+    const a = new URL(fromUrl);
+    const b = new URL(toUrl);
+    if ((a.protocol !== 'http:' && a.protocol !== 'https:') || (b.protocol !== 'http:' && b.protocol !== 'https:')) {
+      return false;
+    }
+    const keyA = extractSiteKey(a.hostname);
+    const keyB = extractSiteKey(b.hostname);
+    return Boolean(keyA && keyA === keyB);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Lightweight main-world Chrome baseline injected even when Ultimate Stealth is
+ * off, so standard tabs do not leak Electron/webdriver clues on normal websites.
+ */
+export function buildChromeBaselineScript(chromeVersion?: string): string {
+  const hints = buildStandardChromeClientHints(chromeVersion);
+  const hintsJson = JSON.stringify({
+    brands: hints.brands,
+    fullVersionList: hints.fullVersionList,
+    fullVersion: hints.fullVersion,
+  });
+
+  return `(function () {
+  'use strict';
+  if (window.__prismxFpApplied || window.__prismxChromeBaseline) return;
+  window.__prismxChromeBaseline = true;
+
+  var nativeStrings = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var origFnToString = Function.prototype.toString;
+  function maskAsNative(fn, nativeName) {
+    if (typeof fn !== 'function') return fn;
+    var label = nativeName ? 'function ' + nativeName + '() { [native code] }' : 'function () { [native code] }';
+    try {
+      if (nativeStrings) nativeStrings.set(fn, label);
+    } catch (e) {}
+    return fn;
+  }
+  try {
+    var patchedToString = maskAsNative(function toString() {
+      if (nativeStrings && nativeStrings.has(this)) {
+        return nativeStrings.get(this);
+      }
+      return origFnToString.apply(this, arguments);
+    }, 'toString');
+    Object.defineProperty(Function.prototype, 'toString', {
+      configurable: true,
+      writable: true,
+      enumerable: false,
+      value: patchedToString,
+    });
+  } catch (e) {}
+  try {
+    if (typeof navigator !== 'undefined' && navigator.webdriver) {
+      Object.defineProperty(Navigator.prototype, 'webdriver', {
+        configurable: true,
+        enumerable: true,
+        get: maskAsNative(function () { return false; }, 'get webdriver'),
+      });
+    }
+  } catch (e) {}
+  ${buildChromeMaskSnippet(hintsJson)}
+})();`;
+}
+
 /**
  * Builds a self-contained, idempotent injection script that patches the
  * navigator, Client Hints, automation flags, WebGL, canvas, audio, battery,
@@ -834,6 +1055,61 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
             }, 'check');
           }
         } catch (e) {}
+      }
+    } catch (e) {}
+
+    // Expose natural window.chrome baseline in Ultimate Stealth tabs as well.
+    try {
+      var existingChromeStealth = (typeof window.chrome === 'object' && window.chrome !== null) ? window.chrome : {};
+      var ensureStealthChromeProp = function (obj, key, val) {
+        if (!(key in obj)) {
+          Object.defineProperty(obj, key, { configurable: true, enumerable: true, writable: true, value: val });
+        }
+      };
+      ensureStealthChromeProp(existingChromeStealth, 'app', {
+        isInstalled: false,
+        InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+        RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+        getDetails: maskAsNative(function getDetails() { return null; }, 'getDetails'),
+        getIsInstalled: maskAsNative(function getIsInstalled() { return false; }, 'getIsInstalled'),
+        runningState: maskAsNative(function runningState() { return 'cannot_run'; }, 'runningState'),
+      });
+      ensureStealthChromeProp(existingChromeStealth, 'csi', maskAsNative(function csi() {
+        return { onloadT: Date.now(), pageT: typeof performance !== 'undefined' ? performance.now() : 0, startE: Date.now(), tran: 15 };
+      }, 'csi'));
+      ensureStealthChromeProp(existingChromeStealth, 'loadTimes', maskAsNative(function loadTimes() {
+        var nowSec = Date.now() / 1000;
+        return {
+          requestTime: nowSec,
+          startLoadTime: nowSec,
+          commitLoadTime: nowSec,
+          finishDocumentLoadTime: nowSec,
+          finishLoadTime: nowSec,
+          firstPaintTime: nowSec,
+          firstPaintAfterLoadTime: 0,
+          navigationType: 'Other',
+          wasFetchedViaSpdy: true,
+          wasNpnNegotiated: true,
+          npnNegotiatedProtocol: 'h2',
+          wasAlternateProtocolAvailable: false,
+          connectionInfo: 'h2',
+        };
+      }, 'loadTimes'));
+      ensureStealthChromeProp(existingChromeStealth, 'runtime', {
+        OnInstalledReason: { CHROME_UPDATE: 'chrome_update', INSTALL: 'install', SHARED_MODULE_UPDATE: 'shared_module_update', UPDATE: 'update' },
+        OnRestartRequiredReason: { APP_UPDATE: 'app_update', OS_UPDATE: 'os_update', PERIODIC: 'periodic' },
+        PlatformArch: { ARM: 'arm', ARM64: 'arm64', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
+        PlatformNaclArch: { ARM: 'arm', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
+        PlatformOs: { ANDROID: 'android', CROS: 'cros', LINUX: 'linux', MAC: 'mac', OPENBSD: 'openbsd', WIN: 'win' },
+        RequestUpdateCheckStatus: { NO_UPDATE: 'no_update', THROTTLED: 'throttled', UPDATE_AVAILABLE: 'update_available' },
+      });
+      if (window.chrome !== existingChromeStealth) {
+        Object.defineProperty(window, 'chrome', {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: existingChromeStealth,
+        });
       }
     } catch (e) {}
 

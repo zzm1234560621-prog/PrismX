@@ -17,8 +17,12 @@ import { computeCountryAutoPorts } from '../core/configBuilder';
 import { lookupExitInfo } from '../core/nodeTester';
 import { resolveLocaleForTarget, type CountryLocaleProfile } from '../../shared/countryLocale';
 import {
+  buildChromeBaselineScript,
   buildFingerprintInjectionScript,
+  buildStandardChromeClientHints,
   deriveFingerprintProfile,
+  isSameSiteUrl,
+  sanitizeChromeUserAgent,
   type TabFingerprintProfile,
 } from '../../shared/fingerprintProfile';
 import { allocateUniqueFilePath, sanitizeDownloadFilename } from '../../shared/downloadFilename';
@@ -68,13 +72,26 @@ export interface CreateTabOptions {
   partition?: string;
   background?: boolean;
   fingerprintProtection?: boolean;
+  zoomFactor?: number;
 }
 
 export interface TabManagerCallbacks {
   onTabsChanged: (payload: TabsChangedPayload) => void;
   onFindResult?: (payload: FindResultPayload) => void;
   onDownloadUpdate?: (item: DownloadItem) => void;
-  onHistoryVisit?: (visit: { url: string; title: string; nodeId: string }) => void;
+  onHistoryVisit?: (visit: {
+    url: string;
+    title: string;
+    nodeId: string;
+    partition?: string;
+    fingerprintProtection?: boolean;
+    zoomFactor?: number;
+  }) => void;
+  onHistoryTitleUpdate?: (update: {
+    url: string;
+    partition?: string;
+    title: string;
+  }) => void;
   onSessionCreated?: (ses: Session) => Promise<void> | void;
   onProxyFallbackWarning?: (requestedTargetId: string) => void;
   getBrowserSettings?: () => BrowserSettings;
@@ -348,6 +365,11 @@ export class TabManager {
       view.setBackgroundColor(this.backgroundColor);
     } catch {}
 
+    const zoomFactor =
+      typeof options.zoomFactor === 'number' && Number.isFinite(options.zoomFactor)
+        ? Math.min(3, Math.max(0.25, Math.round(options.zoomFactor * 100) / 100))
+        : 1;
+
     const state: BrowserTabState = {
       id,
       title: url === HOME_URL ? (incognito ? '无痕新标签页' : HOME_TITLE) : url,
@@ -358,7 +380,7 @@ export class TabManager {
       nodeId,
       partition,
       incognito,
-      zoomFactor: 1,
+      zoomFactor,
       fingerprintProtection,
       createdAt: Date.now(),
     };
@@ -375,6 +397,18 @@ export class TabManager {
     tab.disposeListeners = this.wireTabEvents(tab);
 
     view.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+    if (zoomFactor !== 1) {
+      try {
+        view.webContents.setZoomFactor(zoomFactor);
+      } catch {}
+      view.webContents.once('dom-ready', () => {
+        if (!view.webContents.isDestroyed()) {
+          try {
+            view.webContents.setZoomFactor(tab.state.zoomFactor ?? zoomFactor);
+          } catch {}
+        }
+      });
+    }
 
     // Give every WebContentsView logical viewport bounds immediately so background
     // or parallel multi-IP tabs never stay at 0x0 before their first attachment.
@@ -581,6 +615,13 @@ export class TabManager {
     } catch (err) {
       console.warn('[TabManager] failed to update proxy for tab:', err);
     }
+    for (const candidate of this.tabs.values()) {
+      if (candidate !== tab && candidate.ses === tab.ses) {
+        candidate.state.nodeId = nextNodeId;
+        candidate.appliedPort = tab.appliedPort;
+      }
+    }
+    this.emitTabs();
     if (tab.state.url !== HOME_URL) {
       try {
         await tab.ses.closeAllConnections();
@@ -1194,7 +1235,9 @@ export class TabManager {
       if (tab.state.url === HOME_URL) return null;
       const fp = this.resolveEffectiveFingerprint(tab);
       tab.activeFingerprint = fp;
-      return fp ? buildFingerprintInjectionScript(fp) : null;
+      return fp
+        ? buildFingerprintInjectionScript(fp)
+        : buildChromeBaselineScript(process.versions.chrome);
     }
     return null;
   }
@@ -1353,25 +1396,39 @@ export class TabManager {
       }
 
       const alignEnabled = Boolean(this.callbacks.getBrowserSettings?.().alignLocaleWithExit);
-      if (!alignEnabled) {
-        passthrough();
-        return;
-      }
-
-      const profile = this.resolveTabLocale(tab.state.nodeId, false);
-      if (!profile?.acceptLanguage) {
-        passthrough();
-        return;
-      }
-
+      const profile = alignEnabled ? this.resolveTabLocale(tab.state.nodeId, false) : null;
+      const normalHints = buildStandardChromeClientHints(process.versions.chrome);
+      let mutated = false;
       const nextHeaders: Record<string, string | string[]> = {};
+
       for (const [k, v] of Object.entries(details.requestHeaders)) {
-        if (k.toLowerCase() !== 'accept-language') {
-          nextHeaders[k] = v;
+        const lower = k.toLowerCase();
+        if (lower === 'accept-language' && profile?.acceptLanguage) {
+          mutated = true;
+          continue;
         }
+        if (lower === 'user-agent' && typeof v === 'string' && /Electron\/|(?:prismx|multiroute-browser)\//i.test(v)) {
+          nextHeaders[k] = sanitizeChromeUserAgent(v, process.versions.chrome);
+          mutated = true;
+          continue;
+        }
+        if (lower === 'sec-ch-ua') {
+          nextHeaders[k] = normalHints.secChUa;
+          mutated = true;
+          continue;
+        }
+        if (lower === 'sec-ch-ua-full-version-list') {
+          nextHeaders[k] = normalHints.secChUaFullVersionList;
+          mutated = true;
+          continue;
+        }
+        nextHeaders[k] = v;
       }
-      nextHeaders['Accept-Language'] = profile.acceptLanguage;
-      callback({ requestHeaders: nextHeaders });
+      if (profile?.acceptLanguage) {
+        nextHeaders['Accept-Language'] = profile.acceptLanguage;
+        mutated = true;
+      }
+      callback({ requestHeaders: mutated ? nextHeaders : details.requestHeaders });
     });
   }
 
@@ -1719,15 +1776,41 @@ export class TabManager {
     if (wc.isDestroyed()) return () => {};
 
     wc.setWindowOpenHandler(({ url: popupUrl, disposition }) => {
+      const reusePartition =
+        !tab.state.incognito &&
+        tab.state.partition.startsWith('persist:') &&
+        isSameSiteUrl(tab.state.url, popupUrl)
+          ? tab.state.partition
+          : undefined;
       void this.createTab({
         url: popupUrl,
         nodeId: tab.state.nodeId,
         incognito: Boolean(tab.state.incognito),
+        ...(reusePartition ? { partition: reusePartition } : {}),
         background: disposition === 'background-tab',
         fingerprintProtection: tab.state.fingerprintProtection,
+        zoomFactor: tab.state.zoomFactor,
       });
       return { action: 'deny' };
     });
+
+    const recordHistory = (visitUrl: string) => {
+      if (
+        visitUrl &&
+        !visitUrl.startsWith('about:') &&
+        !visitUrl.startsWith('chrome-extension://') &&
+        !tab.state.incognito
+      ) {
+        this.callbacks.onHistoryVisit?.({
+          url: visitUrl,
+          title: tab.state.title || visitUrl,
+          nodeId: tab.state.nodeId,
+          partition: tab.state.partition,
+          fingerprintProtection: Boolean(tab.state.fingerprintProtection),
+          zoomFactor: tab.state.zoomFactor,
+        });
+      }
+    };
 
     const onFindInPage = (_event: Electron.Event, result: Electron.Result) => {
       if (!this.isLive(tab)) return;
@@ -1742,7 +1825,21 @@ export class TabManager {
     const onTitleUpdated = (_event: Electron.Event, title: string) => {
       if (!this.isLive(tab) || tab.state.url === HOME_URL) return;
       const nextTitle = (title ?? '').trim();
-      if (nextTitle) tab.state.title = nextTitle;
+      if (nextTitle) {
+        tab.state.title = nextTitle;
+        if (
+          !tab.state.incognito &&
+          tab.state.url &&
+          !tab.state.url.startsWith('about:') &&
+          !tab.state.url.startsWith('chrome-extension://')
+        ) {
+          this.callbacks.onHistoryTitleUpdate?.({
+            url: tab.state.url,
+            partition: tab.state.partition,
+            title: nextTitle,
+          });
+        }
+      }
       this.scheduleEmitTabs();
     };
 
@@ -1769,18 +1866,7 @@ export class TabManager {
       this.syncHistory(tab);
       this.emitTabs();
       this.syncViewAttachment();
-      if (
-        url &&
-        !url.startsWith('about:') &&
-        !url.startsWith('chrome-extension://') &&
-        !tab.state.incognito
-      ) {
-        this.callbacks.onHistoryVisit?.({
-          url,
-          title: tab.state.title || url,
-          nodeId: tab.state.nodeId,
-        });
-      }
+      recordHistory(url);
     };
 
     const onDidNavigateInPage = (_event: Electron.Event, url: string) => {
@@ -1788,6 +1874,7 @@ export class TabManager {
       if (url) tab.state.url = url;
       this.syncHistory(tab);
       this.scheduleEmitTabs();
+      recordHistory(url);
     };
 
     const onFaviconUpdated = (_event: Electron.Event, favicons: string[]) => {
