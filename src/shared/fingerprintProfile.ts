@@ -916,38 +916,71 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
       }
     } catch (e) {}
 
-    // Mask Windows-exclusive probe fonts when emulating desktop Linux so sites like
-    // Whoer / FingerprintJS do not flag "Fonts: Windows" under OS: Linux, while
-    // leaving generic sans-serif/serif/monospace fallback rendering intact.
+    // Mask Windows-exclusive probe fonts and synthesize standard desktop Linux fonts
+    // when emulating desktop Linux so Whoer / FingerprintJS report "Fonts: Linux"
+    // under "OS: Linux" while leaving sans-serif/serif/monospace text rendering intact.
     try {
       if (profile.osFamily === 'linux' && typeof document !== 'undefined') {
         var winExclusiveFonts = [
-          'Arial', 'Arial Black', 'Arial Narrow', 'Bahnschrift', 'Book Antiqua',
-          'Bookman Old Style', 'Calibri', 'Cambria', 'Cambria Math', 'Candara',
-          'Century', 'Century Gothic', 'Comic Sans MS', 'Consolas', 'Constantia',
-          'Corbel', 'Courier New', 'Ebrima', 'Franklin Gothic Medium', 'Gabriola',
-          'Gadugi', 'Garamond', 'Georgia', 'Haettenschweiler', 'HoloLens MDL2 Assets',
-          'Impact', 'Ink Free', 'Javanese Text', 'Leelawadee UI', 'Lucida Bright',
-          'Lucida Calligraphy', 'Lucida Console', 'Lucida Fax', 'Lucida Handwriting',
-          'Lucida Sans', 'Lucida Sans Unicode', 'Malgun Gothic', 'Marlett',
-          'Microsoft Himalaya', 'Microsoft JhengHei', 'Microsoft JhengHei UI',
-          'Microsoft New Tai Lue', 'Microsoft PhagsPa', 'Microsoft Sans Serif',
-          'Microsoft Tai Le', 'Microsoft YaHei', 'Microsoft YaHei UI',
-          'Microsoft Yi Baiti', 'MingLiU-ExtB', 'PMingLiU-ExtB', 'Mongolian Baiti',
-          'Monotype Corsiva', 'MS Gothic', 'MS Mincho', 'MS PGothic',
-          'MS Reference Sans Serif', 'MS Sans Serif', 'MS UI Gothic', 'MV Boli',
-          'Myanmar Text', 'Nirmala UI', 'NSimSun', 'Palatino Linotype',
-          'Segoe Fluent Icons', 'Segoe MDL2 Assets', 'Segoe Print', 'Segoe Script',
-          'Segoe UI', 'Segoe UI Emoji', 'Segoe UI Historic', 'Segoe UI Symbol',
+          'Arial', 'Arial Black', 'Arial Narrow', 'Arial Unicode MS',
+          'Bahnschrift', 'Batang', 'BatangChe', 'Book Antiqua', 'Bookman Old Style',
+          'Calibri', 'Calibri Light', 'Cambria', 'Cambria Math', 'Candara',
+          'Candara Light', 'Cascadia Code', 'Cascadia Mono', 'Century',
+          'Century Gothic', 'Comic Sans MS', 'Consolas', 'Constantia', 'Corbel',
+          'Corbel Light', 'Courier', 'Courier New', 'DengXian', 'DFKai-SB',
+          'Dotum', 'DotumChe', 'Ebrima', 'FangSong', 'Fixedsys',
+          'Franklin Gothic Medium', 'Gabriola', 'Gadugi', 'Garamond', 'Georgia',
+          'Gulim', 'GulimChe', 'Gungsuh', 'Haettenschweiler',
+          'HoloLens MDL2 Assets', 'Impact', 'Ink Free', 'Javanese Text', 'KaiTi',
+          'Leelawadee UI', 'Lucida Bright', 'Lucida Calligraphy', 'Lucida Console',
+          'Lucida Fax', 'Lucida Handwriting', 'Lucida Sans', 'Lucida Sans Unicode',
+          'Malgun Gothic', 'Marlett', 'Meiryo', 'Meiryo UI', 'Microsoft Himalaya',
+          'Microsoft JhengHei', 'Microsoft JhengHei UI', 'Microsoft New Tai Lue',
+          'Microsoft PhagsPa', 'Microsoft Sans Serif', 'Microsoft Tai Le',
+          'Microsoft YaHei', 'Microsoft YaHei UI', 'Microsoft Yi Baiti',
+          'MingLiU', 'MingLiU-ExtB', 'PMingLiU', 'PMingLiU-ExtB',
+          'Mongolian Baiti', 'Monotype Corsiva', 'MS Gothic', 'MS Mincho',
+          'MS PGothic', 'MS PMincho', 'MS Reference Sans Serif', 'MS Sans Serif',
+          'MS Serif', 'MS UI Gothic', 'MV Boli', 'Myanmar Text', 'Nirmala UI',
+          'NSimSun', 'Palatino Linotype', 'Segoe Fluent Icons', 'Segoe MDL2 Assets',
+          'Segoe Print', 'Segoe Script', 'Segoe UI', 'Segoe UI Black',
+          'Segoe UI Emoji', 'Segoe UI Historic', 'Segoe UI Light',
+          'Segoe UI Semibold', 'Segoe UI Semilight', 'Segoe UI Symbol',
           'Segoe UI Variable', 'SimHei', 'SimSun', 'SimSun-ExtB', 'Sitka',
           'Sitka Banner', 'Sitka Display', 'Sitka Heading', 'Sitka Small',
-          'Sitka Subheading', 'Sitka Text', 'Sylfaen', 'Symbol', 'Tahoma',
-          'Times New Roman', 'Trebuchet MS', 'Verdana', 'Webdings',
-          'Wingdings', 'Wingdings 2', 'Wingdings 3', 'Yu Gothic', 'Yu Gothic UI'
+          'Sitka Subheading', 'Sitka Text', 'Sylfaen', 'Symbol', 'System',
+          'Tahoma', 'Terminal', 'Times New Roman', 'Trebuchet MS', 'Verdana',
+          'Webdings', 'Wingdings', 'Wingdings 2', 'Wingdings 3', 'YouYuan',
+          'Yu Gothic', 'Yu Gothic UI'
+        ];
+        var linuxSyntheticFonts = [
+          ['DejaVu Sans', 'Verdana'],
+          ['DejaVu Serif', 'Georgia'],
+          ['DejaVu Sans Mono', 'Consolas'],
+          ['Liberation Sans', 'Tahoma'],
+          ['Liberation Serif', 'Palatino Linotype'],
+          ['Liberation Mono', 'Lucida Console'],
+          ['Ubuntu', 'Trebuchet MS'],
+          ['Ubuntu Mono', 'Consolas'],
+          ['Cantarell', 'Calibri'],
+          ['Noto Sans', 'Segoe UI'],
+          ['Noto Serif', 'Cambria'],
+          ['FreeSans', 'Arial'],
+          ['FreeSerif', 'Times New Roman'],
+          ['FreeMono', 'Courier New'],
+          ['Nimbus Sans', 'Tahoma'],
+          ['Nimbus Sans L', 'Tahoma'],
+          ['Nimbus Roman', 'Georgia'],
+          ['Nimbus Mono L', 'Consolas'],
+          ['Droid Sans', 'Trebuchet MS']
         ];
         var maskedFontLookup = {};
         for (var fi = 0; fi < winExclusiveFonts.length; fi += 1) {
           maskedFontLookup[winExclusiveFonts[fi].toLowerCase()] = true;
+        }
+        var linuxFontLookup = {};
+        for (var li = 0; li < linuxSyntheticFonts.length; li += 1) {
+          linuxFontLookup[linuxSyntheticFonts[li][0].toLowerCase()] = true;
         }
         var fontCss = winExclusiveFonts
           .map(function (f) {
@@ -956,6 +989,14 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
               "@font-face{font-family:'" + f + "';font-weight:100 900;font-style:italic;src:local('__prismx_uninstalled_font__');}"
             );
           })
+          .concat(
+            linuxSyntheticFonts.map(function (pair) {
+              return (
+                "@font-face{font-family:'" + pair[0] + "';font-weight:100 900;font-style:normal;src:local('" + pair[1] + "');}" +
+                "@font-face{font-family:'" + pair[0] + "';font-weight:100 900;font-style:italic;src:local('" + pair[1] + "');}"
+              );
+            })
+          )
           .join('');
         var injectFontMaskInto = function (targetDoc) {
           try {
@@ -1022,33 +1063,109 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
             }
           }
         } catch (e) {}
+        var isFontInLookup = function (query, lookupMap) {
+          var parts = String(query).toLowerCase().split(',');
+          for (var pi = 0; pi < parts.length; pi += 1) {
+            var seg = parts[pi].trim();
+            var stripped = seg.replace(/^['"]+|['"]+$/g, '');
+            if (lookupMap[stripped]) return true;
+            var firstQuote = seg.search(/['"]/);
+            if (firstQuote !== -1) {
+              var quoted = seg.slice(firstQuote).replace(/^['"]+|['"]+$/g, '');
+              if (lookupMap[quoted]) return true;
+            } else {
+              var words = seg.split(' ');
+              for (var wi = 0; wi < words.length; wi += 1) {
+                var candidate = words.slice(wi).join(' ').trim();
+                if (lookupMap[candidate]) return true;
+              }
+            }
+          }
+          return false;
+        };
+        var rewriteCanvasFont = function (fontValue) {
+          if (typeof fontValue !== 'string' || !fontValue.trim()) return fontValue;
+          var parts = fontValue.split(',');
+          var headSeg = parts[0];
+          var qIdx = headSeg.search(/['"]/);
+          var prefix = '';
+          var firstFam = '';
+          if (qIdx !== -1) {
+            prefix = headSeg.slice(0, qIdx).trim();
+            firstFam = headSeg.slice(qIdx).trim();
+          } else {
+            var tokens = headSeg.trim().split(' ').filter(Boolean);
+            var sizeIdx = -1;
+            var kwSizes = {
+              'xx-small': true, 'x-small': true, 'small': true, 'medium': true,
+              'large': true, 'x-large': true, 'xx-large': true, 'xxx-large': true,
+              'larger': true, 'smaller': true
+            };
+            for (var ti = 0; ti < tokens.length; ti += 1) {
+              var tk = tokens[ti].toLowerCase();
+              var ch = tk.charAt(0);
+              if ((ch >= '0' && ch <= '9') || ch === '.' || kwSizes[tk]) {
+                sizeIdx = ti;
+                if (ti + 1 < tokens.length && tokens[ti + 1] === '/' && ti + 2 < tokens.length) {
+                  sizeIdx = ti + 2;
+                }
+              }
+            }
+            if (sizeIdx >= 0 && sizeIdx + 1 < tokens.length) {
+              prefix = tokens.slice(0, sizeIdx + 1).join(' ');
+              firstFam = tokens.slice(sizeIdx + 1).join(' ');
+            } else {
+              return fontValue;
+            }
+          }
+          if (!prefix || !firstFam) return fontValue;
+          var families = [firstFam].concat(parts.slice(1).map(function (p) { return p.trim(); })).filter(Boolean);
+          var filtered = [];
+          for (var ki = 0; ki < families.length; ki += 1) {
+            var famKey = families[ki].replace(/^['"]+|['"]+$/g, '').trim().toLowerCase();
+            if (!maskedFontLookup[famKey]) {
+              filtered.push(families[ki]);
+            }
+          }
+          if (filtered.length === families.length) return fontValue;
+          if (filtered.length === 0) filtered.push('sans-serif');
+          return prefix + ' ' + filtered.join(', ');
+        };
+        var wrapCanvasFontSetter = function (Ctor) {
+          try {
+            if (!Ctor || !Ctor.prototype) return;
+            var desc = Object.getOwnPropertyDescriptor(Ctor.prototype, 'font');
+            if (!desc || typeof desc.set !== 'function' || typeof desc.get !== 'function') return;
+            var origSet = desc.set;
+            var origGet = desc.get;
+            Object.defineProperty(Ctor.prototype, 'font', {
+              configurable: true,
+              enumerable: desc.enumerable,
+              get: maskAsNative(function getFont() {
+                return origGet.call(this);
+              }, 'get font'),
+              set: maskAsNative(function setFont(val) {
+                var next = val;
+                try {
+                  next = rewriteCanvasFont(val);
+                } catch (e) {
+                  next = val;
+                }
+                return origSet.call(this, next);
+              }, 'set font'),
+            });
+          } catch (e) {}
+        };
+        wrapCanvasFontSetter(typeof CanvasRenderingContext2D !== 'undefined' ? CanvasRenderingContext2D : null);
+        wrapCanvasFontSetter(typeof OffscreenCanvasRenderingContext2D !== 'undefined' ? OffscreenCanvasRenderingContext2D : null);
         try {
           if (typeof FontFaceSet !== 'undefined' && FontFaceSet.prototype && typeof FontFaceSet.prototype.check === 'function') {
             var origFontsCheck = FontFaceSet.prototype.check;
-            var isMaskedFontQuery = function (query) {
-              var parts = String(query).toLowerCase().split(',');
-              for (var pi = 0; pi < parts.length; pi += 1) {
-                var seg = parts[pi].trim();
-                var stripped = seg.replace(/^['"]+|['"]+$/g, '');
-                if (maskedFontLookup[stripped]) return true;
-                var firstQuote = seg.search(/['"]/);
-                if (firstQuote !== -1) {
-                  var quoted = seg.slice(firstQuote).replace(/^['"]+|['"]+$/g, '');
-                  if (maskedFontLookup[quoted]) return true;
-                } else {
-                  var words = seg.split(' ');
-                  for (var wi = 0; wi < words.length; wi += 1) {
-                    var candidate = words.slice(wi).join(' ').trim();
-                    if (maskedFontLookup[candidate]) return true;
-                  }
-                }
-              }
-              return false;
-            };
             FontFaceSet.prototype.check = maskAsNative(function check(font) {
               try {
-                if (typeof font === 'string' && isMaskedFontQuery(font)) {
-                  return false;
+                if (typeof font === 'string') {
+                  if (isFontInLookup(font, maskedFontLookup)) return false;
+                  if (isFontInLookup(font, linuxFontLookup)) return true;
                 }
               } catch (e) {}
               return origFontsCheck.apply(this, arguments);

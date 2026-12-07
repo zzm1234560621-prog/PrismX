@@ -3295,6 +3295,10 @@ describe('Clash API traffic, subscription refresher, rule codec & fingerprint pr
     assert.ok(script.includes('Segoe UI'));
     assert.ok(script.includes('Times New Roman'));
     assert.ok(script.includes('Microsoft YaHei'));
+    assert.ok(script.includes('Cascadia Code'));
+    assert.ok(script.includes('DejaVu Sans'));
+    assert.ok(script.includes('Liberation Sans'));
+    assert.ok(script.includes('CanvasRenderingContext2D'));
     assert.ok(script.includes('FontFaceSet'));
     assert.ok(script.includes('MutationObserver'));
     assert.ok(script.includes('contentDocument'));

@@ -182,6 +182,8 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **Synthetic Linux Font Persona & Canvas Font Probe Interception (v1.5.1)**:
+            - Expanded \`winExclusiveFonts\` under Linux OS emulation (including Segoe variants, Cascadia, DengXian/FangSong/KaiTi, Batang/Gulim/MingLiU, and legacy Windows system fonts), synthesized real Linux families (\`DejaVu Sans\`, \`Liberation Sans\`, \`Ubuntu\`, \`Cantarell\`, \`Noto Sans\`, \`FreeSans\`) via \`@font-face\`, hooked \`CanvasRenderingContext2D.prototype.font\` / \`OffscreenCanvasRenderingContext2D.prototype.font\` setters to strip masked Windows font names from Canvas width probes, and updated \`FontFaceSet.prototype.check\`.
           - **Normal Chrome Baseline & Full History Session Resume (v1.5.0)**:
             - **Anti-WAF Chrome Baseline (Works Even With Stealth Off)**: Strips \`Electron/\` and \`prismx/\` tokens from \`app.userAgentFallback\` and outbound \`User-Agent\` headers, normalizes \`Sec-CH-UA\` / \`navigator.userAgentData\` to include \`"Google Chrome"\`, enables \`disable-blink-features=AutomationControlled\`, and injects a lightweight \`window.chrome\` baseline shim.
             - **Full History Session Resume**: Non-incognito visits (including SPA navigations and live titles) persist \`{ partition, nodeId, fingerprintProtection, zoomFactor }\`. Clicking any history entry restores its exact Cookie jar, storage, outbound exit, fingerprint setting, and zoom level (plus \`+\` opens in a fresh isolated tab, and \`data:clearAll\` also cleans archived history partitions). Same-site \`target="_blank"\` links automatically share the active tab's persistent session partition.
