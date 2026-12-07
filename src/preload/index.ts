@@ -173,6 +173,7 @@ const api: ElectronAPI = {
   windowToggleFullscreen: () => ipcRenderer.invoke('window:toggleFullscreen'),
   windowClose: () => ipcRenderer.invoke('window:close'),
   windowIsMaximized: () => ipcRenderer.invoke('window:isMaximized'),
+  windowIsFullscreen: () => ipcRenderer.invoke('window:isFullscreen'),
   setWindowTheme: (theme: 'light' | 'dark') => ipcRenderer.invoke('window:setTheme', theme),
 
   // Push events
@@ -183,6 +184,7 @@ const api: ElectronAPI = {
   onLogAppended: (cb: (entry: LogEntry) => void) => subscribe('events:logAppended', cb),
   onTestProgress: (cb: (progress: BatchTestProgress) => void) => subscribe('events:testProgress', cb),
   onWindowMaximized: (cb: (maximized: boolean) => void) => subscribe('events:windowMaximized', cb),
+  onWindowFullscreen: (cb: (fullscreen: boolean) => void) => subscribe('events:windowFullscreen', cb),
   onDownloadsUpdated: (cb: (items: DownloadItem[]) => void) => subscribe('events:downloadsUpdated', cb),
   onFindResult: (cb: (result: FindResultPayload) => void) => subscribe('events:findResult', cb),
   onAgentLogAppended: (cb: (entry: AgentActionLogEntry) => void) =>

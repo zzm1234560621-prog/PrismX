@@ -94,6 +94,7 @@ export interface TabManagerCallbacks {
     partition?: string;
     title: string;
   }) => void;
+  onFullscreenChanged?: (fullscreen: boolean) => void;
   onSessionCreated?: (ses: Session) => Promise<void> | void;
   onProxyFallbackWarning?: (requestedTargetId: string) => void;
   getBrowserSettings?: () => BrowserSettings;
@@ -202,6 +203,13 @@ export class TabManager {
   private splitRightBounds: ViewportBounds | null = null;
   private browserVisible = true;
   private backgroundColor = '#ffffff';
+  private htmlFullscreenTabId: string | null = null;
+  private windowFullscreen = false;
+  private readonly onWindowResizeBound = () => {
+    if (this.htmlFullscreenTabId || this.windowFullscreen) {
+      this.syncViewAttachment();
+    }
+  };
   private readonly tabLruOrder: string[] = [];
   private readonly portGeoCache = new Map<number, CachedPortGeo>();
   private readonly pendingPortGeo = new Map<number, Promise<void>>();
@@ -220,8 +228,28 @@ export class TabManager {
     this.getNodes = getNodes;
     this.callbacks =
       typeof callbacksOrFn === 'function' ? { onTabsChanged: callbacksOrFn } : callbacksOrFn;
+    this.win.on('resize', this.onWindowResizeBound);
     if (this.callbacks.enableSpareTab) {
       this.scheduleSpareWarmup(350);
+    }
+  }
+
+  setWindowFullscreen(fullscreen: boolean): void {
+    this.windowFullscreen = Boolean(fullscreen);
+    this.syncViewAttachment();
+  }
+
+  private getFullWindowBounds(): ViewportBounds {
+    try {
+      const [cw, ch] = this.win.getContentSize();
+      return {
+        x: 0,
+        y: 0,
+        width: Math.max(1, cw),
+        height: Math.max(1, ch),
+      };
+    } catch {
+      return { x: 0, y: 0, width: 1280, height: 800 };
     }
   }
 
@@ -485,6 +513,10 @@ export class TabManager {
     if (this.splitTabId === tabId) {
       this.splitTabId = null;
     }
+    if (this.htmlFullscreenTabId === tabId) {
+      this.htmlFullscreenTabId = null;
+      this.callbacks.onFullscreenChanged?.(this.windowFullscreen);
+    }
 
     try {
       tab.view.setVisible(false);
@@ -521,6 +553,10 @@ export class TabManager {
     this.activeTabId = tabId;
     if (this.splitTabId === tabId) {
       this.splitTabId = null;
+    }
+    if (this.htmlFullscreenTabId && this.htmlFullscreenTabId !== tabId) {
+      this.htmlFullscreenTabId = null;
+      this.callbacks.onFullscreenChanged?.(this.windowFullscreen);
     }
     this.syncViewAttachment();
     this.emitTabs();
@@ -809,6 +845,10 @@ export class TabManager {
     const active = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
     if (!active || active.state.url === HOME_URL) return;
     if (this.win.isDestroyed() || active.view.webContents.isDestroyed()) return;
+    if (this.htmlFullscreenTabId === active.state.id) {
+      active.view.setBounds(this.getFullWindowBounds());
+      return;
+    }
     if (!this.attachedTabIds.has(active.state.id)) {
       this.syncViewAttachment();
       return;
@@ -958,6 +998,10 @@ export class TabManager {
     if (this.splitTabId === tabId) {
       this.splitTabId = null;
     }
+    if (this.htmlFullscreenTabId === tabId) {
+      this.htmlFullscreenTabId = null;
+      this.callbacks.onFullscreenChanged?.(this.windowFullscreen);
+    }
 
     try {
       tab.view.setVisible(false);
@@ -1032,6 +1076,9 @@ export class TabManager {
   }
 
   destroy(): void {
+    try {
+      this.win.removeListener('resize', this.onWindowResizeBound);
+    } catch {}
     if (this.spareWarmupTimer) {
       clearTimeout(this.spareWarmupTimer);
       this.spareWarmupTimer = null;
@@ -1093,8 +1140,13 @@ export class TabManager {
     const hasPositiveSize = (b: ViewportBounds | null): b is ViewportBounds =>
       Boolean(b && b.width > 0 && b.height > 0);
 
+    const htmlFsTab = this.htmlFullscreenTabId ? this.tabs.get(this.htmlFullscreenTabId) : undefined;
+
     if (this.browserVisible) {
-      if (split) {
+      if (htmlFsTab && !htmlFsTab.view.webContents.isDestroyed()) {
+        desired.set(htmlFsTab.state.id, { tab: htmlFsTab, bounds: this.getFullWindowBounds() });
+        this.touchTabLru(htmlFsTab.state.id);
+      } else if (split) {
         if (active && active.state.url !== HOME_URL && hasPositiveSize(this.splitLeftBounds)) {
           desired.set(active.state.id, { tab: active, bounds: this.splitLeftBounds });
           this.touchTabLru(active.state.id);
@@ -2121,6 +2173,39 @@ export class TabManager {
       }
     };
 
+    const onEnterHtmlFullscreen = () => {
+      if (!this.isLive(tab)) return;
+      this.htmlFullscreenTabId = tab.state.id;
+      this.activeTabId = tab.state.id;
+      this.callbacks.onFullscreenChanged?.(true);
+      this.syncViewAttachment();
+    };
+
+    const onLeaveHtmlFullscreen = () => {
+      if (this.htmlFullscreenTabId === tab.state.id) {
+        this.htmlFullscreenTabId = null;
+      }
+      this.callbacks.onFullscreenChanged?.(this.windowFullscreen);
+      this.syncViewAttachment();
+    };
+
+    const onBeforeInput = (event: Electron.Event, input: Electron.Input) => {
+      if (
+        input.type === 'keyDown' &&
+        input.key === 'F11' &&
+        !input.control &&
+        !input.alt &&
+        !input.meta &&
+        !this.win.isDestroyed()
+      ) {
+        event.preventDefault();
+        this.win.setFullScreen(!this.win.isFullScreen());
+      }
+    };
+
+    wc.on('enter-html-full-screen', onEnterHtmlFullscreen);
+    wc.on('leave-html-full-screen', onLeaveHtmlFullscreen);
+    wc.on('before-input-event', onBeforeInput);
     wc.on('context-menu', onContextMenu);
     wc.on('found-in-page', onFindInPage);
     wc.on('page-title-updated', onTitleUpdated);
@@ -2134,6 +2219,9 @@ export class TabManager {
 
     return () => {
       if (wc.isDestroyed()) return;
+      wc.removeListener('enter-html-full-screen', onEnterHtmlFullscreen);
+      wc.removeListener('leave-html-full-screen', onLeaveHtmlFullscreen);
+      wc.removeListener('before-input-event', onBeforeInput);
       wc.removeListener('context-menu', onContextMenu);
       wc.removeListener('found-in-page', onFindInPage);
       wc.removeListener('page-title-updated', onTitleUpdated);

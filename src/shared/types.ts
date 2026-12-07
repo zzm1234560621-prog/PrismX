@@ -641,6 +641,7 @@ export interface ElectronAPI {
   windowToggleFullscreen: () => Promise<boolean>;
   windowClose: () => Promise<void>;
   windowIsMaximized: () => Promise<boolean>;
+  windowIsFullscreen?: () => Promise<boolean>;
   setWindowTheme?: (theme: 'light' | 'dark') => Promise<void>;
 
   // Subscriptions to Main push events
@@ -649,6 +650,7 @@ export interface ElectronAPI {
   onLogAppended: (cb: (entry: LogEntry) => void) => () => void;
   onTestProgress: (cb: (progress: BatchTestProgress) => void) => () => void;
   onWindowMaximized: (cb: (maximized: boolean) => void) => () => void;
+  onWindowFullscreen?: (cb: (fullscreen: boolean) => void) => () => void;
   onDownloadsUpdated: (cb: (items: DownloadItem[]) => void) => () => void;
   onFindResult: (cb: (result: FindResultPayload) => void) => () => void;
   onAgentLogAppended: (cb: (entry: AgentActionLogEntry) => void) => () => void;

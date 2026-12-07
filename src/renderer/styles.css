@@ -102,6 +102,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   background: var(--surface-0);
 }
 
+.app-shell.is-fullscreen .edge-tabstrip,
+.app-shell.is-fullscreen .edge-toolbar {
+  display: none;
+}
+
 .app-content {
   flex: 1;
   min-height: 0;

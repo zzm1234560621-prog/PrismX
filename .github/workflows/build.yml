@@ -182,6 +182,8 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **True Edge-to-Edge Fullscreen (v1.5.4)**:
+            - Hides `.edge-tabstrip` and `.edge-toolbar` when entering HTML5 video fullscreen (e.g., YouTube) or `F11` window fullscreen, sizes the active `WebContentsView` cleanly to `(0, 0, contentWidth, contentHeight)` (`enter-html-full-screen` / `leave-html-full-screen` / `resize`), and forwards `F11` keystrokes from focused webviews to toggle fullscreen.
           - **Drag Link to New Tab, Webpage Context Menu & Full Session Inheritance (v1.5.3)**:
             - **Drag Links Anywhere on Tab Strip**: Dragging any webpage link onto the tab bar or \`+\` button opens a new tab inserted immediately after the source tab (automatically disabling \`-webkit-app-region: drag\` while a link drag is active).
             - **Native Webpage Right-Click Context Menu**: Right-clicking a webpage link, selection, or input now offers "Open in new tab (keep cookies & config)", "Open in background tab", "Open in fresh isolated session", "Copy link address", text search, edit actions, navigation, and Inspect.

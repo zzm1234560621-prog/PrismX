@@ -110,6 +110,7 @@ export default function App() {
   const [rightPanel, setRightPanel] = useState<RightPanelMode>(null);
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [isMaximized, setIsMaximized] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [overlays, setOverlays] = useState<string[]>([]);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -246,13 +247,14 @@ export default function App() {
       return;
     }
     try {
-      const [state, tabsPayload, initialLogs, initialAgentLogs, initialDownloads, maxState] = await Promise.all([
+      const [state, tabsPayload, initialLogs, initialAgentLogs, initialDownloads, maxState, fsState] = await Promise.all([
         api.getState(),
         api.getTabs(),
         api.getLogs(),
         api.getAgentLogs().catch(() => []),
         api.getDownloads().catch(() => []),
         api.windowIsMaximized().catch(() => false),
+        api.windowIsFullscreen?.().catch(() => false) ?? Promise.resolve(false),
       ]);
       setSnapshot(state);
       if (state.browserSettings?.uiLanguage) {
@@ -265,6 +267,7 @@ export default function App() {
       setAgentLogs(initialAgentLogs.slice(0, 200));
       setDownloads(initialDownloads);
       setIsMaximized(maxState);
+      setIsFullscreen(Boolean(fsState));
       setLoadError(null);
     } catch (err) {
       setLoadError(errorMessage(err));
@@ -339,6 +342,7 @@ export default function App() {
     });
     const offFind = api.onFindResult((res) => setFindResult(res));
     const offMax = api.onWindowMaximized((max) => setIsMaximized(max));
+    const offFullscreen = api.onWindowFullscreen?.((fs) => setIsFullscreen(Boolean(fs)));
     const offSubRefreshed = api.onSubscriptionRefreshed?.((notice) => {
       void api.getState().then(setSnapshot).catch(() => {});
       if (notice.error) {
@@ -371,6 +375,7 @@ export default function App() {
       offDownloads();
       offFind();
       offMax();
+      offFullscreen?.();
       offSubRefreshed?.();
     };
   }, [notify]);
@@ -982,7 +987,7 @@ export default function App() {
 
   return (
     <UiContext.Provider value={uiApi}>
-      <div className={`app-shell${isMac ? ' is-darwin' : ''}${dropHighlight ? ' is-drop-target' : ''}`}>
+      <div className={`app-shell${isMac ? ' is-darwin' : ''}${dropHighlight ? ' is-drop-target' : ''}${isFullscreen && view === 'browser' ? ' is-fullscreen' : ''}`}>
         {dropHighlight ? (
           <div className="window-drop-banner">{t('松开鼠标将标签页合并到此窗口', 'Drop to merge tab into this window')}</div>
         ) : null}

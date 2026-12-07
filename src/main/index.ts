@@ -2597,6 +2597,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('window:isMaximized', (event) =>
     Boolean(getWindowContext(event)?.win.isMaximized())
   );
+  ipcMain.handle('window:isFullscreen', (event) =>
+    Boolean(getWindowContext(event)?.win.isFullScreen())
+  );
   ipcMain.handle('window:setTheme', (event, theme: 'light' | 'dark') => {
     getWindowContext(event)?.tabManager.setThemeBackground(theme === 'dark' ? 'dark' : 'light');
   });
@@ -2907,6 +2910,14 @@ async function createBrowserWindow(options?: {
   win.on('unmaximize', () => {
     safeSend(win, 'events:windowMaximized', false);
   });
+  win.on('enter-full-screen', () => {
+    tm.setWindowFullscreen(true);
+    safeSend(win, 'events:windowFullscreen', true);
+  });
+  win.on('leave-full-screen', () => {
+    tm.setWindowFullscreen(false);
+    safeSend(win, 'events:windowFullscreen', false);
+  });
 
   let historyBroadcastTimer: NodeJS.Timeout | null = null;
   const scheduleHistoryBroadcast = () => {
@@ -2929,6 +2940,9 @@ async function createBrowserWindow(options?: {
     },
     onTabsChanged: (payload) => {
       safeSend(win, 'events:tabsUpdated', payload);
+    },
+    onFullscreenChanged: (fullscreen) => {
+      safeSend(win, 'events:windowFullscreen', fullscreen);
     },
     onFindResult: (result) => {
       safeSend(win, 'events:findResult', result);
