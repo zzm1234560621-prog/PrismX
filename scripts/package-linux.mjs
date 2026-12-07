@@ -103,7 +103,7 @@ fs.mkdirSync(stagingDir, { recursive: true });
 
 try {
   console.log(`Copying Electron runtime -> ${rel(stagingDir)}`);
-  fs.cpSync(electronDist, stagingDir, { recursive: true });
+  fs.cpSync(electronDist, stagingDir, { recursive: true, verbatimSymlinks: true });
 
   // Drop the stock "electron default app" so only PrismX boots.
   const defaultAsar = path.join(resourcesDir, 'default_app.asar');

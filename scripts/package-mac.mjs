@@ -50,6 +50,36 @@ function commandExists(command) {
   }
 }
 
+function copyBundlePreservingSymlinks(src, dest) {
+  if (process.platform === 'darwin' && commandExists('ditto')) {
+    execFileSync('ditto', [src, dest], { stdio: 'inherit' });
+    return;
+  }
+  fs.cpSync(src, dest, { recursive: true, verbatimSymlinks: true });
+}
+
+function assertNoBrokenOrAbsoluteSymlinks(bundleDir) {
+  const queue = [bundleDir];
+  while (queue.length > 0) {
+    const currentDir = queue.pop();
+    for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isSymbolicLink()) {
+        const target = fs.readlinkSync(fullPath);
+        if (path.isAbsolute(target)) {
+          throw new Error(`Found absolute symlink inside bundle: ${rel(fullPath)} -> ${target}`);
+        }
+        const resolved = path.resolve(path.dirname(fullPath), target);
+        if (!fs.existsSync(resolved)) {
+          throw new Error(`Found broken symlink inside bundle: ${rel(fullPath)} -> ${target}`);
+        }
+      } else if (entry.isDirectory()) {
+        queue.push(fullPath);
+      }
+    }
+  }
+}
+
 const archFlag = readFlag('arch');
 if (archFlag !== null && !normalizeArch(archFlag)) {
   fail(`invalid --arch value "${archFlag}" (expected x64 or arm64)`);
@@ -196,7 +226,7 @@ fs.mkdirSync(stagingDir, { recursive: true });
 let executableName = 'Electron';
 try {
   console.log(`Copying Electron.app -> ${rel(stagedAppDir)}`);
-  fs.cpSync(electronAppSrc, stagedAppDir, { recursive: true });
+  copyBundlePreservingSymlinks(electronAppSrc, stagedAppDir);
 
   // Drop the stock "electron default app" so only PrismX boots.
   const defaultAsar = path.join(resourcesDir, 'default_app.asar');
@@ -254,7 +284,10 @@ try {
     path.join(root, 'dist', 'preload', 'tab-stealth.cjs'),
     path.join(appRoot, 'dist', 'preload', 'tab-stealth.cjs')
   );
-  fs.cpSync(path.join(root, 'dist', 'renderer'), path.join(appRoot, 'dist', 'renderer'), { recursive: true });
+  fs.cpSync(path.join(root, 'dist', 'renderer'), path.join(appRoot, 'dist', 'renderer'), {
+    recursive: true,
+    verbatimSymlinks: true,
+  });
 
   const binOutDir = path.join(resourcesDir, 'bin');
   fs.mkdirSync(binOutDir, { recursive: true });
@@ -266,6 +299,15 @@ try {
   fs.mkdirSync(scriptsOutDir, { recursive: true });
   fs.copyFileSync(path.join(root, 'scripts', 'tun-helper.cjs'), path.join(scriptsOutDir, 'tun-helper.cjs'));
   fs.copyFileSync(path.join(root, 'dist', 'mcp', 'server.cjs'), path.join(scriptsOutDir, 'mcp-server.cjs'));
+
+  assertNoBrokenOrAbsoluteSymlinks(stagedAppDir);
+
+  if (process.platform === 'darwin' && commandExists('codesign')) {
+    execFileSync('codesign', ['--force', '--sign', '-', singboxOut], { stdio: 'inherit' });
+    execFileSync('codesign', ['--force', '--deep', '--sign', '-', stagedAppDir], { stdio: 'inherit' });
+    execFileSync('codesign', ['--verify', '--deep', '--strict', stagedAppDir], { stdio: 'inherit' });
+    console.log(`Ad-hoc code signed and verified: ${rel(stagedAppDir)}`);
+  }
 
   let movedOldToBackup = false;
   if (fs.existsSync(outDir)) {
@@ -309,17 +351,36 @@ try {
 let dmgPath = null;
 if (wantDmg && process.platform === 'darwin' && commandExists('hdiutil')) {
   const target = path.join(root, 'release', `PrismX-${version}-darwin-${arch}.dmg`);
+  const dmgStagingDir = path.join(releaseRoot, `.PrismX-darwin-${arch}.dmg-staging`);
   try {
     if (fs.existsSync(target)) fs.rmSync(target, { force: true });
+    if (fs.existsSync(dmgStagingDir)) fs.rmSync(dmgStagingDir, { recursive: true, force: true });
+    fs.mkdirSync(dmgStagingDir, { recursive: true });
+    copyBundlePreservingSymlinks(appDir, path.join(dmgStagingDir, 'PrismX.app'));
+    fs.symlinkSync('/Applications', path.join(dmgStagingDir, 'Applications'));
+
     console.log(`Creating DMG -> ${rel(target)}`);
-    execFileSync(
-      'hdiutil',
-      ['create', '-volname', 'PrismX', '-srcfolder', appDir, '-ov', '-format', 'UDZO', target],
-      { stdio: 'inherit' }
-    );
+    const createArgs = ['create', '-volname', 'PrismX', '-srcfolder', dmgStagingDir, '-ov', '-format', 'UDZO', target];
+    try {
+      execFileSync('hdiutil', createArgs, { stdio: 'inherit' });
+    } catch {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+      execFileSync('hdiutil', createArgs, { stdio: 'inherit' });
+    }
     dmgPath = target;
   } catch (err) {
+    if (process.env.CI) {
+      throw err;
+    }
     console.warn(`package-mac: DMG creation failed (${err.message}); the .app bundle is still usable.`);
+  } finally {
+    if (fs.existsSync(dmgStagingDir)) {
+      try {
+        fs.rmSync(dmgStagingDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup
+      }
+    }
   }
 }
 
