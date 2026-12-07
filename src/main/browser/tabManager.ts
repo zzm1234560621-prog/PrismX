@@ -14,6 +14,7 @@ import type {
 } from '../../shared/types';
 import { extractCountryCode, resolveTargetNode } from '../../shared/countryGroups';
 import { computeCountryAutoPorts } from '../core/configBuilder';
+import { lookupExitInfo } from '../core/nodeTester';
 import { resolveLocaleForTarget, type CountryLocaleProfile } from '../../shared/countryLocale';
 import {
   buildFingerprintInjectionScript,
@@ -29,6 +30,30 @@ export const HOME_TITLE = '新标签页';
 const DIRECT_NODE_ID = 'direct';
 const DEFAULT_ACCEPT_LANGUAGE = 'en-US,en;q=0.9';
 const MAX_ATTACHED_WEB_TABS = 6;
+const PORT_GEO_TTL_MS = 5 * 60 * 1000;
+
+interface CachedPortGeo {
+  timezone?: string;
+  lat?: number;
+  lon?: number;
+  fetchedAt: number;
+}
+
+function resolveTabStealthPreloadPath(): string | undefined {
+  const candidates = [
+    path.resolve(__dirname, '../preload/tab-stealth.cjs'),
+    path.join(process.cwd(), 'dist', 'preload', 'tab-stealth.cjs'),
+  ];
+  try {
+    candidates.splice(1, 0, path.join(app.getAppPath(), 'dist', 'preload', 'tab-stealth.cjs'));
+  } catch {}
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {}
+  }
+  return undefined;
+}
 
 export interface TabsChangedPayload {
   tabs: BrowserTabState[];
@@ -157,6 +182,9 @@ export class TabManager {
   private browserVisible = true;
   private backgroundColor = '#ffffff';
   private readonly tabLruOrder: string[] = [];
+  private readonly portGeoCache = new Map<number, CachedPortGeo>();
+  private readonly pendingPortGeo = new Map<number, Promise<void>>();
+  private readonly stealthPreloadPath = resolveTabStealthPreloadPath();
   private spareView: { id: string; partition: string; ses: Session; view: WebContentsView } | null =
     null;
   private spareWarmupTimer: NodeJS.Timeout | null = null;
@@ -211,6 +239,7 @@ export class TabManager {
             contextIsolation: true,
             sandbox: true,
             nodeIntegration: false,
+            ...(this.stealthPreloadPath ? { preload: this.stealthPreloadPath } : {}),
           },
         });
         try {
@@ -312,6 +341,7 @@ export class TabManager {
           contextIsolation: true,
           sandbox: true,
           nodeIntegration: false,
+          ...(this.stealthPreloadPath ? { preload: this.stealthPreloadPath } : {}),
         },
       });
     try {
@@ -464,7 +494,23 @@ export class TabManager {
     this.syncViewAttachment();
     this.emitTabs();
 
-    void this.loadInTab(tab, target);
+    const browserSettings = this.callbacks.getBrowserSettings?.();
+    const needsEmulationPrep =
+      Boolean(
+        browserSettings?.ultimateStealthMode ||
+          tab.state.fingerprintProtection ||
+          browserSettings?.alignLocaleWithExit,
+      ) &&
+      (!tab.appliedTimezone || (tab.appliedPort !== null && !this.portGeoCache.has(tab.appliedPort)));
+
+    if (needsEmulationPrep) {
+      void (async () => {
+        await this.applyLocaleEmulation(tab);
+        await this.loadInTab(tab, target);
+      })();
+    } else {
+      void this.loadInTab(tab, target);
+    }
   }
 
   goBack(tabId: string): void {
@@ -1061,6 +1107,50 @@ export class TabManager {
     this.emitTabsTimer.unref?.();
   }
 
+  private async ensurePortGeo(port: number | null, timeoutMs = 1500): Promise<void> {
+    if (!port) return;
+    const cached = this.portGeoCache.get(port);
+    if (cached && Date.now() - cached.fetchedAt < PORT_GEO_TTL_MS) {
+      return;
+    }
+    const existing = this.pendingPortGeo.get(port);
+    if (existing) {
+      await existing;
+      return;
+    }
+    const task = (async () => {
+      try {
+        const info = await lookupExitInfo(port, timeoutMs);
+        if (info?.timezone || typeof info?.lat === 'number') {
+          this.portGeoCache.set(port, {
+            timezone: info.timezone,
+            lat: info.lat,
+            lon: info.lon,
+            fetchedAt: Date.now(),
+          });
+        }
+      } catch {
+        // Non-fatal; fallback to country default coordinates/timezone.
+      } finally {
+        this.pendingPortGeo.delete(port);
+      }
+    })();
+    this.pendingPortGeo.set(port, task);
+    await task;
+  }
+
+  getInjectionScriptForWebContents(webContentsId: number): string | null {
+    for (const tab of this.tabs.values()) {
+      if (tab.view.webContents.isDestroyed()) continue;
+      if (tab.view.webContents.id !== webContentsId) continue;
+      if (tab.state.url === HOME_URL) return null;
+      const fp = this.resolveEffectiveFingerprint(tab);
+      tab.activeFingerprint = fp;
+      return fp ? buildFingerprintInjectionScript(fp) : null;
+    }
+    return null;
+  }
+
   async refreshLocaleAlignment(): Promise<void> {
     await Promise.all([...this.tabs.values()].map((tab) => this.applyLocaleEmulation(tab)));
   }
@@ -1068,11 +1158,27 @@ export class TabManager {
   private resolveTabLocale(
     nodeId: string,
     forceForFingerprint = false,
+    appliedPort: number | null = null,
   ): CountryLocaleProfile | null {
     if (!forceForFingerprint && !this.callbacks.getBrowserSettings?.().alignLocaleWithExit) {
       return null;
     }
-    return resolveLocaleForTarget(this.getNodes(), nodeId);
+    const resolved = resolveLocaleForTarget(this.getNodes(), nodeId);
+    if (!resolved) return null;
+
+    if (appliedPort) {
+      const cached = this.portGeoCache.get(appliedPort);
+      if (cached && Date.now() - cached.fetchedAt < PORT_GEO_TTL_MS) {
+        return {
+          ...resolved,
+          ...(cached.timezone ? { timezone: cached.timezone } : {}),
+          ...(typeof cached.lat === 'number' && typeof cached.lon === 'number'
+            ? { latitude: cached.lat, longitude: cached.lon }
+            : {}),
+        };
+      }
+    }
+    return resolved;
   }
 
   private resolveEffectiveFingerprint(tab: ManagedTab): TabFingerprintProfile | null {
@@ -1081,7 +1187,7 @@ export class TabManager {
     const fpEnabled = ultimateStealth || Boolean(tab.state.fingerprintProtection);
     if (!fpEnabled) return null;
 
-    const localeProfile = this.resolveTabLocale(tab.state.nodeId, true);
+    const localeProfile = this.resolveTabLocale(tab.state.nodeId, true, tab.appliedPort);
     const stealthOs = settings?.stealthOsProfile ?? 'auto';
     const osOverride: 'host' | 'win' | 'mac' | 'linux' =
       stealthOs === 'auto'
@@ -1099,6 +1205,35 @@ export class TabManager {
   private bindLocaleHeadersForSession(ses: Session): void {
     if (this.localeBoundSessions.has(ses)) return;
     this.localeBoundSessions.add(ses);
+
+    ses.webRequest.onBeforeRequest((details, callback) => {
+      let tab: ManagedTab | undefined;
+      for (const candidate of this.tabs.values()) {
+        if (candidate.ses === ses) {
+          tab = candidate;
+          break;
+        }
+      }
+      if (
+        tab &&
+        this.callbacks.getBrowserSettings?.().ultimateStealthMode &&
+        tab.state.nodeId !== DIRECT_NODE_ID
+      ) {
+        const url = details.url || '';
+        if (/^https?:\/\/\[/i.test(url)) {
+          callback({ cancel: true });
+          return;
+        }
+        try {
+          const host = new URL(url).hostname;
+          if (/(?:^|\.)(?:ipv6|ip6|v6)\./i.test(host)) {
+            callback({ cancel: true });
+            return;
+          }
+        } catch {}
+      }
+      callback({});
+    });
 
     const STRIPPED_STEALTH_HEADERS = new Set([
       'accept-language',
@@ -1246,9 +1381,22 @@ export class TabManager {
     const wc = tab.view.webContents;
     if (wc.isDestroyed() || wc.isDevToolsOpened()) return;
 
+    const settings = this.callbacks.getBrowserSettings?.();
+    const shouldLookupPortGeo =
+      tab.appliedPort !== null &&
+      tab.state.nodeId !== DIRECT_NODE_ID &&
+      Boolean(
+        settings?.ultimateStealthMode ||
+          tab.state.fingerprintProtection ||
+          settings?.alignLocaleWithExit,
+      );
+    if (shouldLookupPortGeo) {
+      await this.ensurePortGeo(tab.appliedPort, 1500);
+    }
+
     const fp = this.resolveEffectiveFingerprint(tab);
     tab.activeFingerprint = fp;
-    const localeProfile = this.resolveTabLocale(tab.state.nodeId, Boolean(fp));
+    const localeProfile = this.resolveTabLocale(tab.state.nodeId, Boolean(fp), tab.appliedPort);
 
     if (
       !fp &&

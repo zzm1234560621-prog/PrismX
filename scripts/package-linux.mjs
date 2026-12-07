@@ -69,6 +69,7 @@ const requiredFiles = [
   path.join(electronDist, 'electron'),
   path.join(root, 'dist', 'main', 'index.cjs'),
   path.join(root, 'dist', 'preload', 'index.cjs'),
+  path.join(root, 'dist', 'preload', 'tab-stealth.cjs'),
   path.join(root, 'dist', 'mcp', 'server.cjs'),
   path.join(root, 'dist', 'renderer', 'index.html'),
   path.join(root, 'bin', 'sing-box'),

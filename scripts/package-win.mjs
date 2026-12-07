@@ -12,6 +12,7 @@ const requiredFiles = [
   path.join(electronDist, 'electron.exe'),
   path.join(root, 'dist', 'main', 'index.cjs'),
   path.join(root, 'dist', 'preload', 'index.cjs'),
+  path.join(root, 'dist', 'preload', 'tab-stealth.cjs'),
   path.join(root, 'dist', 'mcp', 'server.cjs'),
   path.join(root, 'dist', 'renderer', 'index.html'),
   path.join(root, 'bin', 'sing-box.exe'),
@@ -69,6 +70,10 @@ try {
   fs.copyFileSync(
     path.join(root, 'dist', 'preload', 'index.cjs'),
     path.join(appDir, 'dist', 'preload', 'index.cjs')
+  );
+  fs.copyFileSync(
+    path.join(root, 'dist', 'preload', 'tab-stealth.cjs'),
+    path.join(appDir, 'dist', 'preload', 'tab-stealth.cjs')
   );
   fs.cpSync(
     path.join(root, 'dist', 'renderer'),

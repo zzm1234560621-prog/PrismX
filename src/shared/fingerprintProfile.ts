@@ -365,6 +365,7 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
     defineNavigatorGetter('doNotTrack', function () { return null; });
     defineNavigatorGetter('pdfViewerEnabled', function () { return true; });
     defineNavigatorGetter('vendor', function () { return 'Google Inc.'; });
+    defineNavigatorGetter('maxTouchPoints', function () { return 0; });
     defineNavigatorGetter('platform', function () { return profile.platform; });
     defineNavigatorGetter('hardwareConcurrency', function () { return profile.hardwareConcurrency; });
     defineNavigatorGetter('deviceMemory', function () { return profile.deviceMemory; });
@@ -691,6 +692,43 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
             return rect;
           }
         }, 'getBoundingClientRect');
+      }
+    } catch (e) {}
+
+    // Mask Windows-exclusive Latin probe fonts when emulating desktop Linux so sites
+    // like Whoer do not flag "Fonts: Windows" under OS: Linux (never mask CJK fonts).
+    try {
+      if (profile.osFamily === 'linux' && typeof document !== 'undefined') {
+        var winLatinFonts = [
+          'Segoe UI', 'Segoe Print', 'Segoe Script', 'Segoe UI Symbol',
+          'Calibri', 'Cambria', 'Candara', 'Consolas', 'Constantia', 'Corbel',
+          'Ebrima', 'Franklin Gothic Medium', 'Gabriola', 'Leelawadee UI',
+          'Lucida Console', 'Marlett', 'Microsoft Sans Serif',
+          'MS Reference Sans Serif', 'MS Sans Serif', 'Palatino Linotype',
+          'Sylfaen', 'Tahoma', 'Trebuchet MS', 'Verdana',
+          'Webdings', 'Wingdings', 'Wingdings 2', 'Wingdings 3'
+        ];
+        var fontCss = winLatinFonts
+          .map(function (f) {
+            return "@font-face{font-family:'" + f + "';src:local('__prismx_uninstalled_font__');}";
+          })
+          .join('');
+        var injectFontMask = function () {
+          try {
+            if (document.getElementById('__prismx_font_mask')) return;
+            var rootEl = document.head || document.documentElement;
+            if (!rootEl) return;
+            var styleEl = document.createElement('style');
+            styleEl.id = '__prismx_font_mask';
+            styleEl.textContent = fontCss;
+            rootEl.appendChild(styleEl);
+          } catch (e) {}
+        };
+        if (document.head || document.documentElement) {
+          injectFontMask();
+        } else if (typeof document.addEventListener === 'function') {
+          document.addEventListener('DOMContentLoaded', injectFontMask, { once: true });
+        }
       }
     } catch (e) {}
 

@@ -3290,6 +3290,10 @@ describe('Clash API traffic, subscription refresher, rule codec & fingerprint pr
     assert.ok(script.includes('getBattery'));
     assert.ok(script.includes('enumerateDevices'));
     assert.ok(script.includes('doNotTrack'));
+    assert.ok(script.includes('maxTouchPoints'));
+    assert.ok(script.includes('__prismx_font_mask'));
+    assert.equal(script.includes('Microsoft YaHei'), false);
+    assert.equal(script.includes('SimSun'), false);
     assert.ok(script.includes('maskAsNative'));
     assert.doesNotThrow(() => {
       new Function(script);
@@ -3929,6 +3933,12 @@ describe('Security warnings, secret encryption, browser urltest, Bypass CN & spe
     assert.equal(autoPorts.get('JP'), COUNTRY_AUTO_PORT_START);
 
     const browserCfg = buildBrowserConfig(nodes, { enableCountryUrltest: true });
+    assert.equal(browserCfg.dns.strategy, 'ipv4_only');
+    assert.ok(
+      browserCfg.route.rules.some(
+        (r) => Array.isArray(r.ip_cidr) && r.ip_cidr.includes('::/0') && r.action === 'reject'
+      )
+    );
     assert.ok(browserCfg.inbounds.some((i) => i.tag === 'in-auto-JP' && i.listen_port === COUNTRY_AUTO_PORT_START));
     const autoJp = browserCfg.outbounds.find((o) => o.tag === 'auto-JP');
     assert.ok(autoJp && autoJp.type === 'urltest');

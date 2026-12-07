@@ -182,6 +182,10 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **Bulletproof Stealth Preload, Live Port-City Timezone, Font Mask & IPv6 Guard (v1.4.5)**:
+            - **Main-World Preload Injection (\`tab-stealth.cjs\`)**: Sandboxed preload synchronously fetches the active stealth script via \`ipcRenderer.sendSync\` and executes it in the page's main world at \`document-start\` — never dropped across \`about:home\` or cross-origin renderer swaps (fixes real GPU, CPU cores, and \`touch 10\` leaks).
+            - **Live Per-Port City Timezone Alignment**: Resolves actual exit \`timezone\` / coordinates through the tab's real proxy port (including \`40001+\` \`urltest\` groups) before navigation, eliminating East/Central/West timezone mismatches (e.g. Kansas City \`America/Chicago\` vs \`America/Los_Angeles\`).
+            - **Windows Latin Font Mask + IPv6 Leak Guard**: Masks Windows-exclusive Latin probe fonts when emulating Linux without affecting CJK typography, blocks proxied IPv6 probes via \`webRequest\` + browser-core \`ipv4_only\` / \`::/0\` reject, and sets \`navigator.maxTouchPoints = 0\`.
           - **Spare Pre-Warmed Tabs, LRU Instant Switch & Silky UI Motion (v1.4.4)**:
             - **Chromium Engine Boost + Spare Tab Warmup**: Enabled \`BackForwardCache\`, \`ParallelDownloading\`, smooth scrolling, GPU rasterization/zero-copy, and a pre-warmed spare \`WebContentsView\` so new tabs and links open without cold renderer spawn delay.
             - **Zero-Flicker LRU Tab Keep-Attached + Dark-Safe Views**: Keeps up to 6 recently active web tabs attached in compositor memory while syncing Dark/Light backgrounds to \`WebContentsView\`, coalesces tab IPC at 16ms, and rAF-dedupes ResizeObserver bounds updates.

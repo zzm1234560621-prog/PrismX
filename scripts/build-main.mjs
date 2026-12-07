@@ -30,6 +30,17 @@ await esbuild.build({
 });
 
 await esbuild.build({
+  entryPoints: [path.join(root, 'src/preload/tabStealth.ts')],
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  target: 'node22',
+  outfile: path.join(root, 'dist/preload/tab-stealth.cjs'),
+  external: ['electron'],
+  sourcemap: false,
+});
+
+await esbuild.build({
   entryPoints: [path.join(root, 'src/mcp/server.ts')],
   bundle: true,
   platform: 'node',

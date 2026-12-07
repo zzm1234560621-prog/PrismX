@@ -1612,6 +1612,17 @@ function registerIpcHandlers(): void {
   });
 
   // Browser Tabs & Edge Tools (scoped per BrowserWindow)
+  ipcMain.on('stealth:getTabScript', (event) => {
+    for (const ctx of windows.values()) {
+      if (ctx.win.isDestroyed()) continue;
+      const script = ctx.tabManager.getInjectionScriptForWebContents(event.sender.id);
+      if (script !== null) {
+        event.returnValue = script;
+        return;
+      }
+    }
+    event.returnValue = null;
+  });
   ipcMain.handle('tabs:getAll', (event) => {
     const ctx = getWindowContext(event);
     return ctx ? ctx.tabManager.getTabsState() : { tabs: [], activeTabId: null, splitTabId: null };

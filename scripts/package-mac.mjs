@@ -86,6 +86,7 @@ const requiredFiles = [
   path.join(electronAppSrc, 'Contents', 'MacOS', 'Electron'),
   path.join(root, 'dist', 'main', 'index.cjs'),
   path.join(root, 'dist', 'preload', 'index.cjs'),
+  path.join(root, 'dist', 'preload', 'tab-stealth.cjs'),
   path.join(root, 'dist', 'mcp', 'server.cjs'),
   path.join(root, 'dist', 'renderer', 'index.html'),
   path.join(root, 'bin', 'sing-box'),
@@ -248,6 +249,10 @@ try {
   fs.copyFileSync(
     path.join(root, 'dist', 'preload', 'index.cjs'),
     path.join(appRoot, 'dist', 'preload', 'index.cjs')
+  );
+  fs.copyFileSync(
+    path.join(root, 'dist', 'preload', 'tab-stealth.cjs'),
+    path.join(appRoot, 'dist', 'preload', 'tab-stealth.cjs')
   );
   fs.cpSync(path.join(root, 'dist', 'renderer'), path.join(appRoot, 'dist', 'renderer'), { recursive: true });
 

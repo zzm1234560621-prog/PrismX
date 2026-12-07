@@ -531,6 +531,7 @@ export function buildBrowserConfig(
 
   const routeRules: RouteRuleConfig[] = [
     { action: 'sniff' },
+    { ip_cidr: ['::/0'], action: 'reject' },
     ...safeNodes.map((node) => ({
       inbound: [`in-${node.id}`],
       outbound: `out-${node.id}`,
@@ -575,6 +576,7 @@ export function buildBrowserConfig(
     log: buildLogConfig(),
     dns: {
       servers: [{ tag: LOCAL_DNS_TAG, type: 'local' }],
+      strategy: 'ipv4_only',
       final: LOCAL_DNS_TAG,
       independent_cache: true,
     },
