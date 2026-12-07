@@ -42,7 +42,6 @@ import {
   ReloadIcon,
   RouteIcon,
   SearchIcon,
-  SettingsIcon,
   ShieldIcon,
   StarIcon,
   StopIcon,
@@ -587,10 +586,14 @@ export default function App() {
 
   const togglePanel = useCallback(
     (mode: Exclude<RightPanelMode, null>) => {
-      setView('browser');
+      if (view !== 'browser') {
+        setView('browser');
+        setRightPanel(mode);
+        return;
+      }
       setRightPanel((prev) => (prev === mode ? null : mode));
     },
-    [],
+    [view],
   );
 
   useEffect(() => {
@@ -1157,88 +1160,71 @@ export default function App() {
               </button>
             ))}
 
-            <button
-              type="button"
-              data-nav="extensions"
-              className={`tool-pill-btn${view === 'browser' && rightPanel === 'extensions' ? ' is-active' : ''}`}
-              title={t('管理 Chrome 扩展程序 (.zip / .crx)', 'Manage Chrome Extensions (.zip / .crx)')}
-              onClick={() => togglePanel('extensions')}
-            >
-              <PuzzleIcon size={15} />
-              <span>{t('扩展', 'Extensions')}{extensions.length > 0 ? ` (${extensions.length})` : ''}</span>
-            </button>
+              <button
+                type="button"
+                data-nav="ai"
+                className={`tool-pill-btn${view === 'ai' ? ' is-active' : ''}`}
+                title={t('AI 多 IP 工作台 · 技能 / 已连接 Agent / 历史 / MCP', 'AI Multi-IP Hub · Skills / Agents / History / MCP')}
+                onClick={() => setView((v) => (v === 'ai' ? 'browser' : 'ai'))}
+              >
+                <BotIcon size={15} />
+                <span>{t('AI 模式', 'AI Mode')}</span>
+                <span
+                  className={`ai-dot${
+                    !agentStatus?.running ? ' is-off' : agentStatus.paused ? ' is-paused' : ''
+                  }`}
+                />
+              </button>
 
-            <button
-              type="button"
-              data-nav="ai"
-              className={`tool-pill-btn${view === 'ai' ? ' is-active' : ''}`}
-              title={t('AI 多 IP 工作台 · 技能 / 已连接 Agent / 历史 / MCP', 'AI Multi-IP Hub · Skills / Agents / History / MCP')}
-              onClick={() => setView((v) => (v === 'ai' ? 'browser' : 'ai'))}
-            >
-              <BotIcon size={15} />
-              <span>{t('AI 模式', 'AI Mode')}</span>
-              <span
-                className={`ai-dot${
-                  !agentStatus?.running ? ' is-off' : agentStatus.paused ? ' is-paused' : ''
+              <button
+                type="button"
+                data-nav="routing"
+                className={`tool-pill-btn${view === 'routing' ? ' is-active' : ''}`}
+                title={t('其他软件分流设置 (TUN 虚拟网卡)', 'App Traffic Routing (TUN)')}
+                onClick={() => setView((v) => (v === 'routing' ? 'browser' : 'routing'))}
+              >
+                <RouteIcon size={15} />
+                <span>{t('软件分流', 'App Routing')}</span>
+                {core.tunRunning ? <span className="tun-dot" /> : null}
+              </button>
+
+              <button
+                type="button"
+                className="icon-btn"
+                title={
+                  theme === 'light'
+                    ? t('切换到深色模式', 'Switch to Dark Mode')
+                    : t('切换到浅色模式', 'Switch to Light Mode')
+                }
+                onClick={() => setTheme((cur) => (cur === 'light' ? 'dark' : 'light'))}
+              >
+                {theme === 'light' ? '🌙' : '☀️'}
+              </button>
+
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={view !== 'browser' || !activeTab || activeTab.url === HOME_URL}
+                title={t('开发者工具', 'Developer Tools')}
+                onClick={() => activeTab && void api.openTabDevTools(activeTab.id)}
+              >
+                <CodeIcon size={15} />
+              </button>
+
+              <button
+                type="button"
+                data-edge-menu="true"
+                className={`icon-btn${
+                  view === 'settings' ||
+                  (view === 'browser' && (rightPanel === 'menu' || rightPanel === 'extensions'))
+                    ? ' is-active'
+                    : ''
                 }`}
-              />
-            </button>
-
-            <button
-              type="button"
-              data-nav="routing"
-              className={`tool-pill-btn${view === 'routing' ? ' is-active' : ''}`}
-              title={t('其他软件分流设置 (TUN 虚拟网卡)', 'App Traffic Routing (TUN)')}
-              onClick={() => setView((v) => (v === 'routing' ? 'browser' : 'routing'))}
-            >
-              <RouteIcon size={15} />
-              <span>{t('软件分流', 'App Routing')}</span>
-              {core.tunRunning ? <span className="tun-dot" /> : null}
-            </button>
-
-            <button
-              type="button"
-              data-nav="settings"
-              className={`tool-pill-btn${view === 'settings' ? ' is-active' : ''}`}
-              title={t('导入节点、订阅、测速与内核设置', 'Nodes, Subscriptions, Speedtest & Core Settings')}
-              onClick={() => setView((v) => (v === 'settings' ? 'browser' : 'settings'))}
-            >
-              <SettingsIcon size={15} />
-              <span>{t('设置', 'Settings')} ({nodes.length})</span>
-            </button>
-
-            <button
-              type="button"
-              className="icon-btn"
-              title={
-                theme === 'light'
-                  ? t('切换到深色模式', 'Switch to Dark Mode')
-                  : t('切换到浅色模式', 'Switch to Light Mode')
-              }
-              onClick={() => setTheme((cur) => (cur === 'light' ? 'dark' : 'light'))}
-            >
-              {theme === 'light' ? '🌙' : '☀️'}
-            </button>
-
-            <button
-              type="button"
-              className="icon-btn"
-              disabled={view !== 'browser' || !activeTab || activeTab.url === HOME_URL}
-              title={t('开发者工具', 'Developer Tools')}
-              onClick={() => activeTab && void api.openTabDevTools(activeTab.id)}
-            >
-              <CodeIcon size={15} />
-            </button>
-
-            <button
-              type="button"
-              data-edge-menu="true"
-              className={`icon-btn${view === 'browser' && rightPanel === 'menu' ? ' is-active' : ''}`}
-              title={t('设置及其他 (Edge 菜单)', 'Settings and more')}
-              onClick={() => togglePanel('menu')}
-            >
-              <MoreHorizontalIcon size={16} />
-            </button>
+                title={t('设置、扩展及其他 (Edge 菜单)', 'Settings, Extensions & More')}
+                onClick={() => togglePanel('menu')}
+              >
+                <MoreHorizontalIcon size={16} />
+              </button>
           </div>
         </div>
 

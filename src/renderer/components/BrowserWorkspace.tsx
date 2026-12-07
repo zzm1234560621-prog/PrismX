@@ -1368,6 +1368,37 @@ export default function BrowserWorkspace({
                 <div className="edge-menu-list">
                   <button
                     type="button"
+                    data-nav="settings"
+                    className="edge-menu-item"
+                    onClick={() => {
+                      onSetRightPanel(null);
+                      onOpenSettings('nodes');
+                    }}
+                  >
+                    <span className="edge-menu-left">
+                      <SettingsIcon size={15} />
+                      <span>{t(`设置与节点订阅 (${nodes.length})`, `Settings & Node Subscriptions (${nodes.length})`)}</span>
+                    </span>
+                    <span className="edge-menu-kbd">{t('节点 / 内核', 'Nodes / Core')}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-nav="extensions"
+                    className="edge-menu-item"
+                    onClick={() => onSetRightPanel('extensions')}
+                  >
+                    <span className="edge-menu-left">
+                      <PuzzleIcon size={15} />
+                      <span>{t(`扩展程序 (${extensions.length})`, `Extensions (${extensions.length})`)}</span>
+                    </span>
+                    <span className="edge-menu-kbd">.zip / .crx</span>
+                  </button>
+
+                  <div className="edge-menu-sep" />
+
+                  <button
+                    type="button"
                     className="edge-menu-item"
                     onClick={() => {
                       void onCreateTab();
@@ -1487,18 +1518,6 @@ export default function BrowserWorkspace({
                   <button
                     type="button"
                     className="edge-menu-item"
-                    onClick={() => onSetRightPanel('extensions')}
-                  >
-                    <span className="edge-menu-left">
-                      <PuzzleIcon size={15} />
-                      <span>{t(`扩展程序 (${extensions.length})`, `Extensions (${extensions.length})`)}</span>
-                    </span>
-                    <span className="edge-menu-kbd">.zip / .crx</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    className="edge-menu-item"
                     onClick={() => onSetRightPanel('ai')}
                   >
                     <span className="edge-menu-left">
@@ -1612,20 +1631,6 @@ export default function BrowserWorkspace({
                     <span className="edge-menu-left">
                       <span>{theme === 'light' ? '🌙' : '☀️'}</span>
                       <span>{theme === 'light' ? t('切换到深色外观', 'Switch to Dark Theme') : t('切换到浅色外观', 'Switch to Light Theme')}</span>
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    className="edge-menu-item"
-                    onClick={() => {
-                      onSetRightPanel(null);
-                      onOpenSettings('nodes');
-                    }}
-                  >
-                    <span className="edge-menu-left">
-                      <SettingsIcon size={15} />
-                      <span>{t(`设置与节点订阅 (${nodes.length})`, `Settings & Node Subscriptions (${nodes.length})`)}</span>
                     </span>
                   </button>
 
