@@ -6,7 +6,7 @@
 
 **一个工作台，让每个网页标签、每款桌面软件、每个 AI Agent 拥有各自独立的公网出口 IP。**
 
-*基于 Electron 35 + React 19 + TypeScript + `sing-box` v1.14 构建的跨平台（Windows / macOS / Linux）本地优先多 IP 隔离浏览器、精准按软件 TUN 分流工具（`gvisor` + MTU `9000` + `<1ms` FakeIP + 原生 `urltest` + QUIC 智能回落 + 绕过大陆）、Chrome 扩展宿主与 MCP / CDP AI 控制中枢。*
+*基于 Electron 35 + React 19 + TypeScript + `sing-box` v1.14 构建的跨平台（Windows / macOS / Linux）本地优先多 IP 隔离浏览器与**精准软件分流工具**（按软件/路径独立指定出口 IP，未配置软件默认直连不误伤；`gvisor` + MTU `9000` + `<1ms` FakeIP + 原生 `urltest` + QUIC 智能回落 + 绕过大陆）、Chrome 扩展宿主与 MCP / CDP AI 控制中枢。*
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
@@ -53,17 +53,17 @@
 
 ## 🚀 核心能力
 
-### 1. 多 IP 隔离 Chromium 工作台与「顶级伪装模式」
-- **每标签页独立 IP + 内核 `urltest` 热切**：每个标签页拥有独立的 Chromium `Session`（`persist:tab-*` 或无痕 `incognito-*`），各自绑定专属 `127.0.0.1:<localPort>` `sing-box` `mixed` 入口（`21001+`）；选定「按国家自动最快」时自动接入 `40001+` 原生 `urltest` 测速组实现无感秒切，Cookie 与身份完全隔离。
-- **一键「顶级伪装模式」**：在浏览器顶部工具栏或路由抽屉一键开启：全自动对齐出口国家**时区、语言、`Accept-Language` 与地理位置（Geolocation）**，同步 HTTP 请求头与 JS **Client Hints（`Sec-CH-UA*` 与 `navigator.userAgentData`）**，内置 **OS 伪装策略**（`自动匹配` 在代理节点下自动使用桌面 Linux UA/WebGL 以消除 Whoer `Win10.0 / Linux` TCP p0f 扣分，直连恢复本机），彻底消除新建标签页首屏竞态，并提供 **`Function.prototype.toString` 伪装 + WebRTC + Canvas / WebGL / AudioContext / DOMRect / Battery / MediaDevices** 全维度防关联与防自动化检测加固。
-- **防泄漏、指纹与回退警示**：默认禁用非代理 UDP（WebRTC 防真实 IP 泄露），目标节点不可用时自动保留连接回退直连并在日志给出警示，支持随出口国家自动对齐语言与时区及单标签开关防关联保护。
-- **Edge / Chrome 体验、开机自启与双语设置**：无边框窗口（macOS 原生交通灯）、设置内一键切换简体中文 / English、支持**三端开机自启（含静默最小化）**、浅色/深色主题、左右分屏、书签、历史、下载管理、页内查找、缩放、截图与打印。
-- **标签页跨窗口拖拽**：向上下左右拉出标签栏即可拆成独立窗口，拖回另一窗口顶部标签栏自动无缝合并。
+### 1. 多 IP 隔离 Chromium 工作台、「伪装模式」与历史会话恢复
+- **每标签页独立 IP、秒开切线与内核 `urltest` 热切**：每个标签页拥有独立的 Chromium `Session`（`persist:tab-*` 或无痕 `incognito-*`），各自绑定专属 `127.0.0.1:<localPort>` `sing-box` `mixed` 入口（`21001+`）；内置空闲备用标签预热、Chrome 式自动缩窄标签栏、非阻塞秒切国家/节点与最近 6 个网页标签零闪烁保活；选定「按国家自动最快」时自动接入 `40001+` 原生 `urltest` 测速组实现无感秒切。
+- **一键「伪装模式」+ 常态 Chrome 基线伪装**：即使未开启伪装，普通标签页也会自动剥离 `Electron/` / `prismx/` UA 标识、补全 `"Google Chrome"` Client Hints 与 `window.chrome` 基线并关闭 `AutomationControlled`。开启工具栏或抽屉中的 **「伪装」** 后，自动通过 `tab-stealth.cjs` 主世界预加载（跨站跳转不失效）对齐**真实端口出口城市时区 / 语言 / `Accept-Language` / 地理位置**，支持 **OS 伪装策略**（`自动` 在代理下伪装为桌面 Linux 与合成 Linux 字体并拦截 Canvas 字体探针），拦截 proxied IPv6 探测与 WebRTC 漏泄，并提供 **`Function.prototype.toString` + Canvas / WebGL / AudioContext / DOMRect / Battery / MediaDevices** 全维度防关联。
+- **历史会话原 Cookie / 环境恢复 & 防损坏下载**：非无痕浏览会自动记录 `{ partition, nodeId, fingerprintProtection, zoomFactor }`（含 SPA 路由与实时标题）；在历史记录中点击条目可直接**恢复当时的 Cookie、登录态、出口节点、指纹保护与缩放比例**继续浏览（同站新窗口自动继承原登录 Cookie）。下载文件先写入 `.crdownload` 完成后原子重命名，支持超长路径自动截断与工具栏实时进度显示。
+- **Edge / Chrome 体验、开机自启与双语设置**：无边框窗口（macOS 原生交通灯）、设置内一键切换简体中文 / English、支持**三端开机自启（含静默最小化）**、浅色/深色主题、左右分屏、拖出拆窗与跨窗合并、书签、页内查找、截图与打印。
 
-### 2. 三端精准软件 TUN 分流（`PrismXTUN` / `utun` / `prismx0`）
+### 2. 三端精准软件分流（`PrismXTUN` / `utun` / `prismx0`）
+- **已安装软件扫描、进程拾取与同软件多开分流**：内置 **「软件分流」** 面板，支持自动扫描系统已安装应用与运行中进程（或直接选取 `.exe` / `.app` / 可执行文件），为任意软件——甚至**同一款软件安装在不同目录的多个副本**——单独绑定不同国家或固定出口节点，并支持规则内测速与导出/导入分享。
+- **零误伤默认直连（精确路径优先）**：`route.final` 默认 `direct`，`dns.final` 默认 `local-dns`，未纳入规则的微信、网盘、游戏或其他程序全部走本机直连；按完整 `process_path` → 安装目录前缀 → `process_name` 优先级匹配。
 - **`gvisor` 栈 + `MTU 9000` + 环路/代理冲突自动防护**：通过独立提权助手 `scripts/tun-helper.cjs`（Windows UAC / macOS `osascript` / Linux `pkexec`）启动 `sing-box` TUN（默认 `gvisor` 栈、`MTU 9000`、`independent_cache: true` 与 `tun-cache.db` FakeIP 缓存持久化）。开启时自动暂停 Windows 热点/ICS 转发环路与冲突的系统代理（如 `127.0.0.1:10808`），三端退出或停止 TUN 时自动清理并刷新系统 DNS 缓存。
 - **`<1ms` FakeIP 快路径、QUIC 智能回落与绕过大陆**：代理应用直走本地 `<1ms` FakeIP（局域网后缀优先本地 DNS），免去逐域名远端 DoH 往返；默认开启 **拦截代理 UDP/443（`blockQuicOnProxy`）**，让走 TCP/WS 节点的网页和 AI 客户端 0ms 回落 TCP/TLS（自动放行 Hysteria2 / WireGuard）；支持一键开启 **Bypass CN** 让代理软件直连国内站点与 CDN。
-- **零误伤与多开路径隔离**：`route.final` 默认 `direct`，未配置软件完全不绕路；按完整 `process_path` → 安装目录前缀 → `process_name` 优先级匹配，同软件多开互不干扰。
 - **Clash API 实时流量与活跃连接（防跳回）**：实时展示各软件与标签页的速率、累计流量与真实命中出站，支持独立限高滚动 + 表头吸顶且禁用滚动锚定（`overflow-anchor: none`），刷新不回弹。
 
 ### 3. 全协议加速引擎与选路算法（`CountryHealthMonitor`）
