@@ -1447,7 +1447,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
           </div>
 
           {filteredConnections.length > 0 ? (
-            <div className="table-scroll">
+            <div className="table-scroll connections-scroll">
               <table className="data-table connections-table">
                 <thead>
                   <tr>

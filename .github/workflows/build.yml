@@ -188,6 +188,7 @@ jobs:
             - **EWMA + Reliability + Hysteresis Scoring**: Node auto-selection combines EWMA RTT (\`alpha = 0.35\`), rolling-window failure penalty, and 20%/50ms hysteresis to avoid flaky nodes and jitter flapping.
             - **Universal Dial Tuning & Previous v1.1.0 Wins**: \`connect_timeout: 5s\`, \`tcp_keep_alive: 60s\`, \`udp_fragment: true\`, \`<1ms\` per-app FakeIP DNS fast-path, \`dns.independent_cache\`, FakeIP \`cache_file\`, TUN \`mtu: 9000\`, WS \`?ed=\` 0-RTT early data, and Hysteria2 bandwidth parsing.
           - **Cross-Platform Stability & Features / 三端稳定性与功能增强**:
+            - Fixed App Routing page scroll jumping back every 1.5s during live Clash API connection refreshes (\`overflow-anchor: none\` + bounded sticky-header connections table).
             - Launch at startup (with minimized mode) on Windows, macOS, and Linux.
             - Fixed App Routing table alignment and consolidated language settings into Settings.
             - Windows TUN active Forwarding-loop guard, IPv4-only DNS guard, and non-blocking startup hardening.
