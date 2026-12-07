@@ -8,6 +8,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: prismx-build-${{ github.sha }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
 jobs:
   verify:
     name: Build & Test (${{ matrix.os }})
@@ -85,14 +89,29 @@ jobs:
           VERSION=$(node -p "require('./package.json').version")
           DMG="release/PrismX-${VERSION}-darwin-arm64.dmg"
           test -f "$DMG"
-          MOUNT_DIR=$(mktemp -d /tmp/prismx-dmg-verify.XXXXXX)
-          hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MOUNT_DIR"
+          MOUNT_DIR=$(mktemp -d /private/tmp/prismx-dmg-verify.XXXXXX)
+          cleanup_dmg() {
+            hdiutil detach "$MOUNT_DIR" >/dev/null 2>&1 || hdiutil detach -force "$MOUNT_DIR" >/dev/null 2>&1 || true
+            rmdir "$MOUNT_DIR" 2>/dev/null || true
+          }
+          trap cleanup_dmg EXIT
+          ATTACHED=0
+          for attempt in 1 2 3 4 5; do
+            if hdiutil attach "$DMG" -noverify -nobrowse -readonly -mountpoint "$MOUNT_DIR"; then
+              ATTACHED=1
+              break
+            fi
+            echo "hdiutil attach attempt $attempt failed; retrying in 3s..."
+            sleep 3
+          done
+          if [ "$ATTACHED" -ne 1 ]; then
+            echo "ERROR: Failed to attach $DMG after 5 attempts"
+            exit 1
+          fi
           test -x "$MOUNT_DIR/PrismX.app/Contents/MacOS/PrismX"
           test -f "$MOUNT_DIR/PrismX.app/Contents/Frameworks/Electron Framework.framework/Electron Framework"
           test -L "$MOUNT_DIR/Applications"
           DMG_ABS_LINKS=$(find "$MOUNT_DIR/PrismX.app" -type l -exec sh -c 'for l; do t=$(readlink "$l"); case "$t" in /*) echo "$l -> $t";; esac; done' _ {} +)
-          hdiutil detach "$MOUNT_DIR" || hdiutil detach -force "$MOUNT_DIR"
-          rmdir "$MOUNT_DIR" || true
           if [ -n "$DMG_ABS_LINKS" ]; then
             echo "ERROR: Found absolute symlinks inside DMG PrismX.app:"
             echo "$DMG_ABS_LINKS"
