@@ -3326,6 +3326,52 @@ describe('Clash API traffic, subscription refresher, rule codec & fingerprint pr
     }
   });
 
+  test('StateStore memoizes encrypted secrets across repeated persists and resolveLocaleForTarget honors node exitTimezone/coords', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-store-secret-cache-'));
+    try {
+      const { StateStore } = await import('../src/main/storage/store');
+      let encryptCalls = 0;
+      const secretCodec = {
+        encrypt: (plaintext: string) => {
+          encryptCalls += 1;
+          return Buffer.from(plaintext, 'utf8').toString('base64');
+        },
+        decrypt: (cipher: string) => Buffer.from(cipher, 'base64').toString('utf8'),
+      };
+
+      const store = new StateStore(dir, { secretCodec });
+      store.load();
+      const parsed = parseProxyInput('vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#US-NY');
+      store.setNodes(parsed.nodes);
+      const callsAfterFirstSave = encryptCalls;
+      assert.ok(callsAfterFirstSave >= 1);
+
+      // Toggling browser settings multiple times should reuse cached ciphertexts (0 extra DPAPI calls).
+      store.setBrowserSettings({ ultimateStealthMode: true });
+      store.setBrowserSettings({ ultimateStealthMode: false });
+      store.setBrowserSettings({ ultimateStealthMode: true });
+      assert.equal(encryptCalls, callsAfterFirstSave);
+
+      // Per-node exitTimezone/coords override country defaults without mutating COUNTRY_LOCALES.
+      const defaultUs = COUNTRY_LOCALES['US'];
+      assert.equal(defaultUs.timezone, 'America/Los_Angeles');
+      const nyNode: ProxyNode = {
+        ...parsed.nodes[0],
+        exitTimezone: 'America/New_York',
+        exitLat: 40.7128,
+        exitLon: -74.006,
+      };
+      const resolved = resolveLocaleForTarget([nyNode], nyNode.id);
+      assert.ok(resolved);
+      assert.equal(resolved.timezone, 'America/New_York');
+      assert.equal(resolved.latitude, 40.7128);
+      assert.equal(resolved.longitude, -74.006);
+      assert.equal(COUNTRY_LOCALES['US'].timezone, 'America/Los_Angeles');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('StateStore persists and clamps subscriptionAutoRefreshMinutes and fingerprintProtectionByDefault', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-store-browser-settings-'));
     try {

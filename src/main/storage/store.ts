@@ -370,12 +370,25 @@ function sanitizeAiStats(value: unknown): AiUsageStats {
  * then call {@link save} once; use {@link getSnapshot} when a detached copy is
  * needed (e.g. to send over IPC).
  */
-function encryptSecretValue(value: unknown, codec: StateSecretCodec): unknown {
+function encryptSecretValue(
+  value: unknown,
+  codec: StateSecretCodec,
+  cache?: Map<string, string>,
+): unknown {
   if (typeof value !== 'string' || value.length === 0 || value.startsWith(ENCRYPTED_PREFIX)) {
     return value;
   }
+  const cached = cache?.get(value);
+  if (cached) {
+    return cached;
+  }
   try {
-    return `${ENCRYPTED_PREFIX}${codec.encrypt(value)}`;
+    const encrypted = `${ENCRYPTED_PREFIX}${codec.encrypt(value)}`;
+    if (cache) {
+      if (cache.size > 10000) cache.clear();
+      cache.set(value, encrypted);
+    }
+    return encrypted;
   } catch {
     return value;
   }
@@ -385,12 +398,18 @@ function decryptSecretValue(
   value: unknown,
   codec: StateSecretCodec,
   warn: (message: string) => void,
+  cache?: Map<string, string>,
 ): unknown {
   if (typeof value !== 'string' || !value.startsWith(ENCRYPTED_PREFIX)) {
     return value;
   }
   try {
-    return codec.decrypt(value.slice(ENCRYPTED_PREFIX.length));
+    const plaintext = codec.decrypt(value.slice(ENCRYPTED_PREFIX.length));
+    if (cache && plaintext.length > 0) {
+      if (cache.size > 10000) cache.clear();
+      cache.set(plaintext, value);
+    }
+    return plaintext;
   } catch (error) {
     warn(`Failed to decrypt persisted secret (${errorMessage(error)})`);
     return '';
@@ -402,10 +421,13 @@ function transformStateSecrets(
   mode: 'encrypt' | 'decrypt',
   codec: StateSecretCodec,
   warn: (message: string) => void,
+  cache?: Map<string, string>,
 ): PersistedState {
   const copy = clone(state);
   const fn = (val: unknown): unknown =>
-    mode === 'encrypt' ? encryptSecretValue(val, codec) : decryptSecretValue(val, codec, warn);
+    mode === 'encrypt'
+      ? encryptSecretValue(val, codec, cache)
+      : decryptSecretValue(val, codec, warn, cache);
 
   if (copy.aiSettings && typeof copy.aiSettings.authToken === 'string') {
     copy.aiSettings.authToken = String(fn(copy.aiSettings.authToken) ?? '');
@@ -457,6 +479,7 @@ export class StateStore {
   private state: PersistedState = createDefaultState();
   private loaded = false;
   private persistTimer: NodeJS.Timeout | null = null;
+  private readonly encryptedSecretCache = new Map<string, string>();
 
   constructor(userDataDir: string, options: StateStoreOptions = {}) {
     const fileName = options.fileName ?? DEFAULT_FILE_NAME;
@@ -568,7 +591,13 @@ export class StateStore {
     };
 
     if (this.secretCodec) {
-      this.state = transformStateSecrets(this.state, 'decrypt', this.secretCodec, this.warn);
+      this.state = transformStateSecrets(
+        this.state,
+        'decrypt',
+        this.secretCodec,
+        this.warn,
+        this.encryptedSecretCache,
+      );
     }
 
     return this.getSnapshot();
@@ -844,7 +873,13 @@ export class StateStore {
     }
     const tmpPath = `${this.statePath}.tmp`;
     const serialized = this.secretCodec
-      ? transformStateSecrets(this.state, 'encrypt', this.secretCodec, this.warn)
+      ? transformStateSecrets(
+          this.state,
+          'encrypt',
+          this.secretCodec,
+          this.warn,
+          this.encryptedSecretCache,
+        )
       : this.state;
     const payload = JSON.stringify(serialized, null, 2);
 

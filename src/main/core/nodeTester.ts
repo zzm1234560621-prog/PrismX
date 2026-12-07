@@ -11,7 +11,8 @@ const PROBE_URLS = [
   'http://cp.cloudflare.com/generate_204',
   'http://www.gstatic.com/generate_204',
 ];
-const IP_API_URL = 'http://ip-api.com/json/?fields=status,country,countryCode,city,query';
+const IP_API_URL =
+  'http://ip-api.com/json/?fields=status,country,countryCode,city,timezone,lat,lon,query';
 const IPWHO_URL = 'http://ipwho.is/';
 const IPIFY_URL = 'http://api.ipify.org?format=json';
 const AWS_CHECKIP_URL = 'http://checkip.amazonaws.com/';
@@ -50,6 +51,9 @@ interface IpApiResponse {
   country?: string;
   countryCode?: string;
   city?: string;
+  timezone?: string;
+  lat?: number;
+  lon?: number;
   query?: string;
 }
 
@@ -59,6 +63,9 @@ interface IpWhoResponse {
   country?: string;
   country_code?: string;
   city?: string;
+  latitude?: number;
+  longitude?: number;
+  timezone?: { id?: string } | string;
 }
 
 interface IpifyResponse {
@@ -173,17 +180,33 @@ function formatLocation(country?: string, city?: string, countryCode?: string): 
   return undefined;
 }
 
+export interface ExitIpInfo {
+  ip: string;
+  location?: string;
+  timezone?: string;
+  lat?: number;
+  lon?: number;
+}
+
 export async function lookupExitInfo(
   localPort: number,
   timeoutMs = 3000,
   signal?: AbortSignal
-): Promise<{ ip: string; location?: string } | null> {
+): Promise<ExitIpInfo | null> {
   try {
     const response = await proxyHttpGet(localPort, IP_API_URL, timeoutMs, signal);
     if (response.statusCode === 200) {
       const data = JSON.parse(response.body) as IpApiResponse;
       if (data.status === 'success' && data.query) {
-        return { ip: data.query.trim(), location: formatLocation(data.country, data.city, data.countryCode) };
+        return {
+          ip: data.query.trim(),
+          location: formatLocation(data.country, data.city, data.countryCode),
+          ...(typeof data.timezone === 'string' && data.timezone.trim()
+            ? { timezone: data.timezone.trim() }
+            : {}),
+          ...(typeof data.lat === 'number' && Number.isFinite(data.lat) ? { lat: data.lat } : {}),
+          ...(typeof data.lon === 'number' && Number.isFinite(data.lon) ? { lon: data.lon } : {}),
+        };
       }
     }
   } catch {
@@ -195,7 +218,23 @@ export async function lookupExitInfo(
     if (response.statusCode === 200) {
       const data = JSON.parse(response.body) as IpWhoResponse;
       if (data.success !== false && data.ip) {
-        return { ip: data.ip.trim(), location: formatLocation(data.country, data.city, data.country_code) };
+        const tz =
+          typeof data.timezone === 'string'
+            ? data.timezone.trim()
+            : typeof data.timezone?.id === 'string'
+              ? data.timezone.id.trim()
+              : undefined;
+        return {
+          ip: data.ip.trim(),
+          location: formatLocation(data.country, data.city, data.country_code),
+          ...(tz ? { timezone: tz } : {}),
+          ...(typeof data.latitude === 'number' && Number.isFinite(data.latitude)
+            ? { lat: data.latitude }
+            : {}),
+          ...(typeof data.longitude === 'number' && Number.isFinite(data.longitude)
+            ? { lon: data.longitude }
+            : {}),
+        };
       }
     }
   } catch {
@@ -233,6 +272,9 @@ export async function lookupNodeExitIp(node: ProxyNode, timeoutMs = 3500): Promi
     ...node,
     exitIp: info.ip,
     ...(info.location ? { exitLocation: info.location } : {}),
+    ...(info.timezone ? { exitTimezone: info.timezone } : {}),
+    ...(typeof info.lat === 'number' ? { exitLat: info.lat } : {}),
+    ...(typeof info.lon === 'number' ? { exitLon: info.lon } : {}),
   };
 }
 

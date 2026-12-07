@@ -34,6 +34,9 @@ export interface ProxyNode {
   speedMbps?: number | null;
   exitIp?: string;
   exitLocation?: string;
+  exitTimezone?: string;
+  exitLat?: number;
+  exitLon?: number;
   lastTestedAt?: number;
   testError?: string;
   createdAt: number;
@@ -548,7 +551,7 @@ export interface ElectronAPI {
   navigateTab: (tabId: string, urlOrQuery: string) => Promise<void>;
   goBack: (tabId: string) => Promise<void>;
   goForward: (tabId: string) => Promise<void>;
-  reloadTab: (tabId: string) => Promise<void>;
+  reloadTab: (tabId: string, ignoreCache?: boolean) => Promise<void>;
   stopTab: (tabId: string) => Promise<void>;
   setTabNode: (tabId: string, nodeId: string, reloadAfter?: boolean) => Promise<void>;
   setTabFingerprint: (tabId: string, enabled: boolean, reloadAfter?: boolean) => Promise<void>;

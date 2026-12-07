@@ -111,6 +111,7 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [draftUrl, setDraftUrl] = useState('');
+  const [togglingStealth, setTogglingStealth] = useState(false);
 
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
@@ -1101,28 +1102,55 @@ export default function App() {
             <button
               type="button"
               data-nav="stealth"
+              aria-busy={togglingStealth}
               className={`tool-pill-btn${snapshot.browserSettings?.ultimateStealthMode ? ' is-stealth' : ''}`}
               title={t(
                 '顶级伪装模式：自动同步出口时区/语言/地理位置 + Client Hints + OS 匹配 + Canvas/WebGL/Audio/WebRTC 防护 — 点击一键开关',
                 'Ultimate Stealth Mode: auto-sync exit timezone/locale/geolocation + Client Hints + OS match + Canvas/WebGL/Audio/WebRTC shielding — Click to toggle'
               )}
-              onClick={() => {
-                const nextEnabled = !snapshot.browserSettings?.ultimateStealthMode;
-                void api
-                  .updateBrowserSettings({ ultimateStealthMode: nextEnabled })
-                  .then(async () => {
-                    await Promise.all([refreshState(), refreshTabs()]);
-                    if (view === 'browser' && activeTab && activeTab.url !== HOME_URL) {
-                      await api.reloadTab(activeTab.id).catch(() => {});
-                    }
-                    notify(
-                      nextEnabled
-                        ? t('已开启顶级伪装模式（全维度指纹与出口环境对齐）', 'Ultimate Stealth Mode enabled (full anti-detect & exit alignment)')
-                        : t('已关闭顶级伪装模式', 'Ultimate Stealth Mode disabled'),
-                      'success',
-                    );
-                  })
-                  .catch((err) => notify(errorMessage(err), 'error'));
+              onClick={async () => {
+                if (togglingStealth) return;
+                const prevEnabled = Boolean(snapshot.browserSettings?.ultimateStealthMode);
+                const nextEnabled = !prevEnabled;
+                setTogglingStealth(true);
+                setSnapshot((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        browserSettings: {
+                          ...prev.browserSettings,
+                          ultimateStealthMode: nextEnabled,
+                        },
+                      }
+                    : prev
+                );
+                try {
+                  await api.updateBrowserSettings({ ultimateStealthMode: nextEnabled });
+                  if (view === 'browser' && activeTab && activeTab.url !== HOME_URL) {
+                    await api.reloadTab(activeTab.id, true).catch(() => {});
+                  }
+                  notify(
+                    nextEnabled
+                      ? t('已开启顶级伪装模式（全维度指纹与出口环境对齐）', 'Ultimate Stealth Mode enabled (full anti-detect & exit alignment)')
+                      : t('已关闭顶级伪装模式', 'Ultimate Stealth Mode disabled'),
+                    'success',
+                  );
+                } catch (err) {
+                  setSnapshot((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          browserSettings: {
+                            ...prev.browserSettings,
+                            ultimateStealthMode: prevEnabled,
+                          },
+                        }
+                      : prev
+                  );
+                  notify(errorMessage(err), 'error');
+                } finally {
+                  setTogglingStealth(false);
+                }
               }}
             >
               <ShieldIcon size={14} />

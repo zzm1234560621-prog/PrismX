@@ -182,10 +182,11 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
-          - **One-Click Ultimate Stealth Mode (v1.4.0) / 一键「顶级伪装模式」（v1.4.0 新增）**:
-            - **Zero-Race Exit Alignment**: Automatically syncs **Timezone, Locale, `Accept-Language`, and representative Geolocation coordinates** with the resolved exit country before the first navigation request completes.
-            - **OS Persona Matching (Fixes Whoer \`Win10.0 / Linux\`)**: Added \`stealthOsProfile\` (\`auto\` / \`linux\` / \`win\` / \`mac\` / \`host\`) — in \`auto\` mode, proxied tabs seamlessly present consistent desktop Linux UA, Client Hints (\`Sec-CH-UA*\` & \`navigator.userAgentData\`), and WebGL strings to match typical Linux proxy TCP p0f fingerprints.
-            - **Full Anti-Detect Hardening**: Native \`Function.prototype.toString\` masking, \`AudioBuffer.prototype.getChannelData\` sparse noise, sub-pixel \`DOMRect\` perturbation, sanitized \`enumerateDevices\`, steady desktop \`getBattery\`, \`DNT\`/automation cleanup, alongside per-tab Canvas & WebGL isolation and a one-click top-bar **Stealth / 顶级伪装** toggle.
+          - **Instant Ultimate Stealth Mode + CDP Fixes (v1.4.1 + v1.4.0) / 秒开「顶级伪装模式」与 CDP 对齐修复（v1.4.1）**:
+            - **Zero-Freeze Toggle**: Memoized \`safeStorage\`/DPAPI encrypted secret caching in \`StateStore\` eliminates synchronous 2–5s freezes on settings toggles, paired with optimistic instant toolbar feedback and non-blocking state broadcasts.
+            - **Real City Timezone & Coordinates**: Exit IP lookup now captures real \`exitTimezone\`, \`exitLat\`, and \`exitLon\` so multi-timezone countries (e.g., US New York vs Los Angeles) match the node's exact city, plus aligned \`navigator.languages\` ordering.
+            - **CDP Emulation Order & Cache-Free Reload**: Calls \`wc.setUserAgent()\` before CDP \`Emulation.setUserAgentOverride\` (preserving \`userAgentMetadata\`), isolates CDP commands with timeouts and \`setLocaleOverride\` reset guards, and reloads active tabs ignoring cache.
+            - **Full Anti-Detect & OS Persona**: \`stealthOsProfile\` (\`auto\` / \`linux\` / \`win\` / \`mac\` / \`host\`), \`Function.prototype.toString\` masking, \`AudioBuffer\`, sub-pixel \`DOMRect\`, sanitized \`enumerateDevices\`, \`getBattery\`, Canvas, WebGL, WebRTC protection, and \`⋯\` menu cleanup.
           - **Security, Speed & Stability (v1.2.x – v1.3.0) / 安全提示、全协议提速与三端稳定**:
             - OS Keychain/DPAPI secret encryption (\`safeStorage\`), \`0o600\` state permissions, and non-blocking security warning badges (\`skip-tls-verify\`, \`unencrypted-transport\`).
             - Browser-core country \`urltest\` groups (\`40001+\`), Offline \`bypassCn\`, real \`MB/s\` download speedtest, EWMA + hysteresis selection, Smart QUIC fallback, FakeIP \`<1ms\` DNS, TUN \`mtu: 9000\`, and scroll-jump-free Clash API monitor.

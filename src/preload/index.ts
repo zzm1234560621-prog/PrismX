@@ -62,7 +62,8 @@ const api: ElectronAPI = {
   navigateTab: (tabId: string, urlOrQuery: string) => ipcRenderer.invoke('tabs:navigate', tabId, urlOrQuery),
   goBack: (tabId: string) => ipcRenderer.invoke('tabs:goBack', tabId),
   goForward: (tabId: string) => ipcRenderer.invoke('tabs:goForward', tabId),
-  reloadTab: (tabId: string) => ipcRenderer.invoke('tabs:reload', tabId),
+  reloadTab: (tabId: string, ignoreCache?: boolean) =>
+    ipcRenderer.invoke('tabs:reload', tabId, ignoreCache),
   stopTab: (tabId: string) => ipcRenderer.invoke('tabs:stop', tabId),
   setTabNode: (tabId: string, nodeId: string, reloadAfter?: boolean) =>
     ipcRenderer.invoke('tabs:setNode', tabId, nodeId, reloadAfter),

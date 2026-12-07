@@ -338,12 +338,28 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
   } catch (e) {}
 
   try {
-    var baseLang = String(profile.locale || 'en-US').split('-')[0];
-    var languages = [String(profile.locale || 'en-US')];
-    if (baseLang && baseLang.toLowerCase() !== languages[0].toLowerCase()) {
-      languages.push(baseLang);
+    var primaryLocale = String(profile.locale || 'en-US');
+    var parsedLangs = [primaryLocale];
+    var seenLangs = {};
+    seenLangs[primaryLocale.toLowerCase()] = true;
+    var rawAccept = String(profile.acceptLanguage || '');
+    if (rawAccept) {
+      var parts = rawAccept.split(',');
+      for (var pi = 0; pi < parts.length; pi += 1) {
+        var tag = parts[pi].split(';')[0].trim();
+        if (!tag) continue;
+        var lowerTag = tag.toLowerCase();
+        if (!seenLangs[lowerTag]) {
+          seenLangs[lowerTag] = true;
+          parsedLangs.push(tag);
+        }
+      }
     }
-    languages = Object.freeze(languages);
+    var baseLang = primaryLocale.split('-')[0];
+    if (baseLang && !seenLangs[baseLang.toLowerCase()]) {
+      parsedLangs.push(baseLang);
+    }
+    var languages = Object.freeze(parsedLangs);
 
     defineNavigatorGetter('webdriver', function () { return false; });
     defineNavigatorGetter('doNotTrack', function () { return null; });

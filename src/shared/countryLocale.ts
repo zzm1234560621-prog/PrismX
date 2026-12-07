@@ -74,13 +74,31 @@ export function resolveLocaleForTarget(
 ): CountryLocaleProfile | null {
   if (!targetNodeId || targetNodeId === 'direct' || targetNodeId === 'block') return null;
 
+  const node = resolveTargetNode(nodes, targetNodeId);
   const groupCode = extractCountryCode(targetNodeId);
-  if (groupCode) {
-    const grouped = getCountryLocale(groupCode);
-    if (grouped) return grouped;
+  const base = groupCode
+    ? getCountryLocale(groupCode)
+    : node
+      ? getCountryLocale(detectNodeCountry(node).code)
+      : null;
+  if (!base) return null;
+
+  const exitTimezone = node?.exitTimezone?.trim();
+  const hasExitCoords =
+    typeof node?.exitLat === 'number' &&
+    Number.isFinite(node.exitLat) &&
+    typeof node?.exitLon === 'number' &&
+    Number.isFinite(node.exitLon);
+
+  if (!exitTimezone && !hasExitCoords) {
+    return { ...base };
   }
 
-  const node = resolveTargetNode(nodes, targetNodeId);
-  if (!node) return null;
-  return getCountryLocale(detectNodeCountry(node).code);
+  return {
+    ...base,
+    ...(exitTimezone ? { timezone: exitTimezone } : {}),
+    ...(hasExitCoords
+      ? { latitude: node!.exitLat!, longitude: node!.exitLon! }
+      : {}),
+  };
 }

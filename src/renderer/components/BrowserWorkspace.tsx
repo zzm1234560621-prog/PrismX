@@ -1065,7 +1065,7 @@ export default function BrowserWorkspace({
                           .then(async () => {
                             await Promise.all([onStateRefresh(), onTabsRefresh()]);
                             if (reloadOnSwitch && activeTab && activeTab.url !== HOME_URL) {
-                              await api.reloadTab(activeTab.id).catch(() => {});
+                              await api.reloadTab(activeTab.id, true).catch(() => {});
                             }
                             ui.notify(
                               enabled
@@ -1094,7 +1094,7 @@ export default function BrowserWorkspace({
                             .then(async () => {
                               await onStateRefresh();
                               if (reloadOnSwitch && activeTab && activeTab.url !== HOME_URL) {
-                                await api.reloadTab(activeTab.id).catch(() => {});
+                                await api.reloadTab(activeTab.id, true).catch(() => {});
                               }
                               ui.notify(
                                 t('已更新伪装 OS 策略', 'Stealth OS persona updated'),

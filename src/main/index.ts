@@ -974,9 +974,17 @@ async function lookupNodeExitIpDeduped(nodeId: string): Promise<ProxyNode | null
     }
     const updated = await lookupNodeExitIp(target, 3500);
     if (updated.exitIp) {
+      const prevTimezone = target.exitTimezone;
       const merged = store.getNodes().map((n) => (n.id === nodeId ? { ...n, ...updated } : n));
       store.setNodes(merged, true);
       broadcastState();
+      if (updated.exitTimezone && updated.exitTimezone !== prevTimezone) {
+        for (const ctx of windows.values()) {
+          if (!ctx.win.isDestroyed()) {
+            void ctx.tabManager.refreshLocaleAlignment().catch(() => {});
+          }
+        }
+      }
     }
     return updated;
   })().finally(() => {
@@ -1636,8 +1644,8 @@ function registerIpcHandlers(): void {
   ipcMain.handle('tabs:goForward', (event, tabId: string) => {
     getWindowContext(event)?.tabManager.goForward(tabId);
   });
-  ipcMain.handle('tabs:reload', (event, tabId: string) => {
-    getWindowContext(event)?.tabManager.reload(tabId);
+  ipcMain.handle('tabs:reload', (event, tabId: string, ignoreCache?: boolean) => {
+    getWindowContext(event)?.tabManager.reload(tabId, Boolean(ignoreCache));
   });
   ipcMain.handle('tabs:stop', (event, tabId: string) => {
     getWindowContext(event)?.tabManager.stop(tabId);
@@ -2462,12 +2470,13 @@ function registerIpcHandlers(): void {
           : '已关闭顶级伪装模式'
       );
     }
+    // Broadcast updated settings immediately so renderer UI updates with zero lag.
+    broadcastState();
     await Promise.all(
       [...windows.values()]
         .filter((ctx) => !ctx.win.isDestroyed())
         .map((ctx) => ctx.tabManager.refreshLocaleAlignment()),
     );
-    broadcastState();
     return next;
   });
 

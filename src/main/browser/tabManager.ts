@@ -61,6 +61,8 @@ export interface DetachedTab {
   readonly fingerprintScriptRegistered?: boolean;
   readonly userAgentOverridden?: boolean;
   readonly defaultUserAgent?: string;
+  readonly appliedLocale?: string;
+  readonly appliedTimezone?: string;
 }
 
 interface ManagedTab {
@@ -75,6 +77,8 @@ interface ManagedTab {
   userAgentOverridden?: boolean;
   defaultUserAgent?: string;
   activeFingerprint?: TabFingerprintProfile | null;
+  appliedLocale?: string;
+  appliedTimezone?: string;
 }
 
 function splitHost(value: string): string {
@@ -386,11 +390,14 @@ export class TabManager {
     if (history?.canGoForward()) history.goForward();
   }
 
-  reload(tabId: string): void {
+  reload(tabId: string, ignoreCache = false): void {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.state.url === HOME_URL) return;
     const wc = tab.view.webContents;
-    if (!wc.isDestroyed()) wc.reload();
+    if (!wc.isDestroyed()) {
+      if (ignoreCache) wc.reloadIgnoringCache();
+      else wc.reload();
+    }
   }
 
   stop(tabId: string): void {
@@ -714,6 +721,8 @@ export class TabManager {
       fingerprintScriptRegistered: tab.fingerprintScriptRegistered,
       userAgentOverridden: tab.userAgentOverridden,
       defaultUserAgent: tab.defaultUserAgent,
+      appliedLocale: tab.appliedLocale,
+      appliedTimezone: tab.appliedTimezone,
     };
   }
 
@@ -731,6 +740,8 @@ export class TabManager {
       fingerprintScriptRegistered: detached.fingerprintScriptRegistered,
       userAgentOverridden: detached.userAgentOverridden,
       defaultUserAgent: detached.defaultUserAgent,
+      appliedLocale: detached.appliedLocale,
+      appliedTimezone: detached.appliedTimezone,
     };
     this.tabs.set(tab.state.id, tab);
     tab.disposeListeners = this.wireTabEvents(tab);
@@ -959,7 +970,8 @@ export class TabManager {
         return;
       }
 
-      const fp = tab.activeFingerprint ?? this.resolveEffectiveFingerprint(tab);
+      const fp = this.resolveEffectiveFingerprint(tab);
+      tab.activeFingerprint = fp;
       if (fp) {
         const presentLower = new Set(Object.keys(details.requestHeaders).map((k) => k.toLowerCase()));
         const nextHeaders: Record<string, string | string[]> = {};
@@ -1019,6 +1031,56 @@ export class TabManager {
     });
   }
 
+  private async sendCdpCommand(
+    wc: WebContents,
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs = 1500,
+  ): Promise<{ ok: boolean; value?: unknown }> {
+    if (wc.isDestroyed() || !wc.debugger.isAttached()) {
+      return { ok: false };
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const value = await Promise.race([
+        wc.debugger.sendCommand(method, params),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`CDP timeout: ${method}`)), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      return { ok: true, value };
+    } catch (err) {
+      if (!wc.isDestroyed()) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/target closed|not attached/i.test(msg)) {
+          console.warn(`[TabManager] CDP ${method} failed:`, msg);
+        }
+      }
+      return { ok: false };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async setLocaleOverrideSafe(
+    wc: WebContents,
+    tab: ManagedTab,
+    nextLocale: string,
+  ): Promise<void> {
+    if (tab.appliedLocale === nextLocale) return;
+    if (tab.appliedLocale && nextLocale) {
+      await this.sendCdpCommand(wc, 'Emulation.setLocaleOverride', { locale: '' });
+      tab.appliedLocale = '';
+    }
+    const res = await this.sendCdpCommand(wc, 'Emulation.setLocaleOverride', {
+      locale: nextLocale,
+    });
+    if (res.ok) {
+      tab.appliedLocale = nextLocale;
+    }
+  }
+
   private async applyLocaleEmulation(tab: ManagedTab): Promise<void> {
     const wc = tab.view.webContents;
     if (wc.isDestroyed() || wc.isDevToolsOpened()) return;
@@ -1032,58 +1094,79 @@ export class TabManager {
         if (!wc.debugger.isAttached()) {
           wc.debugger.attach('1.3');
         }
-        try {
-          await wc.debugger.sendCommand('Page.enable');
-        } catch {
-          // Page domain may already be enabled; that is not fatal.
-        }
+        await this.sendCdpCommand(wc, 'Page.enable');
 
         if (tab.fingerprintScriptId) {
           const previousId = tab.fingerprintScriptId;
           tab.fingerprintScriptId = undefined;
           tab.fingerprintScriptRegistered = false;
-          try {
-            await wc.debugger.sendCommand('Page.removeScriptToEvaluateOnNewDocument', {
-              identifier: previousId,
-            });
-          } catch {
-            // Script already gone (new document/renderer); nothing to remove.
-          }
+          await this.sendCdpCommand(wc, 'Page.removeScriptToEvaluateOnNewDocument', {
+            identifier: previousId,
+          });
         }
 
-        const result = (await wc.debugger.sendCommand(
-          'Page.addScriptToEvaluateOnNewDocument',
-          { source: buildFingerprintInjectionScript(fp) },
-        )) as { identifier?: string } | undefined;
+        const scriptRes = await this.sendCdpCommand(wc, 'Page.addScriptToEvaluateOnNewDocument', {
+          source: buildFingerprintInjectionScript(fp),
+        });
+        const scriptResult = scriptRes.value as { identifier?: string } | undefined;
         tab.fingerprintScriptId =
-          typeof result?.identifier === 'string' ? result.identifier : undefined;
+          typeof scriptResult?.identifier === 'string' ? scriptResult.identifier : undefined;
         tab.fingerprintScriptRegistered = Boolean(tab.fingerprintScriptId);
 
         if (!tab.defaultUserAgent) {
           tab.defaultUserAgent = wc.getUserAgent() || undefined;
         }
-        await wc.debugger.sendCommand('Emulation.setUserAgentOverride', {
-          userAgent: fp.userAgent,
-          acceptLanguage: fp.acceptLanguage,
-          platform: fp.platform,
-          userAgentMetadata: fp.userAgentMetadata,
-        });
+        // Set Electron WebContents UA *before* CDP Emulation.setUserAgentOverride
+        // because WebContents::SetUserAgent overwrites Blink UA override without metadata.
         wc.setUserAgent(fp.userAgent);
         tab.userAgentOverridden = true;
 
-        await wc.debugger.sendCommand('Emulation.setTimezoneOverride', {
-          timezoneId: fp.timezone ?? '',
-        });
-        await wc.debugger.sendCommand('Emulation.setLocaleOverride', { locale: fp.locale });
-        if (typeof fp.latitude === 'number' && typeof fp.longitude === 'number') {
-          await wc.debugger.sendCommand('Emulation.setGeolocationOverride', {
-            latitude: fp.latitude,
-            longitude: fp.longitude,
-            accuracy: fp.accuracy ?? 65,
-          });
-        } else {
-          await wc.debugger.sendCommand('Emulation.clearGeolocationOverride').catch(() => {});
-        }
+        const cdpUserAgentMetadata = {
+          brands: fp.userAgentMetadata.brands,
+          fullVersionList: fp.userAgentMetadata.fullVersionList,
+          platform: fp.userAgentMetadata.platform,
+          platformVersion: fp.userAgentMetadata.platformVersion,
+          architecture: fp.userAgentMetadata.architecture,
+          model: fp.userAgentMetadata.model,
+          mobile: fp.userAgentMetadata.mobile,
+          bitness: fp.userAgentMetadata.bitness,
+          wow64: fp.userAgentMetadata.wow64,
+        };
+
+        await Promise.all([
+          (async () => {
+            const uaRes = await this.sendCdpCommand(wc, 'Emulation.setUserAgentOverride', {
+              userAgent: fp.userAgent,
+              acceptLanguage: fp.acceptLanguage,
+              platform: fp.platform,
+              userAgentMetadata: cdpUserAgentMetadata,
+            });
+            if (!uaRes.ok) {
+              await this.sendCdpCommand(wc, 'Emulation.setUserAgentOverride', {
+                userAgent: fp.userAgent,
+                acceptLanguage: fp.acceptLanguage,
+                platform: fp.platform,
+              });
+            }
+          })(),
+          (async () => {
+            const nextTz = fp.timezone ?? '';
+            if (tab.appliedTimezone !== nextTz) {
+              const tzRes = await this.sendCdpCommand(wc, 'Emulation.setTimezoneOverride', {
+                timezoneId: nextTz,
+              });
+              if (tzRes.ok) tab.appliedTimezone = nextTz;
+            }
+          })(),
+          this.setLocaleOverrideSafe(wc, tab, fp.locale),
+          typeof fp.latitude === 'number' && typeof fp.longitude === 'number'
+            ? this.sendCdpCommand(wc, 'Emulation.setGeolocationOverride', {
+                latitude: fp.latitude,
+                longitude: fp.longitude,
+                accuracy: fp.accuracy ?? 65,
+              })
+            : this.sendCdpCommand(wc, 'Emulation.clearGeolocationOverride'),
+        ]);
         return;
       }
 
@@ -1092,13 +1175,9 @@ export class TabManager {
         tab.fingerprintScriptId = undefined;
         tab.fingerprintScriptRegistered = false;
         if (wc.debugger.isAttached()) {
-          try {
-            await wc.debugger.sendCommand('Page.removeScriptToEvaluateOnNewDocument', {
-              identifier: previousId,
-            });
-          } catch {
-            // Script already gone; the webContents UA is still restored below.
-          }
+          await this.sendCdpCommand(wc, 'Page.removeScriptToEvaluateOnNewDocument', {
+            identifier: previousId,
+          });
         }
       }
 
@@ -1107,30 +1186,42 @@ export class TabManager {
         wc.setUserAgent(defaultUserAgent);
         tab.userAgentOverridden = false;
         if (wc.debugger.isAttached()) {
-          await wc.debugger.sendCommand('Emulation.setUserAgentOverride', {
+          await this.sendCdpCommand(wc, 'Emulation.setUserAgentOverride', {
             userAgent: defaultUserAgent,
           });
         }
       }
 
       if (wc.debugger.isAttached()) {
-        await wc.debugger.sendCommand('Emulation.clearGeolocationOverride').catch(() => {});
+        await this.sendCdpCommand(wc, 'Emulation.clearGeolocationOverride');
       }
 
       if (localeProfile) {
         if (!wc.debugger.isAttached()) {
           wc.debugger.attach('1.3');
         }
-        await wc.debugger.sendCommand('Emulation.setTimezoneOverride', {
-          timezoneId: localeProfile.timezone,
-        });
-        await wc.debugger.sendCommand('Emulation.setLocaleOverride', {
-          locale: localeProfile.locale,
-        });
+        await Promise.all([
+          (async () => {
+            if (tab.appliedTimezone !== localeProfile.timezone) {
+              const tzRes = await this.sendCdpCommand(wc, 'Emulation.setTimezoneOverride', {
+                timezoneId: localeProfile.timezone,
+              });
+              if (tzRes.ok) tab.appliedTimezone = localeProfile.timezone;
+            }
+          })(),
+          this.setLocaleOverrideSafe(wc, tab, localeProfile.locale),
+        ]);
       } else if (wc.debugger.isAttached()) {
-        await wc.debugger.sendCommand('Emulation.setTimezoneOverride', { timezoneId: '' });
-        await wc.debugger.sendCommand('Emulation.setLocaleOverride', { locale: '' });
-        wc.debugger.detach();
+        await Promise.all([
+          tab.appliedTimezone
+            ? this.sendCdpCommand(wc, 'Emulation.setTimezoneOverride', { timezoneId: '' })
+            : Promise.resolve(),
+          this.setLocaleOverrideSafe(wc, tab, ''),
+        ]);
+        tab.appliedTimezone = '';
+        try {
+          wc.debugger.detach();
+        } catch {}
       }
     } catch {
       // Debugger/emulation can fail if DevTools attaches concurrently or the
