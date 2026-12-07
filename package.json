@@ -1,7 +1,7 @@
 {
   "name": "prismx",
   "version": "1.3.0",
-  "description": "PrismX — Cross-platform (Windows, macOS & Linux) multi-IP Chromium browser, per-app TUN router & MCP/CDP AI agent workbench powered by sing-box.",
+  "description": "PrismX — Cross-platform (Windows, macOS & Linux) multi-IP Chromium browser, surgical per-app TUN router (FakeIP, MTU 9000, kernel urltest, Smart QUIC fallback & Bypass CN), OS Keychain-encrypted local store, and MCP/CDP AI agent workbench powered by sing-box.",
   "main": "dist/main/index.cjs",
   "scripts": {
     "download:singbox": "node scripts/download-singbox.mjs",

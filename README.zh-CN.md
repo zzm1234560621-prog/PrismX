@@ -6,11 +6,14 @@
 
 **一个工作台，让每个网页标签、每款桌面软件、每个 AI Agent 拥有各自独立的公网出口 IP。**
 
-*基于 Electron 35 + React 19 + TypeScript + `sing-box` v1.14 构建的本地优先多 IP 隔离浏览器、Windows 本机软件精准分流工具、Chrome 扩展宿主与 MCP / CDP AI 控制中枢。*
+*基于 Electron 35 + React 19 + TypeScript + `sing-box` v1.14 构建的跨平台（Windows / macOS / Linux）本地优先多 IP 隔离浏览器、精准按软件 TUN 分流工具（`gvisor` + MTU `9000` + `<1ms` FakeIP + 原生 `urltest` + QUIC 智能回落 + 绕过大陆）、Chrome 扩展宿主与 MCP / CDP AI 控制中枢。*
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
 <p>
+  <a href="https://github.com/zzm1234560621-prog/PrismX/releases/latest">
+    <img src="https://img.shields.io/github/v/release/zzm1234560621-prog/PrismX?style=flat-square&color=10B981&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC" alt="Latest Release" />
+  </a>
   <img src="https://img.shields.io/badge/Electron-35-47848F?style=flat-square&logo=electron&logoColor=white" alt="Electron 35" />
   <img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=111" alt="React 19" />
   <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 5.7" />
@@ -25,7 +28,7 @@
   </a>
 </p>
 
-[为什么选择 PrismX](#-为什么选择-prismx) · [核心能力](#-核心能力) · [架构原理](#-架构原理) · [快速开始](#-快速开始) · [AI / MCP 接入](#-ai-agentmcp-与-cdp-接入) · [安全设计](#-安全与隐私默认加固)
+[为什么选择 PrismX](#-为什么选择-prismx) · [核心能力](#-核心能力) · [架构原理](#-架构原理) · [下载与快速开始](#-快速开始) · [AI / MCP 接入](#-ai-agentmcp-与-cdp-接入) · [安全设计](#-安全与隐私默认加固)
 
 </div>
 
@@ -41,32 +44,30 @@
 | :--- | :---: | :---: | :---: | :---: |
 | **单标签页独立 IP + Cookie 隔离** | ❌ 全局共用出口 | ⚠️ 通常需整窗口切换 | ❌ 单一 IP | ✅ **单标签独立 `Session` + 独立本地端口** |
 | **Chrome 式拖出独立窗口 / 跨窗合并 / 分屏** | ❌ 非浏览器 | ⚠️ 窗口绑定环境 | ⚠️ 基础功能 | ✅ **原生丝滑拖出拆窗、跨窗合并与左右分屏** |
-| **精准按软件分流（不误伤其余软件）** | ⚠️ 多为全局 TUN | ❌ 无本机软件分流 | ❌ 无 | ✅ **优先按完整路径匹配，未配置默认直连** |
-| **按国家自动最快 + 定时断线秒切** | ⚠️ 需手动切节点 | ❌ 固定绑定节点 | ❌ 无 | ✅ **24 路并发测速 + 后台定时巡检自动切换** |
+| **精准按软件分流（不误伤其余软件）** | ⚠️ 多为全局 TUN | ❌ 无本机软件分流 | ❌ 无 | ✅ **三端支持（`PrismXTUN`/`utun`/`prismx0`），未配置默认直连** |
+| **按国家自动最快 + 零中断热切** | ⚠️ 需手动切节点 | ❌ 固定绑定节点 | ❌ 无 | ✅ **内核 `urltest` 热切 + EWMA/丢包/带宽 (`MB/s`) 综合选路** |
 | **原生 MCP + 多路并发 AI 技能** | ❌ 无 | ⚠️ 付费 API | ⚠️ 仅单路 IP | ✅ **零依赖 21 工具 MCP + 6 路后台并发技能** |
-| **开源本地化与绿包分发** | ✅ 本地 | ❌ 云端依赖/收费 | ⚠️ 常绑定云服务 | ✅ **100% 本地配置，可打包绿色独立 `.exe`** |
+| **本地优先与隐私安全** | ⚠️ 常明文配置 | ❌ 云端依赖/收费 | ⚠️ 常绑定云服务 | ✅ **系统密钥库加密持久化 + 三端一键安装包** |
 
 ---
 
 ## 🚀 核心能力
 
 ### 1. 多 IP 隔离 Chromium 工作台
-- **每标签页独立 IP 与存储隔离**：每个标签页拥有独立的 Chromium `Session`（`persist:tab-*` 或无痕 `incognito-*`），各自绑定专属的 `127.0.0.1:<localPort>` `sing-box` `mixed` 入口（`21001+`），Cookie、LocalStorage 与缓存完全隔离。
-- **防泄漏与指纹一致加固**：默认禁用非代理 UDP（WebRTC），支持**随出口国家自动对齐网页语言与时区**（`Accept-Language` / 时区），并可为高敏感标签页一键开启 **Canvas / WebGL / User-Agent / Platform 强防关联保护**。
-- **Edge / Chrome 级体验与中英双语**：无边框窗口（macOS 原生交通灯）、**一键切换简体中文 / English 界面**、浅色/深色主题、左右分屏、书签（`Ctrl+D` / `Ctrl+Shift+O`）、历史记录、下载管理、页内查找、页面缩放、全屏、截图、打印及数据清理。
+- **每标签页独立 IP + 内核 `urltest` 热切**：每个标签页拥有独立的 Chromium `Session`（`persist:tab-*` 或无痕 `incognito-*`），各自绑定专属 `127.0.0.1:<localPort>` `sing-box` `mixed` 入口（`21001+`）；选定「按国家自动最快」时自动接入 `40001+` 原生 `urltest` 测速组实现无感秒切，Cookie 与身份完全隔离。
+- **防泄漏、指纹与回退警示**：默认禁用非代理 UDP（WebRTC 防真实 IP 泄露），目标节点不可用时自动保留连接回退直连并在日志给出警示，支持**随出口国家自动对齐语言与时区**及按标签开关 **Canvas / WebGL / UA / Platform 强防关联保护**。
+- **Edge / Chrome 体验、开机自启与双语设置**：无边框窗口（macOS 原生交通灯）、设置内一键切换简体中文 / English、支持**三端开机自启（含静默最小化）**、浅色/深色主题、左右分屏、书签、历史、下载管理、页内查找、缩放、截图与打印。
 - **标签页跨窗口拖拽**：向上下左右拉出标签栏即可拆成独立窗口，拖回另一窗口顶部标签栏自动无缝合并。
 
-### 2. Windows 本机软件精准 TUN 分流（`PrismXTUN`）
-- **`gvisor` 协议栈 + 系统代理冲突防护**：通过独立提权助手 `scripts/tun-helper.cjs` 启动 `sing-box` 原生 Windows TUN（`PrismXTUN`，默认 `gvisor` 栈、MTU `1500`，彻底规避 Windows 11 `system` 栈 TCP 死锁）。开启时自动检测第三方系统代理（如 `127.0.0.1:10808`），支持**一键临时关闭**并在关闭 TUN 或退出 PrismX 时自动还原。
-- **零误伤原则**：`route.final` 默认保持 `direct`，`dns.final` 默认为 `local-dns`，没有配置规则的任何本机软件**不会**被强行代理。
-- **同程序多开路径隔离（`process_path` 优先）**：自动扫描已安装及运行中的软件后，新规则优先按**完整可执行文件路径（`process_path`）**生成并排在 `process_name` 之前，确保不同目录安装的同名程序互相独立；同时自动豁免 `sing-box.exe`（浏览器内核）防回环。
-- **Clash API 实时流量与活跃连接监控**：双核均内置仅限本机回环访问的 `experimental.clash_api`，在「软件分流」和标签页抽屉实时展示上下行速率、累计流量、真实命中出站与直连泄露告警，并支持单条或批量断开连接。
-- **规则导入导出与仅 IPv4 DNS**：支持将软件分流规则导出/导入为 JSON（跨设备按节点名自动匹配），并支持 IPv4 节点专用的 `ipv4_only` DNS 策略开关。
+### 2. 三端精准软件 TUN 分流（`PrismXTUN` / `utun` / `prismx0`）
+- **`gvisor` 栈 + `MTU 9000` + 环路/代理冲突自动防护**：通过独立提权助手 `scripts/tun-helper.cjs`（Windows UAC / macOS `osascript` / Linux `pkexec`）启动 `sing-box` TUN（默认 `gvisor` 栈、`MTU 9000`、`independent_cache: true` 与 `tun-cache.db` FakeIP 缓存持久化）。开启时自动暂停 Windows 热点/ICS 转发环路与冲突的系统代理（如 `127.0.0.1:10808`），三端退出或停止 TUN 时自动清理并刷新系统 DNS 缓存。
+- **`<1ms` FakeIP 快路径、QUIC 智能回落与绕过大陆**：代理应用直走本地 `<1ms` FakeIP（局域网后缀优先本地 DNS），免去逐域名远端 DoH 往返；默认开启 **拦截代理 UDP/443（`blockQuicOnProxy`）**，让走 TCP/WS 节点的网页和 AI 客户端 0ms 回落 TCP/TLS（自动放行 Hysteria2 / WireGuard）；支持一键开启 **Bypass CN** 让代理软件直连国内站点与 CDN。
+- **零误伤与多开路径隔离**：`route.final` 默认 `direct`，未配置软件完全不绕路；按完整 `process_path` → 安装目录前缀 → `process_name` 优先级匹配，同软件多开互不干扰。
+- **Clash API 实时流量与活跃连接（防跳回）**：实时展示各软件与标签页的速率、累计流量与真实命中出站，支持独立限高滚动 + 表头吸顶且禁用滚动锚定（`overflow-anchor: none`），刷新不回弹。
 
-### 3. 按国家自动最快与后台故障自愈（`CountryHealthMonitor`）
-- **国家自动最快（`country:<CODE>`）**：节点按国家/地区自动归类（日本、美国、新加坡、香港、马来西亚、德国等），标签页或软件规则选定 `日本 (最快)` 即动态指向当前延迟最低的健康节点。
-- **24 路并发测速 + 多源出口 IP 探测**：内置 24 路并发延迟测试，并通过 `ip-api.com` → `ipwho.is` → `api.ipify.org` → `checkip.amazonaws.com` 多重兜底链探测真实出口 IP 与城市。
-- **定时巡检与断线自动切换**：启动 3 秒后、选择过期节点时（超过 5 分钟或曾报错），以及后台按可配置周期（`2 / 5 / 10 / 30 分钟` 或关闭，默认 `5 分钟`）自动巡检现役最快节点；一旦发现现役节点超时或延迟高于 `1500 ms`，立即并发测试同国家备用节点并自动切换，仅在实际目标节点变化时热重载浏览器代理与 `PrismXTUN`，不打断健康连接。
+### 3. 全协议加速引擎与选路算法（`CountryHealthMonitor`）
+- **热连接 RTT、真实带宽测速 (`MB/s`) 与传输调优**：延迟测速采用 HTTP Keep-Alive 复温请求（默认 `8` 并发防 NAT 拥塞）；节点列表支持一键测试真实下载带宽（`MB/s`）；自动将 WebSocket `?ed=2048` 转为 sing-box 0-RTT `max_early_data`、解析 Hysteria2 `up_mbps` / `down_mbps`，并为出站统一附加 `connect_timeout: 5s`、`tcp_keep_alive: 60s`、`udp_fragment: true`。
+- **EWMA + 丢包惩罚 + 迟滞防抖**：选路综合 EWMA 平滑延迟（$\alpha = 0.35$）、滑动窗口成功率、连续失败惩罚与下载带宽，并用 20%/50ms 迟滞防抖避免抖动乱跳；2 个及以上健康节点的国家自动生成内核 `urltest` 组（`tolerance: 50`，不断现有连接），后台持续刷新高分备用节点与久未测节点。
 
 ### 4. PrismX 棱镜 AI 控制中枢（MCP + HTTP API + CDP）
 - **AI 控制面板（`AI 模式`）**：统一展示已接入的 MCP / HTTP / CDP 客户端、AI Token 节省统计（结构化 `[eN]` 快照对比原始 HTML 字符）、实时操作审计日志、一键 **「暂停 / 恢复 AI 控制」急停开关**，以及可复用技能工作台。
@@ -98,8 +99,8 @@ flowchart LR
   end
 
   subgraph Core["sing-box v1.14 双核隔离"]
-    BC["browser-core (每节点独立 mixed 127.0.0.1:21001+)"]
-    TH["UAC 提权守护 -> tun-core (PrismXTUN / gvisor / MTU 1500)"]
+    BC["browser-core (mixed 21001+ & 国家 urltest 40001+)"]
+    TH["提权守护 -> tun-core (PrismXTUN/utun · gvisor · MTU 9000 · FakeIP)"]
   end
 
   Clients["AI 客户端 (Claude / Cursor / Antigravity / 脚本)"] -->|stdio MCP| MCP["prismx-mcp (dist/mcp/server.cjs)"]
@@ -120,7 +121,16 @@ flowchart LR
 
 ## ⚡ 快速开始
 
-### 环境要求
+### 直接下载安装包（推荐）
+
+前往 **[GitHub Releases 最新版本](https://github.com/zzm1234560621-prog/PrismX/releases/latest)** 下载对应系统安装包：
+
+- **Windows (x64 一键安装包)**：`PrismX-Setup-<version>-x64.exe`（免管理员权限安装、自动关闭旧进程覆盖升级并创建桌面图标）
+- **Windows (x64 便携压缩包)**：`PrismX-<version>-win-x64-portable.zip`
+- **macOS (Apple Silicon `arm64`)**：`PrismX-<version>-darwin-arm64.dmg`
+- **Linux (`x64`)**：`PrismX-<version>-linux-x64.tar.gz`
+
+### 环境要求（从源码构建）
 
 - **操作系统**：Windows 10 / 11 (x64)、macOS 13+ (Apple Silicon / Intel) 或 Linux (x64 / arm64)
 - **运行环境**：Node.js 22+（推荐 Node 24 LTS）与 npm（Windows PowerShell 下建议使用 `npm.cmd`）
@@ -146,9 +156,10 @@ npm.cmd start
 | :--- | :--- |
 | `npm.cmd run typecheck` | 运行全工程 TypeScript 类型检查（`tsc --noEmit`）。 |
 | `npm.cmd run build` | 编译主进程 (`dist/main/index.cjs`)、预加载 (`dist/preload/index.cjs`)、MCP 服务 (`dist/mcp/server.cjs`) 与前端 (`dist/renderer/`)。 |
-| `npm.cmd test` | 运行 **7 个测试套件 / 27 项测试**（代理/订阅解析、真实 `sing-box check/run` 多 IP 验证、国家分组、`.zip`/CRX3 扩展、HTTP/MCP 服务与并发技能、`CountryHealthMonitor` 故障切换及 `process_path` 优先级）。 |
+| `npm.cmd test` | 运行 **15 个测试套件（50+ 项检查）**（代理 `?ed=`/Hysteria2 解析、节点安全提示、`safeStorage` 加密、`urltest`/绕过大陆/QUIC 配置、真实 `sing-box` 多出口验证、扩展、MCP/HTTP、故障切换、开机自启与带宽测速）。 |
 | `electron . --smoke-test` | 无窗口启动 Electron 冒烟自检，验证 IPC、`TabManager`、`ExtensionManager` 与 `sing-box` 生命周期（`SMOKE_TEST_OK`）。 |
 | `npm.cmd run package:win` | 打包绿色免安装 Windows 独立程序至 `release/PrismX-win-x64/PrismX.exe`。 |
+| `npm.cmd run package:installer` | 打包 Windows 程序并用 Inno Setup 6 生成 `PrismX-Setup-<version>-x64.exe`、便携 zip 与 `SHA256SUMS.txt`。 |
 | `npm run package:mac` | 打包 macOS 应用至 `release/PrismX-darwin-<arch>/PrismX.app`（支持自动生成 `.dmg`）。 |
 | `npm run package:linux` | 打包 Linux 独立目录至 `release/PrismX-linux-<arch>/prismx`（含 `.desktop` 文件）。 |
 
@@ -217,11 +228,13 @@ Invoke-RestMethod -Uri "http://127.0.0.1:19222/api/v1/tabs/$($tab.tab.id)/snapsh
 
 ## 🔐 安全与隐私默认加固
 
+- **系统密钥库加密持久化 + `0o600`**：使用 Electron `safeStorage`（Windows DPAPI / macOS Keychain / Linux libsecret）将节点密码/UUID/私钥、订阅链接与 AI API Token 以 `enc:v1:...` 加密写入 `state.json`（无缝迁移旧明文配置），配置与运行时文件均限制仅所有者可读写（`0o600`）。
+- **不安全配置仅提示不阻断连接**：跳过 TLS 证书校验（`insecure`）或远程明文节点会在节点列表标出明确的风险徽标，代理失效回退直连也会在日志提醒，均不强行中断网络连接。
 - **仅限本机回环**：`AgentControlServer` 仅监听 `127.0.0.1`，并拒绝一切携带 `Origin` 请求头的跨源浏览器访问（返回 `403`）。
 - **默认启用随机 Bearer Token**：首次初始化自动生成 32 位十六进制随机密钥（`requireAuth: true`），避免本机未授权进程随意操控浏览器。
 - **一键急停**：AI 控制中枢提供即时暂停开关，暂停期间所有外部操控请求返回 `423 Locked`。
 - **Zip-Slip 路径防护**：解析 `.zip` / `.crx` 扩展时严格拦截 `..` 目录穿越及绝对路径。
-- **退出自动清理还原**：`tun-helper.cjs` 内置父进程存活看门狗，PrismX 退出或停止 TUN 时自动清理虚拟网卡并恢复此前临时关闭的 Windows 系统代理。
+- **退出自动清理还原**：`tun-helper.cjs` 内置父进程存活看门狗，停止 TUN 或退出时清理 `tun-session.json` 临时令牌文件、恢复系统代理并三端自动刷新 DNS 缓存。
 
 ---
 
@@ -230,21 +243,26 @@ Invoke-RestMethod -Uri "http://127.0.0.1:19222/api/v1/tabs/$($tab.tab.id)/snapsh
 ```text
 PrismX/
 ├── docs/assets/
+│   ├── prismx.ico                   # 官方多分辨率 Windows 图标
 │   └── prismx-logo.svg              # PrismX 几何视觉标识 SVG
 ├── scripts/
+│   ├── build-installer.mjs          # 编译 Windows Inno Setup .exe 安装包 + 便携包 + 校验和
 │   ├── build-main.mjs               # 主进程、预加载与 MCP Server 的 esbuild 打包脚本
-│   ├── download-singbox.mjs         # 下载官方 sing-box v1.14 Windows 二进制内核
+│   ├── download-singbox.mjs         # 下载官方 sing-box v1.14 三端二进制内核
+│   ├── installer.iss                # Inno Setup 6 安装脚本
+│   ├── package-linux.mjs            # 打包 Linux release/PrismX-linux-<arch>/
+│   ├── package-mac.mjs              # 打包 macOS PrismX.app 与 .dmg
 │   ├── package-win.mjs              # 打包绿色独立版 release/PrismX-win-x64/PrismX.exe
 │   ├── run-tests.mjs                # 使用 Node 测试运行器执行 tests/core.test.ts
-│   └── tun-helper.cjs               # Windows UAC 提权 TUN 生命周期与 IPC 守护进程
+│   └── tun-helper.cjs               # 三端提权 TUN 生命周期与 IPC 守护进程
 ├── src/
 │   ├── main/
 │   │   ├── agent/                   # 本地 HTTP API (agentServer.ts) 与 DOM 桥接 (pageBridge.ts)
 │   │   ├── browser/                 # 标签页与 Session 隔离 (tabManager.ts)、扩展加载 (extensionManager.ts)
-│   │   ├── core/                    # sing-box 配置构建、核心管理、测速、定时巡检与系统代理辅助
-│   │   ├── parsers/                 # 通用 URI / YAML / WireGuard / JSON 代理导入解析
-│   │   ├── storage/                 # 原子持久化与旧版配置自动迁移 (store.ts)
-│   │   ├── system/                  # Windows 已安装与运行中进程扫描 (processScanner.ts)
+│   │   ├── core/                    # sing-box 配置构建、核心管理、延迟/带宽测速、巡检与系统代理辅助
+│   │   ├── parsers/                 # 通用 URI / YAML / WireGuard / JSON 代理导入解析（含 ?ed= / Hysteria2 带宽）
+│   │   ├── storage/                 # 原子持久化、系统密钥库加密与旧版配置迁移 (store.ts)
+│   │   ├── system/                  # 三端已安装与运行进程扫描 (processScanner.ts) 及开机自启 (autoLaunch.ts)
 │   │   └── index.ts                 # Electron 主进程入口、窗口管理、IPC、CDP 与多 IP 技能调度
 │   ├── mcp/
 │   │   └── server.ts                # 零依赖 stdio MCP Server（21 个工具）
@@ -254,21 +272,24 @@ PrismX/
 │   │   ├── components/              # BrowserWorkspace、AiHubView、AppRoutingView、NodesView、SettingsView 等
 │   │   └── lib/                     # 类型化 IPC 封装、图标、主题与格式化工具
 │   └── shared/
-│       ├── countryGroups.ts         # 国家地区自动识别与最快健康节点解析
+│       ├── countryGroups.ts         # 国家识别、EWMA/丢包/带宽综合评分与迟滞防抖选路
+│       ├── nodeSecurity.ts          # 跳过证书与明文传输纯提示检查
 │       └── types.ts                 # 前后端共享 TypeScript 类型契约
 └── tests/
-    └── core.test.ts                 # 7 个测试套件 / 27 项自动化测试（含真实 sing-box 与 MCP/HTTP）
+    └── core.test.ts                 # 15 个测试套件 / 50+ 项自动化测试（含真实 sing-box 与 MCP/HTTP）
 ```
 
 ---
 
 ## 🗺 后续规划
 
-- [x] GitHub Actions Windows / macOS / Linux 三端自动化构建 CI（`.github/workflows/build.yml`）
-- [x] macOS & Linux 平台 TUN、进程扫描与提权守护适配（`utun`、`prismx0`、`.app` / `/proc`）
+- [x] GitHub Actions Windows / macOS / Linux 三端自动化构建 CI 与自动发布 Release（`.exe` / `.dmg` / `.tar.gz` / `SHA256SUMS.txt`）
+- [x] macOS & Linux 平台 TUN、进程扫描、DNS 刷新、提权守护与三端开机自启适配（`utun`、`prismx0`、`.app` / `/proc`）
 - [x] 可选按出口国家自动对齐的时区 / 语言 / Canvas / WebGL / UA 防关联保护
 - [x] 接入 `sing-box` Clash API 实时展示每条分流规则与标签页流量/活跃连接
-- [x] 订阅定时自动刷新、软件分流规则导入导出与中英双语界面
+- [x] 订阅定时自动刷新、软件分流规则导入导出与整合至设置的中英双语界面
+- [x] 通用提速引擎：FakeIP `<1ms` 快路径、`MTU 9000`、QUIC 智能回落、离线 Bypass CN、原生 `urltest` 热切、WS `?ed=` 0-RTT 与 `MB/s` 下载带宽测速
+- [x] 系统密钥库敏感凭证加密与「仅提示、不阻断」的节点/回退安全告警
 
 ---
 

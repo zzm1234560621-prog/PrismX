@@ -6,11 +6,14 @@
 
 **One workspace. Every browser tab, desktop app, and AI agent on its own exit IP.**
 
-*Local-first multi-IP Chromium browser, surgical Windows per-app TUN router, Chrome `.zip`/`.crx` extension host, and MCP/CDP AI agent workbench — powered by Electron + React + `sing-box` v1.14.*
+*Cross-platform (Windows / macOS / Linux) local-first multi-IP Chromium browser, surgical per-app TUN router (`gvisor`, MTU `9000`, `<1ms` FakeIP, kernel-native `urltest`, Smart QUIC fallback & Bypass CN), Chrome `.zip`/`.crx` extension host, and MCP/CDP AI agent workbench — powered by Electron 35 + React 19 + `sing-box` v1.14.*
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
 <p>
+  <a href="https://github.com/zzm1234560621-prog/PrismX/releases/latest">
+    <img src="https://img.shields.io/github/v/release/zzm1234560621-prog/PrismX?style=flat-square&color=10B981&label=Release" alt="Latest Release" />
+  </a>
   <img src="https://img.shields.io/badge/Electron-35-47848F?style=flat-square&logo=electron&logoColor=white" alt="Electron 35" />
   <img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=111" alt="React 19" />
   <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 5.7" />
@@ -25,7 +28,7 @@
   </a>
 </p>
 
-[Why PrismX?](#-why-prismx) · [Features](#-core-capabilities) · [Architecture](#-architecture) · [Quick Start](#-quick-start) · [MCP & AI API](#-ai-agent-mcp--cdp-integration) · [Security](#-security--privacy-by-default)
+[Why PrismX?](#-why-prismx) · [Features](#-core-capabilities) · [Architecture](#-architecture) · [Downloads & Quick Start](#-quick-start) · [MCP & AI API](#-ai-agent-mcp--cdp-integration) · [Security](#-security--privacy-by-default)
 
 </div>
 
@@ -41,32 +44,30 @@ Traditional proxy clients force your entire operating system—or every browser 
 | :--- | :---: | :---: | :---: | :---: |
 | **Per-Tab Exit IP + Storage Isolation** | ❌ Shared system exit | ⚠️ Whole-profile window only | ❌ Single IP | ✅ **Per-tab `Session` + dedicated proxy port** |
 | **Chrome-Style Tab Tear-Off & Split View** | ❌ Not a browser | ⚠️ Window-bound | ⚠️ Basic | ✅ **Cross-window tear-off/merge & split view** |
-| **Surgical Per-App TUN (`process_path` first)** | ⚠️ Global TUN / manual rules | ❌ None | ❌ None | ✅ **Default `direct`; unmatched apps untouched** |
-| **Auto Country-Fastest + Live Failover** | ⚠️ Manual switching | ❌ Static per profile | ❌ N/A | ✅ **24-way speedtest + scheduled failover** |
+| **Surgical Per-App TUN (`process_path` first)** | ⚠️ Global TUN / manual rules | ❌ None | ❌ None | ✅ **Cross-platform (`PrismXTUN`/`utun`/`prismx0`), unmatched `direct`** |
+| **Auto Country-Fastest + Live Failover** | ⚠️ Manual switching | ❌ Static per profile | ❌ N/A | ✅ **Kernel `urltest` + EWMA/reliability/speed (`MB/s`) scoring** |
 | **Native MCP + Multi-IP Parallel AI Skills** | ❌ None | ⚠️ Paid Puppeteer APIs | ⚠️ Single IP | ✅ **Built-in 21-tool MCP + 6-way skill runner** |
-| **Local-First & Zero Telemetry** | ✅ Local | ❌ Cloud sync / SaaS fee | ⚠️ Often cloud-gated | ✅ **100% local state + portable `.exe`** |
+| **Local-First & Security** | ⚠️ Plaintext configs | ❌ Cloud sync / SaaS fee | ⚠️ Often cloud-gated | ✅ **OS Keychain/DPAPI encrypted state + `.exe`/`.dmg`/`.tar.gz`** |
 
 ---
 
 ## 🚀 Core Capabilities
 
 ### 1. Multi-IP Isolated Chromium Browser
-- **Strict Per-Tab Isolation**: Every tab runs in its own Chromium `Session` (`persist:tab-*` or `incognito-*`) pinned to a dedicated `127.0.0.1:<localPort>` `sing-box` `mixed` inbound (`21001+`). Cookies, cache, localStorage, and IP identities never leak across tabs.
-- **WebRTC, Fingerprint & DNS Leak Hardening**: Enforces `disable_non_proxied_udp`, routes tab DNS through each tab's proxy outbound, supports automatic **exit-country language & timezone alignment** (`Accept-Language`, `Intl` locale, CDP timezone), and provides optional **per-tab Canvas / WebGL / User-Agent / Platform anti-association protection**.
-- **Edge / Chrome Workflow & Bilingual UI**: Frameless window (Windows/Linux) or native traffic-light `hiddenInset` titlebar (macOS), **Chinese / English UI switcher**, `about:home` quick-route hub, light/dark themes, split view, bookmarks, history, downloads, find-in-page, zoom, fullscreen, screenshots, and printing.
+- **Strict Per-Tab Isolation & Kernel `urltest`**: Every tab runs in its own Chromium `Session` (`persist:tab-*` or `incognito-*`) pinned to a dedicated `127.0.0.1:<localPort>` `sing-box` `mixed` inbound (`21001+`), while `country:<CODE>` tabs route through dedicated kernel-native `urltest` groups (`40001+`) for zero-reload automatic failover. Cookies, cache, localStorage, and IP identities never leak across tabs.
+- **WebRTC, Fingerprint & Fallback Notices**: Enforces `disable_non_proxied_udp` to stop WebRTC leaks, warns clearly in app logs if an unavailable proxy falls back to direct (never hard-breaking tabs), supports automatic **exit-country language & timezone alignment** (`Accept-Language`, `Intl` locale, CDP timezone), and provides optional **per-tab Canvas / WebGL / User-Agent / Platform anti-association protection**.
+- **Edge / Chrome Workflow, Bilingual Settings & Autostart**: Frameless window (Windows/Linux) or native `hiddenInset` titlebar (macOS), **Chinese / English UI switcher** in Settings, cross-platform **Launch at Startup** (including minimized startup), `about:home` quick-route hub, light/dark themes, split view, bookmarks, history, downloads, find-in-page, zoom, screenshots, and printing.
 - **Natural Tab Tear-Off & Merging**: Drag any tab out past the strip to spawn an independent window, or drag a tab back onto another window's tab bar to merge it seamlessly.
 
-### 2. Surgical Windows Per-App TUN Router (`PrismXTUN`)
-- **`gvisor` Stack + Auto System-Proxy Guard**: Runs an elevated Windows helper (`scripts/tun-helper.cjs`) spawning `sing-box` TUN (`PrismXTUN`, `gvisor` stack, MTU `1500`). Automatically detects active Windows Internet Settings proxies (e.g., third-party `127.0.0.1:10808`), lets you temporarily disable them in one click to avoid TUN bypass, and restores them automatically on stop or app exit.
-- **Zero Collateral Routing**: `route.final` is `direct` (unless customized) and `dns.final` is `local-dns` — applications without a matching rule continue using your normal local connection unaffected.
-- **Multi-Install Safe (`process_path` Priority)**: Rules created from the auto-scanned app list match by full executable path (`process_path`) before `process_name`, keeping two installations of the same binary (e.g., two Slack/Discord/Python builds) on independent routes, while built-in loop prevention keeps `sing-box.exe` (`browser-core`) traffic direct.
-- **Live Clash API Traffic & Active Connections**: Both `browser-core` and `tun-core` expose authenticated loopback Clash API endpoints (`experimental.clash_api`) so you can inspect per-rule and per-tab real-time upload/download throughput, hit outbounds (catching any accidental direct leaks), and disconnect active connections.
-- **JSON Rule Import / Export & IPv4-Only DNS**: Export/import per-app routing rules across devices with node-name fallback, and toggle `ipv4_only` DNS strategy when using IPv4-only nodes.
+### 2. Cross-Platform Surgical Per-App TUN Router (`PrismXTUN` / `utun` / `prismx0`)
+- **`gvisor` Stack + `MTU 9000` + Active Loop/Proxy Guards**: Launches an elevated platform helper (`scripts/tun-helper.cjs` via UAC / `osascript` / `pkexec`) running `sing-box` TUN (`gvisor` stack by default, `MTU 9000`, `independent_cache: true`, `tun-cache.db` FakeIP persistence). Automatically suspends active Windows ICS/Mobile-Hotspot IPv4/IPv6 forwarding loops while TUN runs, auto-pauses conflicting system proxies (e.g., `127.0.0.1:10808`), flushes system DNS caches across all 3 OSes, and restores everything cleanly on stop/exit.
+- **`<1ms` FakeIP Fast-Path, Smart QUIC Fallback & Bypass CN**: Proxied apps receive `<1ms` synthetic FakeIP answers (`local-dns` first for LAN suffixes) so the remote node resolves domains directly without extra per-domain DoH round-trips. **Smart QUIC Fallback (`blockQuicOnProxy`, default ON)** rejects UDP/443 for proxied TCP/WS apps so browsers fall back to TCP/TLS in 0ms instead of waiting 1–3s for UDP timeouts (native UDP protocols like Hysteria2 and WireGuard bypass automatically). Optional **Bypass CN** keeps Mainland China domains and CDNs direct.
+- **Zero Collateral & Multi-Install Safe (`process_path` Priority)**: `route.final` defaults to `direct` and `dns.final` to `local-dns` — unmatched apps stay untouched. Rules match exact `process_path` before dedicated install-dir regex before `process_name`, isolating multiple installs of the same executable.
+- **Live Clash API Traffic & Sticky-Header Table**: Inspect per-rule and per-tab real-time upload/download rates, hit outbounds, and disconnect active connections in an overflow-anchor-safe scrollable table with sticky headers.
 
-### 3. Country Auto-Fastest Grouping & Self-Healing Failover
-- **Country Buckets (`country:<CODE>`)**: Nodes are automatically grouped by country/region (`JP`, `US`, `SG`, `HK`, `MY`, `DE`, etc.). Assigning `country:JP` to a tab or app automatically resolves to the lowest-latency healthy node in Japan.
-- **24-Way Concurrent Speedtest & Exit IP Chain**: Probes up to 24 nodes in parallel and verifies real exit IPs via a multi-provider fallback chain (`ip-api.com` → `ipwho.is` → `api.ipify.org` → `checkip.amazonaws.com`).
-- **Background `CountryHealthMonitor`**: Runs on startup (`3s`), on stale selection (`> 5 min` or error), and on a configurable interval (`2 / 5 / 10 / 30 min` or off). If an active country winner times out or slows above `1500 ms`, it immediately probes backup nodes in that country, fails over, refreshes affected browser sessions, and hot-reloads `PrismXTUN` only when resolved targets actually change.
+### 3. Speed & Quality Optimization Engine (`CountryHealthMonitor` + `urltest`)
+- **Warm-RTT Probing, `MB/s` Download Speedtest & Transport Tuning**: Latency probes use HTTP Keep-Alive warm requests (`8`-way concurrency to avoid local NAT congestion); **Speed (`MB/s`)** streaming checks measure real throughput on demand; parser and outbound builders automatically normalize WebSocket `?ed=2048` 0-RTT early data (`max_early_data` + `Sec-WebSocket-Protocol`), parse Hysteria2 `up_mbps` / `down_mbps`, and attach `connect_timeout: 5s`, `tcp_keep_alive: 60s`, and `udp_fragment: true`.
+- **EWMA + Reliability + Hysteresis Scoring**: `CountryHealthMonitor` combines EWMA latency ($\alpha = 0.35$), rolling-window failure penalties, consecutive-failure penalties, and measured `MB/s` throughput, with 20%/50ms hysteresis to eliminate jitter flapping while keeping top backups and stale nodes fresh. Countries with 2+ healthy nodes compile directly to kernel-native `urltest` groups (`tolerance: 50`, `interrupt_exist_connections: false`).
 
 ### 4. AI Agent Hub, Zero-Dependency MCP Server & CDP
 - **Built-In `PrismX AI Hub`**: Dashboard displaying connected MCP/HTTP/CDP clients, token-savings telemetry (structured `[eN]` snapshots vs raw HTML characters), live action logs, one-click **Pause / Resume AI** kill-switch, and a Skill Workbench.
@@ -98,8 +99,8 @@ flowchart LR
   end
 
   subgraph Core["sing-box v1.14 Dual-Core"]
-    BC["browser-core (mixed 127.0.0.1:21001+)"]
-    TH["UAC Helper -> tun-core (PrismXTUN / gvisor / MTU 1500)"]
+    BC["browser-core (mixed 21001+ & urltest 40001+)"]
+    TH["Elevated Helper -> tun-core (PrismXTUN/utun · gvisor · MTU 9000 · FakeIP)"]
   end
 
   Clients["AI Clients (Claude / Cursor / Antigravity / Scripts)"] -->|stdio MCP| MCP["prismx-mcp (dist/mcp/server.cjs)"]
@@ -120,7 +121,16 @@ flowchart LR
 
 ## ⚡ Quick Start
 
-### Prerequisites
+### Download Pre-Built Releases (Recommended)
+
+Grab ready-to-run builds for all three desktop platforms from **[GitHub Releases](https://github.com/zzm1234560621-prog/PrismX/releases/latest)**:
+
+- **Windows (x64 Installer)**: `PrismX-Setup-<version>-x64.exe` (one-click user-level setup with automatic process replacement & Desktop shortcut)
+- **Windows (x64 Portable)**: `PrismX-<version>-win-x64-portable.zip`
+- **macOS (Apple Silicon `arm64`)**: `PrismX-<version>-darwin-arm64.dmg`
+- **Linux (`x64`)**: `PrismX-<version>-linux-x64.tar.gz`
+
+### Prerequisites (Building from Source)
 
 - **OS**: Windows 10 / 11 (x64), macOS 13+ (Apple Silicon / Intel), or Linux (x64 / arm64)
 - **Runtime**: Node.js 22+ (Node 24 LTS recommended) & npm (`npm.cmd` in Windows PowerShell)
@@ -146,9 +156,10 @@ npm.cmd start
 | :--- | :--- |
 | `npm.cmd run typecheck` | Run TypeScript type check across main, preload, MCP, renderer, and shared modules (`tsc --noEmit`). |
 | `npm.cmd run build` | Bundle `dist/main/index.cjs`, `dist/preload/index.cjs`, `dist/mcp/server.cjs`, and `dist/renderer/`. |
-| `npm.cmd test` | Run all **7 test suites / 27 tests** (proxy parser, real `sing-box check/run`, country grouping, `.zip`/CRX3 extensions, HTTP/MCP server + skills, `CountryHealthMonitor` failover, and `process_path` priority). |
+| `npm.cmd test` | Run all **15 test suites (50+ checks)** covering proxy parsing (`?ed=`, Hysteria2 bw), security warnings, `safeStorage` encryption, `urltest`/`bypassCn`/QUIC config generation, real `sing-box check/run`, extensions, MCP/HTTP, failover, autostart & speed probing. |
 | `electron . --smoke-test` | Boot Electron headlessly to verify IPC registration, `TabManager`, `ExtensionManager`, and `sing-box` lifecycle (`SMOKE_TEST_OK`). |
 | `npm.cmd run package:win` | Package standalone portable Windows build into `release/PrismX-win-x64/PrismX.exe`. |
+| `npm.cmd run package:installer` | Package Windows build and compile `release/PrismX-Setup-<version>-x64.exe` + portable `.zip` + `SHA256SUMS.txt` via Inno Setup 6. |
 | `npm run package:mac` | Package macOS `.app` bundle into `release/PrismX-darwin-<arch>/PrismX.app` (plus `.dmg` when `hdiutil` is available). |
 | `npm run package:linux` | Package Linux bundle into `release/PrismX-linux-<arch>/prismx` with `prismx.desktop`. |
 
@@ -217,11 +228,13 @@ Connect Playwright, Puppeteer, or Chrome DevTools directly to `http://127.0.0.1:
 
 ## 🔐 Security & Privacy by Default
 
+- **OS Keychain Secret Encryption + `0o600`**: Node credentials (passwords, UUIDs, private keys), subscription URLs, and AI API tokens are encrypted at rest in `state.json` (`enc:v1:...`) via OS Keychain / Windows DPAPI / Linux libsecret (`safeStorage`) with transparent legacy plaintext migration and owner-only `0o600` file permissions.
+- **Advisory-Only Node & Fallback Warnings (Never Hard-Blocked)**: Nodes using `allowInsecure=1` (`skip-tls-verify`) or unencrypted remote transports (`unencrypted-transport`) display clear amber warning badges in the UI, and missing-proxy fallbacks log warnings without breaking user connections.
 - **Loopback-Only Control Plane**: `AgentControlServer` binds exclusively to `127.0.0.1` and rejects any browser cross-origin request carrying an `Origin` header (`403 Forbidden`).
 - **Auto-Generated Bearer Token**: Fresh installs automatically generate a 32-character random hex token (`requireAuth: true`) shared locally via `agent-endpoint.json`.
 - **One-Click AI Kill-Switch**: Immediately pause all external MCP/HTTP mutations (`423 Locked`) from the AI Hub header without closing your browser tabs.
 - **Zip-Slip Protection**: `.zip` and `.crx` extension extractors reject `..` traversal or absolute paths before writing any file to disk.
-- **Clean Network Teardown**: `tun-helper.cjs` watches parent PID liveness, terminates `sing-box` TUN cleanly when PrismX exits, and automatically restores any Windows system proxy disabled during TUN activation.
+- **Clean Network Teardown**: `tun-helper.cjs` watches parent PID liveness, removes stale `tun-session.json` token files on stop/shutdown, restores Windows forwarding & system proxy state, and flushes OS DNS caches across Windows, macOS, and Linux.
 
 ---
 
@@ -230,21 +243,26 @@ Connect Playwright, Puppeteer, or Chrome DevTools directly to `http://127.0.0.1:
 ```text
 PrismX/
 ├── docs/assets/
+│   ├── prismx.ico                   # Official multi-resolution PrismX Windows icon
 │   └── prismx-logo.svg              # PrismX geometric SVG logo
 ├── scripts/
+│   ├── build-installer.mjs          # Compiles Windows Inno Setup .exe installer + portable zip + SHA256SUMS
 │   ├── build-main.mjs               # esbuild bundler for main, preload & MCP server
-│   ├── download-singbox.mjs         # Downloads official sing-box v1.14 Windows binary
+│   ├── download-singbox.mjs         # Downloads official sing-box v1.14 binary (Windows/macOS/Linux)
+│   ├── installer.iss                # Inno Setup 6 installer script (user-level, closes running app cleanly)
+│   ├── package-linux.mjs            # Packages release/PrismX-linux-<arch>/
+│   ├── package-mac.mjs              # Packages release/PrismX-darwin-<arch>/PrismX.app + .dmg
 │   ├── package-win.mjs              # Packages standalone release/PrismX-win-x64/PrismX.exe
 │   ├── run-tests.mjs                # Runs tests/core.test.ts via Node test runner
-│   └── tun-helper.cjs               # Elevated UAC Windows TUN lifecycle & IPC daemon
+│   └── tun-helper.cjs               # Elevated cross-platform TUN lifecycle & IPC daemon
 ├── src/
 │   ├── main/
 │   │   ├── agent/                   # HTTP API server (agentServer.ts) & DOM bridge (pageBridge.ts)
 │   │   ├── browser/                 # Tab/Session isolation (tabManager.ts) & .zip/.crx extensions (extensionManager.ts)
-│   │   ├── core/                    # sing-box config builder, manager, node tester, health monitor & system proxy helper
-│   │   ├── parsers/                 # Universal URI/YAML/WireGuard/JSON proxy parser
-│   │   ├── storage/                 # Atomic state persistence & legacy data migration (store.ts)
-│   │   ├── system/                  # Windows installed & running app scanner (processScanner.ts)
+│   │   ├── core/                    # sing-box config builder, manager, latency/speed tester, monitor & system proxy
+│   │   ├── parsers/                 # Universal URI / YAML / WireGuard / JSON proxy parser (?ed= / Hysteria2 bw)
+│   │   ├── storage/                 # Atomic state persistence, OS Keychain secret cipher & migration (store.ts)
+│   │   ├── system/                  # Cross-platform app scanner (processScanner.ts) & autostart (autoLaunch.ts)
 │   │   └── index.ts                 # Electron main entrypoint, windows, IPC, CDP & skill runner
 │   ├── mcp/
 │   │   └── server.ts                # Zero-dependency stdio MCP server (21 tools)
@@ -254,21 +272,24 @@ PrismX/
 │   │   ├── components/              # BrowserWorkspace, AiHubView, AppRoutingView, NodesView, SettingsView, etc.
 │   │   └── lib/                     # Typed preload wrapper, icons, themes & formatters
 │   └── shared/
-│       ├── countryGroups.ts         # Country detection & fastest healthy node resolution
+│       ├── countryGroups.ts         # Country detection, EWMA/reliability/speed scoring & hysteresis resolution
+│       ├── nodeSecurity.ts          # Advisory-only insecure TLS / plaintext node risk checks
 │       └── types.ts                 # Shared TypeScript contracts
 └── tests/
-    └── core.test.ts                 # 7 suites / 27 automated tests (unit + real sing-box + MCP/HTTP)
+    └── core.test.ts                 # 15 suites / 50+ automated tests (unit + real sing-box + MCP/HTTP)
 ```
 
 ---
 
 ## 🗺 Roadmap
 
-- [x] GitHub Actions CI matrix across Windows, macOS & Linux (`.github/workflows/build.yml`)
-- [x] macOS & Linux TUN / helper parity (`utun`, `prismx0`, `.app` / `/proc` scanner, `osascript` / `pkexec` elevation)
+- [x] GitHub Actions CI matrix + automated 3-OS Release publishing across Windows (`.exe` / `.zip`), macOS (`.dmg`) & Linux (`.tar.gz`)
+- [x] macOS & Linux TUN / helper parity (`utun`, `prismx0`, `.app` / `/proc` scanner, `osascript` / `pkexec` elevation, cross-platform DNS flush & autostart)
 - [x] Opt-in per-tab Canvas / WebGL / UA / Timezone / Language fingerprint presets aligned to exit country
 - [x] Built-in live traffic, active connections & per-rule bandwidth metrics from `sing-box` Clash API
-- [x] Scheduled subscription auto-refresh, JSON app-rule import/export & Chinese/English UI switcher
+- [x] Scheduled subscription auto-refresh, JSON app-rule import/export & Settings-consolidated Chinese/English UI switcher
+- [x] Speed & routing engine: FakeIP `<1ms` DNS fast-path, `MTU 9000`, Smart QUIC fallback, offline Bypass CN, kernel `urltest` groups, WS `?ed=` 0-RTT & `MB/s` download speedtest
+- [x] OS Keychain (`safeStorage`) secret encryption + advisory-only node/fallback security warnings
 
 ---
 
