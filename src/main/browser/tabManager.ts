@@ -394,11 +394,11 @@ export class TabManager {
 
     if (url !== HOME_URL) {
       void (async () => {
-        await this.applyLocaleEmulation(tab);
+        await this.applyLocaleEmulation(tab, { blockOnPortGeo: false });
         await this.loadInTab(tab, url);
       })();
     } else {
-      void this.applyLocaleEmulation(tab);
+      void this.applyLocaleEmulation(tab, { blockOnPortGeo: false });
     }
     this.scheduleSpareWarmup(500);
 
@@ -495,17 +495,38 @@ export class TabManager {
     this.emitTabs();
 
     const browserSettings = this.callbacks.getBrowserSettings?.();
+    const shouldAlignStealth = Boolean(
+      browserSettings?.ultimateStealthMode ||
+        tab.state.fingerprintProtection ||
+        browserSettings?.alignLocaleWithExit,
+    );
+    const hasFreshPortGeo = (port: number | null): boolean => {
+      if (!port) return true;
+      const cached = this.portGeoCache.get(port);
+      return Boolean(cached && Date.now() - cached.fetchedAt < PORT_GEO_TTL_MS);
+    };
     const needsEmulationPrep =
-      Boolean(
-        browserSettings?.ultimateStealthMode ||
-          tab.state.fingerprintProtection ||
-          browserSettings?.alignLocaleWithExit,
-      ) &&
-      (!tab.appliedTimezone || (tab.appliedPort !== null && !this.portGeoCache.has(tab.appliedPort)));
+      shouldAlignStealth &&
+      (!tab.appliedTimezone || (tab.appliedPort !== null && !hasFreshPortGeo(tab.appliedPort)));
 
     if (needsEmulationPrep) {
       void (async () => {
-        await this.applyLocaleEmulation(tab);
+        if (tab.appliedPort !== null && !hasFreshPortGeo(tab.appliedPort)) {
+          this.warmPortGeoAndReapply(tab.appliedPort);
+          const pending = this.pendingPortGeo.get(tab.appliedPort);
+          if (pending) {
+            let capTimer: NodeJS.Timeout | undefined;
+            await Promise.race([
+              pending,
+              new Promise<void>((resolve) => {
+                capTimer = setTimeout(resolve, 350);
+                capTimer.unref?.();
+              }),
+            ]);
+            if (capTimer) clearTimeout(capTimer);
+          }
+        }
+        await this.applyLocaleEmulation(tab, { blockOnPortGeo: false });
         await this.loadInTab(tab, target);
       })();
     } else {
@@ -553,24 +574,29 @@ export class TabManager {
 
     const nextNodeId = nodeId?.trim() || DIRECT_NODE_ID;
     tab.state.nodeId = nextNodeId;
+    this.emitTabs();
 
     try {
       tab.appliedPort = await this.applyProxyToSession(tab.ses, nextNodeId);
     } catch (err) {
       console.warn('[TabManager] failed to update proxy for tab:', err);
     }
-    try {
-      await tab.ses.closeAllConnections();
-    } catch (err) {
-      console.warn('[TabManager] failed to close tab connections:', err);
+    if (tab.state.url !== HOME_URL) {
+      try {
+        await tab.ses.closeAllConnections();
+      } catch (err) {
+        console.warn('[TabManager] failed to close tab connections:', err);
+      }
+    } else {
+      void tab.ses.closeAllConnections().catch(() => {});
     }
 
-    await this.applyLocaleEmulation(tab);
-    this.emitTabs();
+    await this.applyLocaleEmulation(tab, { blockOnPortGeo: false });
+    this.warmPortGeoAndReapply(tab.appliedPort);
 
     if (reloadAfter && tab.state.url !== HOME_URL) {
       const wc = tab.view.webContents;
-      if (!wc.isDestroyed()) wc.reload();
+      if (!wc.isDestroyed()) wc.reloadIgnoringCache();
     }
   }
 
@@ -1107,7 +1133,7 @@ export class TabManager {
     this.emitTabsTimer.unref?.();
   }
 
-  private async ensurePortGeo(port: number | null, timeoutMs = 1500): Promise<void> {
+  private async ensurePortGeo(port: number | null, timeoutMs = 1500, geoOnly = false): Promise<void> {
     if (!port) return;
     const cached = this.portGeoCache.get(port);
     if (cached && Date.now() - cached.fetchedAt < PORT_GEO_TTL_MS) {
@@ -1120,7 +1146,7 @@ export class TabManager {
     }
     const task = (async () => {
       try {
-        const info = await lookupExitInfo(port, timeoutMs);
+        const info = await lookupExitInfo(port, timeoutMs, undefined, { geoOnly });
         if (info?.timezone || typeof info?.lat === 'number') {
           this.portGeoCache.set(port, {
             timezone: info.timezone,
@@ -1137,6 +1163,28 @@ export class TabManager {
     })();
     this.pendingPortGeo.set(port, task);
     await task;
+  }
+
+  private warmPortGeoAndReapply(port: number | null): void {
+    if (!port) return;
+    const cached = this.portGeoCache.get(port);
+    if (cached && Date.now() - cached.fetchedAt < PORT_GEO_TTL_MS) {
+      return;
+    }
+    void this.ensurePortGeo(port, 1600, true).then(() => {
+      const resolved = this.portGeoCache.get(port);
+      if (!resolved?.timezone) return;
+      for (const candidate of this.tabs.values()) {
+        if (
+          this.isLive(candidate) &&
+          candidate.appliedPort === port &&
+          candidate.state.nodeId !== DIRECT_NODE_ID &&
+          candidate.appliedTimezone !== resolved.timezone
+        ) {
+          void this.applyLocaleEmulation(candidate, { blockOnPortGeo: false });
+        }
+      }
+    });
   }
 
   getInjectionScriptForWebContents(webContentsId: number): string | null {
@@ -1377,7 +1425,10 @@ export class TabManager {
     }
   }
 
-  private async applyLocaleEmulation(tab: ManagedTab): Promise<void> {
+  private async applyLocaleEmulation(
+    tab: ManagedTab,
+    options?: { blockOnPortGeo?: boolean },
+  ): Promise<void> {
     const wc = tab.view.webContents;
     if (wc.isDestroyed() || wc.isDevToolsOpened()) return;
 
@@ -1391,7 +1442,11 @@ export class TabManager {
           settings?.alignLocaleWithExit,
       );
     if (shouldLookupPortGeo) {
-      await this.ensurePortGeo(tab.appliedPort, 1500);
+      if (options?.blockOnPortGeo) {
+        await this.ensurePortGeo(tab.appliedPort, 1500, true);
+      } else {
+        this.warmPortGeoAndReapply(tab.appliedPort);
+      }
     }
 
     const fp = this.resolveEffectiveFingerprint(tab);

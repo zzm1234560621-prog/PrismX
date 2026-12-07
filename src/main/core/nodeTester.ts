@@ -191,7 +191,8 @@ export interface ExitIpInfo {
 export async function lookupExitInfo(
   localPort: number,
   timeoutMs = 3000,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { geoOnly?: boolean }
 ): Promise<ExitIpInfo | null> {
   try {
     const response = await proxyHttpGet(localPort, IP_API_URL, timeoutMs, signal);
@@ -239,6 +240,10 @@ export async function lookupExitInfo(
     }
   } catch {
     // fallback
+  }
+
+  if (options?.geoOnly) {
+    return null;
   }
 
   try {

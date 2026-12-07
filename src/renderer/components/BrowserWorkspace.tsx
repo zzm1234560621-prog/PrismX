@@ -354,9 +354,11 @@ export default function BrowserWorkspace({
     };
   }, [isSplit, rightPanel, findOpen, activeTab?.id, splitTab?.id, isHome]);
 
+  const effectiveNodeId = switchingTarget ?? activeTab?.nodeId ?? DIRECT_NODE_ID;
+
   const activeResolvedNode = useMemo(
-    () => (activeTab ? resolveTargetNode(nodes, activeTab.nodeId) : undefined),
-    [activeTab, nodes],
+    () => (activeTab ? resolveTargetNode(nodes, effectiveNodeId) : undefined),
+    [activeTab, nodes, effectiveNodeId],
   );
 
   // 打开路线抽屉时若当前节点缺少真实出口 IP，自动触发后台探测
@@ -440,13 +442,13 @@ export default function BrowserWorkspace({
       await onCreateTab(targetId);
       return;
     }
+    if (switchingTarget === targetId) return;
+    if (activeTab.nodeId === targetId && (!reloadOnSwitch || activeTab.url === HOME_URL)) {
+      return;
+    }
     setSwitchingTarget(targetId);
     try {
-      await api.setTabNode(activeTab.id, targetId);
-      if (reloadOnSwitch && activeTab.url !== HOME_URL) {
-        await api.reloadTab(activeTab.id);
-      }
-      await Promise.all([onTabsRefresh(), onStateRefresh()]);
+      await api.setTabNode(activeTab.id, targetId, reloadOnSwitch && activeTab.url !== HOME_URL);
       const code = extractCountryCode(targetId);
       if (targetId === DIRECT_NODE_ID) {
         ui.notify(t('当前标签页已切换为直连', 'This tab is now using a direct connection'), 'success');
@@ -590,8 +592,8 @@ export default function BrowserWorkspace({
     });
   }, [drawerSearch, nodes]);
 
-  const activeTargetCode = activeTab ? extractCountryCode(activeTab.nodeId) : null;
-  const activeModeLabel = !activeTab || activeTab.nodeId === DIRECT_NODE_ID
+  const activeTargetCode = activeTab ? extractCountryCode(effectiveNodeId) : null;
+  const activeModeLabel = !activeTab || effectiveNodeId === DIRECT_NODE_ID
     ? t('直连（本机网络）', 'Direct (local network)')
     : activeTargetCode
       ? `${getCountryInfoByCode(activeTargetCode).code} ${countryName(
@@ -602,7 +604,7 @@ export default function BrowserWorkspace({
 
   const activeOutboundTag = !activeTab
     ? ''
-    : activeTab.nodeId === DIRECT_NODE_ID
+    : effectiveNodeId === DIRECT_NODE_ID
       ? 'direct'
       : activeResolvedNode
         ? `out-${activeResolvedNode.id}`
@@ -739,7 +741,7 @@ export default function BrowserWorkspace({
                     <p>
                       {t('当前标签页出口：', 'Current tab outbound:')}
                       <strong style={{ color: 'var(--text)' }}>
-                        {activeTab?.nodeId === DIRECT_NODE_ID
+                        {effectiveNodeId === DIRECT_NODE_ID
                           ? t(' 直连 (本机 IP)', ' Direct (local IP)')
                           : ` ${activeModeLabel}${
                               activeResolvedNode
@@ -855,7 +857,7 @@ export default function BrowserWorkspace({
                       <div className="country-grid">
                         <button
                           type="button"
-                          className={`country-pill${activeTab?.nodeId === DIRECT_NODE_ID ? ' is-active' : ''}`}
+                          className={`country-pill${effectiveNodeId === DIRECT_NODE_ID ? ' is-active' : ''}`}
                           onClick={() => void applyRouteTarget(DIRECT_NODE_ID)}
                         >
                           <span className="cc-badge">LOC</span>
@@ -864,7 +866,7 @@ export default function BrowserWorkspace({
 
                         {countryGroups.map((group) => {
                           const targetId = makeCountryTargetId(group.code);
-                          const isSelected = activeTab?.nodeId === targetId;
+                          const isSelected = effectiveNodeId === targetId;
                           const fastLatency = group.fastestNode?.latencyMs;
                           const fastIp = group.fastestNode?.exitIp;
                           const groupLabel = countryName(group.code, group.name);
@@ -924,7 +926,7 @@ export default function BrowserWorkspace({
                         <div className="country-grid" style={{ maxHeight: 280, overflowY: 'auto', paddingRight: 4 }}>
                           <button
                             type="button"
-                            className={`country-pill${activeTab?.nodeId === DIRECT_NODE_ID ? ' is-active' : ''}`}
+                            className={`country-pill${effectiveNodeId === DIRECT_NODE_ID ? ' is-active' : ''}`}
                             onClick={() => void applyRouteTarget(DIRECT_NODE_ID)}
                           >
                             <span className="cc-badge">LOC</span>
@@ -932,7 +934,7 @@ export default function BrowserWorkspace({
                           </button>
 
                           {filteredNewTabNodes.map((node) => {
-                            const isSelected = activeTab?.nodeId === node.id;
+                            const isSelected = effectiveNodeId === node.id;
                             const badge = detectNodeCountry(node)?.code ?? node.protocol.slice(0, 3).toUpperCase();
                             return (
                               <button
@@ -1281,7 +1283,7 @@ export default function BrowserWorkspace({
 
                 <div className="drawer-list">
                   <div
-                    className={`drawer-row${activeTab?.nodeId === DIRECT_NODE_ID ? ' is-selected' : ''}`}
+                    className={`drawer-row${effectiveNodeId === DIRECT_NODE_ID ? ' is-selected' : ''}`}
                   >
                     <button
                       type="button"
@@ -1293,7 +1295,7 @@ export default function BrowserWorkspace({
                         <span className="cc-badge" style={{ marginRight: 6 }}>LOC</span>
                         {t('直连 (本机 IP)', 'Direct (local IP)')}
                       </span>
-                      {activeTab?.nodeId === DIRECT_NODE_ID ? <CheckIcon size={14} /> : null}
+                      {effectiveNodeId === DIRECT_NODE_ID ? <CheckIcon size={14} /> : null}
                     </button>
                     <button
                       type="button"
@@ -1308,7 +1310,7 @@ export default function BrowserWorkspace({
                   {drawerMode === 'country'
                     ? countryGroups.map((group) => {
                         const targetId = makeCountryTargetId(group.code);
-                        const isCur = activeTab?.nodeId === targetId;
+                        const isCur = effectiveNodeId === targetId;
                         const fast = group.fastestNode;
                         return (
                           <div key={group.code} className={`drawer-row${isCur ? ' is-selected' : ''}`}>
@@ -1349,7 +1351,7 @@ export default function BrowserWorkspace({
                         );
                       })
                     : filteredDrawerNodes.map((node) => {
-                        const isCur = activeTab?.nodeId === node.id;
+                        const isCur = effectiveNodeId === node.id;
                         return (
                           <div key={node.id} className={`drawer-row${isCur ? ' is-selected' : ''}`}>
                             <button

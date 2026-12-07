@@ -695,40 +695,145 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
       }
     } catch (e) {}
 
-    // Mask Windows-exclusive Latin probe fonts when emulating desktop Linux so sites
-    // like Whoer do not flag "Fonts: Windows" under OS: Linux (never mask CJK fonts).
+    // Mask Windows-exclusive probe fonts when emulating desktop Linux so sites like
+    // Whoer / FingerprintJS do not flag "Fonts: Windows" under OS: Linux, while
+    // leaving generic sans-serif/serif/monospace fallback rendering intact.
     try {
       if (profile.osFamily === 'linux' && typeof document !== 'undefined') {
-        var winLatinFonts = [
-          'Segoe UI', 'Segoe Print', 'Segoe Script', 'Segoe UI Symbol',
-          'Calibri', 'Cambria', 'Candara', 'Consolas', 'Constantia', 'Corbel',
-          'Ebrima', 'Franklin Gothic Medium', 'Gabriola', 'Leelawadee UI',
-          'Lucida Console', 'Marlett', 'Microsoft Sans Serif',
-          'MS Reference Sans Serif', 'MS Sans Serif', 'Palatino Linotype',
-          'Sylfaen', 'Tahoma', 'Trebuchet MS', 'Verdana',
-          'Webdings', 'Wingdings', 'Wingdings 2', 'Wingdings 3'
+        var winExclusiveFonts = [
+          'Arial', 'Arial Black', 'Arial Narrow', 'Bahnschrift', 'Book Antiqua',
+          'Bookman Old Style', 'Calibri', 'Cambria', 'Cambria Math', 'Candara',
+          'Century', 'Century Gothic', 'Comic Sans MS', 'Consolas', 'Constantia',
+          'Corbel', 'Courier New', 'Ebrima', 'Franklin Gothic Medium', 'Gabriola',
+          'Gadugi', 'Garamond', 'Georgia', 'Haettenschweiler', 'HoloLens MDL2 Assets',
+          'Impact', 'Ink Free', 'Javanese Text', 'Leelawadee UI', 'Lucida Bright',
+          'Lucida Calligraphy', 'Lucida Console', 'Lucida Fax', 'Lucida Handwriting',
+          'Lucida Sans', 'Lucida Sans Unicode', 'Malgun Gothic', 'Marlett',
+          'Microsoft Himalaya', 'Microsoft JhengHei', 'Microsoft JhengHei UI',
+          'Microsoft New Tai Lue', 'Microsoft PhagsPa', 'Microsoft Sans Serif',
+          'Microsoft Tai Le', 'Microsoft YaHei', 'Microsoft YaHei UI',
+          'Microsoft Yi Baiti', 'MingLiU-ExtB', 'PMingLiU-ExtB', 'Mongolian Baiti',
+          'Monotype Corsiva', 'MS Gothic', 'MS Mincho', 'MS PGothic',
+          'MS Reference Sans Serif', 'MS Sans Serif', 'MS UI Gothic', 'MV Boli',
+          'Myanmar Text', 'Nirmala UI', 'NSimSun', 'Palatino Linotype',
+          'Segoe Fluent Icons', 'Segoe MDL2 Assets', 'Segoe Print', 'Segoe Script',
+          'Segoe UI', 'Segoe UI Emoji', 'Segoe UI Historic', 'Segoe UI Symbol',
+          'Segoe UI Variable', 'SimHei', 'SimSun', 'SimSun-ExtB', 'Sitka',
+          'Sitka Banner', 'Sitka Display', 'Sitka Heading', 'Sitka Small',
+          'Sitka Subheading', 'Sitka Text', 'Sylfaen', 'Symbol', 'Tahoma',
+          'Times New Roman', 'Trebuchet MS', 'Verdana', 'Webdings',
+          'Wingdings', 'Wingdings 2', 'Wingdings 3', 'Yu Gothic', 'Yu Gothic UI'
         ];
-        var fontCss = winLatinFonts
+        var maskedFontLookup = {};
+        for (var fi = 0; fi < winExclusiveFonts.length; fi += 1) {
+          maskedFontLookup[winExclusiveFonts[fi].toLowerCase()] = true;
+        }
+        var fontCss = winExclusiveFonts
           .map(function (f) {
-            return "@font-face{font-family:'" + f + "';src:local('__prismx_uninstalled_font__');}";
+            return (
+              "@font-face{font-family:'" + f + "';font-weight:100 900;font-style:normal;src:local('__prismx_uninstalled_font__');}" +
+              "@font-face{font-family:'" + f + "';font-weight:100 900;font-style:italic;src:local('__prismx_uninstalled_font__');}"
+            );
           })
           .join('');
-        var injectFontMask = function () {
+        var injectFontMaskInto = function (targetDoc) {
           try {
-            if (document.getElementById('__prismx_font_mask')) return;
-            var rootEl = document.head || document.documentElement;
-            if (!rootEl) return;
-            var styleEl = document.createElement('style');
+            if (!targetDoc || targetDoc.getElementById('__prismx_font_mask')) return false;
+            var rootEl = targetDoc.head || targetDoc.documentElement;
+            if (!rootEl) return false;
+            var styleEl = targetDoc.createElement('style');
             styleEl.id = '__prismx_font_mask';
             styleEl.textContent = fontCss;
             rootEl.appendChild(styleEl);
-          } catch (e) {}
+            return true;
+          } catch (e) {
+            return false;
+          }
         };
-        if (document.head || document.documentElement) {
-          injectFontMask();
-        } else if (typeof document.addEventListener === 'function') {
-          document.addEventListener('DOMContentLoaded', injectFontMask, { once: true });
+        if (!injectFontMaskInto(document)) {
+          try {
+            if (typeof MutationObserver === 'function') {
+              var fontObserver = new MutationObserver(function () {
+                if (injectFontMaskInto(document)) {
+                  fontObserver.disconnect();
+                }
+              });
+              fontObserver.observe(document, { childList: true, subtree: true });
+            }
+          } catch (e) {}
+          try {
+            if (typeof document.addEventListener === 'function') {
+              document.addEventListener('DOMContentLoaded', function () {
+                injectFontMaskInto(document);
+              }, { once: true });
+            }
+          } catch (e) {}
         }
+        try {
+          if (typeof HTMLIFrameElement !== 'undefined' && HTMLIFrameElement.prototype) {
+            var origCdDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentDocument');
+            if (origCdDesc && typeof origCdDesc.get === 'function') {
+              Object.defineProperty(HTMLIFrameElement.prototype, 'contentDocument', {
+                configurable: true,
+                enumerable: origCdDesc.enumerable,
+                get: maskAsNative(function contentDocument() {
+                  var doc = origCdDesc.get.call(this);
+                  try {
+                    if (doc) injectFontMaskInto(doc);
+                  } catch (e) {}
+                  return doc;
+                }, 'get contentDocument'),
+              });
+            }
+            var origCwDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow');
+            if (origCwDesc && typeof origCwDesc.get === 'function') {
+              Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
+                configurable: true,
+                enumerable: origCwDesc.enumerable,
+                get: maskAsNative(function contentWindow() {
+                  var win = origCwDesc.get.call(this);
+                  try {
+                    if (win && win.document) injectFontMaskInto(win.document);
+                  } catch (e) {}
+                  return win;
+                }, 'get contentWindow'),
+              });
+            }
+          }
+        } catch (e) {}
+        try {
+          if (typeof FontFaceSet !== 'undefined' && FontFaceSet.prototype && typeof FontFaceSet.prototype.check === 'function') {
+            var origFontsCheck = FontFaceSet.prototype.check;
+            var isMaskedFontQuery = function (query) {
+              var parts = String(query).toLowerCase().split(',');
+              for (var pi = 0; pi < parts.length; pi += 1) {
+                var seg = parts[pi].trim();
+                var stripped = seg.replace(/^['"]+|['"]+$/g, '');
+                if (maskedFontLookup[stripped]) return true;
+                var firstQuote = seg.search(/['"]/);
+                if (firstQuote !== -1) {
+                  var quoted = seg.slice(firstQuote).replace(/^['"]+|['"]+$/g, '');
+                  if (maskedFontLookup[quoted]) return true;
+                } else {
+                  var words = seg.split(' ');
+                  for (var wi = 0; wi < words.length; wi += 1) {
+                    var candidate = words.slice(wi).join(' ').trim();
+                    if (maskedFontLookup[candidate]) return true;
+                  }
+                }
+              }
+              return false;
+            };
+            FontFaceSet.prototype.check = maskAsNative(function check(font) {
+              try {
+                if (typeof font === 'string' && isMaskedFontQuery(font)) {
+                  return false;
+                }
+              } catch (e) {}
+              return origFontsCheck.apply(this, arguments);
+            }, 'check');
+          }
+        } catch (e) {}
       }
     } catch (e) {}
 

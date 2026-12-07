@@ -35,7 +35,7 @@ import { buildSearchUrl, getSearchEngineDisplay } from '../src/shared/searchEngi
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { getNodeSecurityWarnings } from '../src/shared/nodeSecurity.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { measureNodeDownloadSpeed } from '../src/main/core/nodeTester.ts';
+import { lookupExitInfo, measureNodeDownloadSpeed } from '../src/main/core/nodeTester.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { CN_BYPASS_DOMAIN_SUFFIXES, COUNTRY_AUTO_PORT_START, FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, computeCountryAutoPorts, stringifySingboxConfig } from '../src/main/core/configBuilder.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -3292,8 +3292,12 @@ describe('Clash API traffic, subscription refresher, rule codec & fingerprint pr
     assert.ok(script.includes('doNotTrack'));
     assert.ok(script.includes('maxTouchPoints'));
     assert.ok(script.includes('__prismx_font_mask'));
-    assert.equal(script.includes('Microsoft YaHei'), false);
-    assert.equal(script.includes('SimSun'), false);
+    assert.ok(script.includes('Segoe UI'));
+    assert.ok(script.includes('Times New Roman'));
+    assert.ok(script.includes('Microsoft YaHei'));
+    assert.ok(script.includes('FontFaceSet'));
+    assert.ok(script.includes('MutationObserver'));
+    assert.ok(script.includes('contentDocument'));
     assert.ok(script.includes('maskAsNative'));
     assert.doesNotThrow(() => {
       new Function(script);
@@ -4006,5 +4010,17 @@ describe('Security warnings, secret encryption, browser urltest, Bypass CN & spe
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  test('lookupExitInfo with geoOnly skips fallback IP-only probes on closed proxy port', async () => {
+    const server = net.createServer();
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const closedPort = (server.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+
+    const started = Date.now();
+    const res = await lookupExitInfo(closedPort, 250, undefined, { geoOnly: true });
+    assert.equal(res, null);
+    assert.ok(Date.now() - started < 1200, 'geoOnly should fail fast without slow IP-only fallbacks');
   });
 });
