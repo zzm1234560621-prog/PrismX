@@ -1,3 +1,6 @@
+import type { ShortcutAction } from './shortcuts';
+export type { ShortcutAction } from './shortcuts';
+
 export type ProxyProtocol =
   | 'vmess'
   | 'vless'
@@ -550,6 +553,7 @@ export interface ElectronAPI {
   getTabs: () => Promise<{ tabs: BrowserTabState[]; activeTabId: string | null; splitTabId: string | null }>;
   createTab: (options?: { url?: string; nodeId?: string; incognito?: boolean }) => Promise<BrowserTabState>;
   closeTab: (tabId: string) => Promise<void>;
+  reopenClosedTab: () => Promise<BrowserTabState | null>;
   activateTab: (tabId: string) => Promise<void>;
   navigateTab: (tabId: string, urlOrQuery: string) => Promise<void>;
   goBack: (tabId: string) => Promise<void>;
@@ -656,4 +660,5 @@ export interface ElectronAPI {
   onAgentLogAppended: (cb: (entry: AgentActionLogEntry) => void) => () => void;
   onTabDropHighlight: (cb: (highlighted: boolean) => void) => () => void;
   onSubscriptionRefreshed: (cb: (notice: SubscriptionRefreshNotice) => void) => () => void;
+  onShortcutAction: (cb: (action: ShortcutAction) => void) => () => void;
 }

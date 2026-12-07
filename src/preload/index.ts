@@ -12,6 +12,7 @@ import type {
   ElectronAPI,
   FindResultPayload,
   LogEntry,
+  ShortcutAction,
   SubscriptionRefreshNotice,
   TunSettings,
   ViewportBounds,
@@ -67,6 +68,7 @@ const api: ElectronAPI = {
     insertAfterTabId?: string;
   }) => ipcRenderer.invoke('tabs:create', options),
   closeTab: (tabId: string) => ipcRenderer.invoke('tabs:close', tabId),
+  reopenClosedTab: () => ipcRenderer.invoke('tabs:reopenClosed'),
   activateTab: (tabId: string) => ipcRenderer.invoke('tabs:activate', tabId),
   navigateTab: (tabId: string, urlOrQuery: string) => ipcRenderer.invoke('tabs:navigate', tabId, urlOrQuery),
   goBack: (tabId: string) => ipcRenderer.invoke('tabs:goBack', tabId),
@@ -193,6 +195,8 @@ const api: ElectronAPI = {
     subscribe('events:tabDropHighlight', cb),
   onSubscriptionRefreshed: (cb: (notice: SubscriptionRefreshNotice) => void) =>
     subscribe('events:subscriptionRefreshed', cb),
+  onShortcutAction: (cb: (action: ShortcutAction) => void) =>
+    subscribe('events:shortcutAction', cb),
 };
 
 contextBridge.exposeInMainWorld('api', api);

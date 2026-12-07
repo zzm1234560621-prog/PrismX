@@ -721,81 +721,63 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const mod = isMac ? e.metaKey : e.ctrlKey;
-      const k = e.key.toLowerCase();
-
       if (e.key === 'Escape' && findOpen) {
         e.preventDefault();
         closeFindBar();
-        return;
-      }
-      if (e.key === 'F11') {
-        e.preventDefault();
-        void api.windowToggleFullscreen();
-        return;
-      }
-      if (mod && e.shiftKey && k === 'n') {
-        e.preventDefault();
-        void createTab(undefined, undefined, true);
-      } else if (mod && !e.shiftKey && k === 'n') {
-        e.preventDefault();
-        void api.createNewWindow();
-      } else if (mod && !e.shiftKey && k === 't') {
-        e.preventDefault();
-        void createTab();
-      } else if (mod && !e.shiftKey && k === 'w' && activeTab) {
-        e.preventDefault();
-        void closeTab(activeTab.id);
-      } else if (mod && !e.shiftKey && k === 'l') {
-        e.preventDefault();
-        setView('browser');
-        addressRef.current?.focus();
-        addressRef.current?.select();
-      } else if ((mod && k === 'r') || e.key === 'F5') {
-        e.preventDefault();
-        void reloadOrStop();
-      } else if (mod && !e.shiftKey && k === 'f') {
-        e.preventDefault();
-        openFindBar();
-      } else if (mod && !e.shiftKey && k === 'h') {
-        e.preventDefault();
-        togglePanel('history');
-      } else if (mod && !e.shiftKey && k === 'j') {
-        e.preventDefault();
-        togglePanel('downloads');
-      } else if (mod && e.shiftKey && k === 'o') {
-        e.preventDefault();
-        togglePanel('bookmarks');
-      } else if (mod && e.shiftKey && k === 's') {
-        e.preventDefault();
-        void handleCaptureScreenshot();
-      } else if (mod && !e.shiftKey && k === 'p') {
-        e.preventDefault();
-        void handlePrint();
-      } else if (mod && e.shiftKey && k === 'm' && activeTab) {
-        e.preventDefault();
-        void api.detachTabToNewWindow(activeTab.id);
-      } else if (mod && e.shiftKey && k === 'delete') {
-        e.preventDefault();
-        setClearDataOpen(true);
-      } else if (mod && !e.shiftKey && k === 'd') {
-        e.preventDefault();
-        void toggleBookmark();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
+  }, [closeFindBar, findOpen]);
+
+  useEffect(() => {
+    if (!hasApi() || !api.onShortcutAction) return;
+    return api.onShortcutAction((action) => {
+      switch (action) {
+        case 'show-browser-view':
+          setView('browser');
+          return;
+        case 'focus-address':
+          setView('browser');
+          requestAnimationFrame(() => {
+            addressRef.current?.focus();
+            addressRef.current?.select();
+          });
+          return;
+        case 'find-in-page':
+          setView('browser');
+          openFindBar();
+          return;
+        case 'toggle-bookmarks':
+          togglePanel('bookmarks');
+          return;
+        case 'bookmark-page':
+          void toggleBookmark();
+          return;
+        case 'toggle-history':
+          togglePanel('history');
+          return;
+        case 'toggle-downloads':
+          togglePanel('downloads');
+          return;
+        case 'capture-screenshot':
+          void handleCaptureScreenshot();
+          return;
+        case 'print-page':
+          void handlePrint();
+          return;
+        case 'clear-browsing-data':
+          setClearDataOpen(true);
+          return;
+        case 'open-settings':
+          setView('settings');
+          return;
+      }
+    });
   }, [
-    isMac,
-    activeTab,
-    closeFindBar,
-    closeTab,
-    createTab,
-    findOpen,
     handleCaptureScreenshot,
     handlePrint,
     openFindBar,
-    reloadOrStop,
     toggleBookmark,
     togglePanel,
   ]);

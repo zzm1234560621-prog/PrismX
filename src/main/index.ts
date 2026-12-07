@@ -10,6 +10,7 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, safeStorage,
 import { parseAndMergeAppRules, serializeAppRules } from '../shared/appRulesCodec';
 import { extractCountryCode, resolveTargetNode } from '../shared/countryGroups';
 import { sanitizeChromeUserAgent } from '../shared/fingerprintProfile';
+import { matchShortcutInput, type ShortcutAction } from '../shared/shortcuts';
 import type {
   AgentActionLogEntry,
   AgentPageSnapshot,
@@ -1687,10 +1688,16 @@ function registerIpcHandlers(): void {
   ipcMain.handle('tabs:close', (event, tabId: string) => {
     const ctx = getWindowContext(event);
     if (!ctx) return;
-    ctx.tabManager.closeTab(tabId);
-    if (ctx.tabManager.getTabsState().tabs.length === 0 && windows.size > 1) {
-      ctx.win.close();
+    closeTabInContext(ctx, tabId);
+  });
+  ipcMain.handle('tabs:reopenClosed', async (event) => {
+    const ctx = getWindowContext(event);
+    if (!ctx) return null;
+    const reopened = await ctx.tabManager.reopenLastClosedTab();
+    if (reopened) {
+      ensureTargetExitIpInBackground(reopened.nodeId);
     }
+    return reopened;
   });
   ipcMain.handle('tabs:activate', (event, tabId: string) => {
     const ctx = getWindowContext(event);
@@ -1836,15 +1843,7 @@ function registerIpcHandlers(): void {
       }
 
       // Tear off into a brand-new standalone BrowserWindow
-      if (srcCtx.tabManager.getTabsState().tabs.length <= 1) return;
-      const detached = srcCtx.tabManager.detachTab(tabId);
-      if (!detached) return;
-      const srcBounds = srcCtx.win.getBounds();
-      await createBrowserWindow({
-        x: cursorPt ? cursorPt.x - 160 : srcBounds.x + 36,
-        y: cursorPt ? cursorPt.y - 18 : srcBounds.y + 36,
-        initialDetachedTab: detached,
-      });
+      await detachTabToStandaloneWindow(srcCtx, tabId, cursorPt);
     }
   );
   ipcMain.handle('tabs:showContextMenu', (event, tabId: string) => {
@@ -2855,6 +2854,253 @@ function resolveAppIconPath(): string | undefined {
   return candidates.find((p) => p && fs.existsSync(p));
 }
 
+function closeTabInContext(ctx: WindowContext, tabId: string): void {
+  ctx.tabManager.closeTab(tabId);
+  if (ctx.tabManager.getTabsState().tabs.length === 0 && windows.size > 1) {
+    ctx.win.close();
+  }
+}
+
+async function detachTabToStandaloneWindow(
+  srcCtx: WindowContext,
+  tabId: string,
+  cursorPt?: Electron.Point | null,
+): Promise<void> {
+  if (srcCtx.tabManager.getTabsState().tabs.length <= 1) return;
+  const detached = srcCtx.tabManager.detachTab(tabId);
+  if (!detached) return;
+  const srcBounds = srcCtx.win.getBounds();
+  await createBrowserWindow({
+    x: cursorPt ? cursorPt.x - 160 : srcBounds.x + 36,
+    y: cursorPt ? cursorPt.y - 18 : srcBounds.y + 36,
+    initialDetachedTab: detached,
+  });
+}
+
+const lastShortcutByWindow = new Map<number, { action: ShortcutAction; at: number }>();
+
+function dispatchWindowShortcut(ctx: WindowContext | undefined, action: ShortcutAction): void {
+  if (!ctx || ctx.win.isDestroyed()) return;
+
+  const now = Date.now();
+  const prev = lastShortcutByWindow.get(ctx.id);
+  if (prev && prev.action === action && now - prev.at < 40) {
+    return;
+  }
+  lastShortcutByWindow.set(ctx.id, { action, at: now });
+
+  const state = ctx.tabManager.getTabsState();
+  const activeId = state.activeTabId;
+
+  switch (action) {
+    case 'new-tab':
+      void ctx.tabManager.createTab({});
+      safeSend(ctx.win, 'events:shortcutAction', 'show-browser-view');
+      return;
+    case 'reopen-closed-tab':
+      void ctx.tabManager.reopenLastClosedTab().then((tab) => {
+        if (tab) {
+          ensureTargetExitIpInBackground(tab.nodeId);
+          safeSend(ctx.win, 'events:shortcutAction', 'show-browser-view');
+        }
+      });
+      return;
+    case 'close-tab':
+      if (activeId) closeTabInContext(ctx, activeId);
+      return;
+    case 'new-window':
+      void createBrowserWindow({ initialTab: { url: 'about:home', nodeId: 'direct' } });
+      return;
+    case 'new-incognito-tab':
+      void ctx.tabManager.createTab({ incognito: true });
+      safeSend(ctx.win, 'events:shortcutAction', 'show-browser-view');
+      return;
+    case 'detach-tab':
+      if (activeId) void detachTabToStandaloneWindow(ctx, activeId);
+      return;
+    case 'reload':
+      if (activeId) void ctx.tabManager.reload(activeId, false);
+      return;
+    case 'hard-reload':
+      if (activeId) void ctx.tabManager.reload(activeId, true);
+      return;
+    case 'go-back':
+      if (activeId) ctx.tabManager.goBack(activeId);
+      return;
+    case 'go-forward':
+      if (activeId) ctx.tabManager.goForward(activeId);
+      return;
+    case 'next-tab':
+      ctx.tabManager.switchTabByOffset(1);
+      safeSend(ctx.win, 'events:shortcutAction', 'show-browser-view');
+      return;
+    case 'prev-tab':
+      ctx.tabManager.switchTabByOffset(-1);
+      safeSend(ctx.win, 'events:shortcutAction', 'show-browser-view');
+      return;
+    case 'select-tab-1':
+    case 'select-tab-2':
+    case 'select-tab-3':
+    case 'select-tab-4':
+    case 'select-tab-5':
+    case 'select-tab-6':
+    case 'select-tab-7':
+    case 'select-tab-8': {
+      const idx = Number(action.slice('select-tab-'.length));
+      ctx.tabManager.activateTabByIndex(idx);
+      safeSend(ctx.win, 'events:shortcutAction', 'show-browser-view');
+      return;
+    }
+    case 'select-last-tab':
+      ctx.tabManager.activateTabByIndex(9);
+      safeSend(ctx.win, 'events:shortcutAction', 'show-browser-view');
+      return;
+    case 'zoom-in':
+      ctx.tabManager.adjustActiveZoom('in');
+      return;
+    case 'zoom-out':
+      ctx.tabManager.adjustActiveZoom('out');
+      return;
+    case 'zoom-reset':
+      ctx.tabManager.adjustActiveZoom('reset');
+      return;
+    case 'toggle-fullscreen':
+      ctx.win.setFullScreen(!ctx.win.isFullScreen());
+      return;
+    case 'toggle-devtools': {
+      const active = activeId ? state.tabs.find((t) => t.id === activeId) : undefined;
+      if (active && active.url !== HOME_URL) {
+        ctx.tabManager.toggleDevTools(active.id);
+      } else {
+        ctx.win.webContents.toggleDevTools();
+      }
+      return;
+    }
+    case 'focus-address':
+    case 'find-in-page':
+      ctx.win.webContents.focus();
+      safeSend(ctx.win, 'events:shortcutAction', action);
+      return;
+    default:
+      safeSend(ctx.win, 'events:shortcutAction', action);
+  }
+}
+
+function setupApplicationMenu(): void {
+  if (process.platform !== 'darwin') {
+    Menu.setApplicationMenu(null);
+    return;
+  }
+
+  const dispatchActive = (action: ShortcutAction) => {
+    dispatchWindowShortcut(getPreferredWindowContext(), action);
+  };
+
+  const template: Electron.MenuItemConstructorOptions[] = [
+    {
+      label: app.name || 'PrismX',
+      submenu: [
+        { role: 'about' },
+        { type: 'separator' },
+        {
+          label: 'Settings...',
+          accelerator: 'Cmd+,',
+          click: () => dispatchActive('open-settings'),
+        },
+        { type: 'separator' },
+        { role: 'services' },
+        { type: 'separator' },
+        { role: 'hide' },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        { type: 'separator' },
+        { role: 'quit' },
+      ],
+    },
+    {
+      label: 'File',
+      submenu: [
+        { label: 'New Tab', accelerator: 'Cmd+T', click: () => dispatchActive('new-tab') },
+        {
+          label: 'Reopen Closed Tab',
+          accelerator: 'Shift+Cmd+T',
+          click: () => dispatchActive('reopen-closed-tab'),
+        },
+        { label: 'New Window', accelerator: 'Cmd+N', click: () => dispatchActive('new-window') },
+        {
+          label: 'New Private Tab',
+          accelerator: 'Shift+Cmd+N',
+          click: () => dispatchActive('new-incognito-tab'),
+        },
+        { type: 'separator' },
+        { label: 'Close Tab', accelerator: 'Cmd+W', click: () => dispatchActive('close-tab') },
+        { type: 'separator' },
+        { label: 'Print...', accelerator: 'Cmd+P', click: () => dispatchActive('print-page') },
+      ],
+    },
+    {
+      label: 'Edit',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'pasteAndMatchStyle' },
+        { role: 'delete' },
+        { role: 'selectAll' },
+      ],
+    },
+    {
+      label: 'View',
+      submenu: [
+        { label: 'Reload', accelerator: 'Cmd+R', click: () => dispatchActive('reload') },
+        {
+          label: 'Force Reload',
+          accelerator: 'Shift+Cmd+R',
+          click: () => dispatchActive('hard-reload'),
+        },
+        { type: 'separator' },
+        { label: 'Actual Size', accelerator: 'Cmd+0', click: () => dispatchActive('zoom-reset') },
+        { label: 'Zoom In', accelerator: 'Cmd+Plus', click: () => dispatchActive('zoom-in') },
+        { label: 'Zoom Out', accelerator: 'Cmd+-', click: () => dispatchActive('zoom-out') },
+        { type: 'separator' },
+        {
+          label: 'Toggle Full Screen',
+          accelerator: 'Ctrl+Cmd+F',
+          click: () => dispatchActive('toggle-fullscreen'),
+        },
+        {
+          label: 'Developer Tools',
+          accelerator: 'Alt+Cmd+I',
+          click: () => dispatchActive('toggle-devtools'),
+        },
+      ],
+    },
+    {
+      label: 'History',
+      submenu: [
+        { label: 'Back', accelerator: 'Cmd+[', click: () => dispatchActive('go-back') },
+        { label: 'Forward', accelerator: 'Cmd+]', click: () => dispatchActive('go-forward') },
+        { type: 'separator' },
+        { label: 'Show History', accelerator: 'Cmd+Y', click: () => dispatchActive('toggle-history') },
+      ],
+    },
+    {
+      label: 'Window',
+      submenu: [
+        { role: 'minimize' },
+        { role: 'zoom' },
+        { type: 'separator' },
+        { role: 'front' },
+      ],
+    },
+  ];
+
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 async function createBrowserWindow(options?: {
   x?: number;
   y?: number;
@@ -2938,6 +3184,9 @@ async function createBrowserWindow(options?: {
         `代理节点不可用 (${requestedTargetId})，该标签页已临时回退直连，请注意检查出口 IP`
       );
     },
+    onShortcut: (action) => {
+      dispatchWindowShortcut(ctx, action);
+    },
     onTabsChanged: (payload) => {
       safeSend(win, 'events:tabsUpdated', payload);
     },
@@ -2995,7 +3244,15 @@ async function createBrowserWindow(options?: {
   const wcId = win.webContents.id;
   windows.set(wcId, ctx);
 
+  win.webContents.on('before-input-event', (event, input) => {
+    const action = matchShortcutInput(input, process.platform);
+    if (!action) return;
+    event.preventDefault();
+    dispatchWindowShortcut(ctx, action);
+  });
+
   win.on('closed', () => {
+    lastShortcutByWindow.delete(ctx.id);
     tm.destroy();
     windows.delete(wcId);
   });
@@ -3081,6 +3338,7 @@ async function initApp(): Promise<void> {
 
   clashApiClient = new ClashApiClient();
   registerIpcHandlers();
+  setupApplicationMenu();
   if (!isSmokeTest && !capturePreviewDir && store.getBrowserSettings().autoLaunch) {
     const res = applyAutoLaunchSetting(app, {
       enabled: true,

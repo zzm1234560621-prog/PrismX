@@ -57,6 +57,8 @@ import { AUTOSTART_MINIMIZED_FLAG, applyLinuxAutostart, buildLinuxAutostartDeskt
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { allocateUniqueFilePath, sanitizeDownloadFilename } from '../src/shared/downloadFilename.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
+import { formatShortcutLabel, matchShortcutInput } from '../src/shared/shortcuts.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
 import type { AppRouteRule, ProxyNode, ProxyProtocol, TunSettings } from '../src/shared/types.ts';
 
 // ---------------------------------------------------------------------------
@@ -4136,5 +4138,126 @@ describe('Security warnings, secret encryption, browser urltest, Bypass CN & spe
     assert.equal(extractDroppedLinkUrl('javascript:alert(1)', 'javascript:alert(1)'), null);
     assert.equal(extractDroppedLinkUrl('file:///C:/Windows/System32/calc.exe', ''), null);
     assert.equal(extractDroppedLinkUrl('', 'not a url', '<a href="data:text/html,hi">x</a>'), null);
+  });
+});
+
+describe('Cross-platform keyboard shortcuts (macOS / Linux / Windows)', () => {
+  test('matches standard Windows and Linux browser shortcuts', () => {
+    for (const plat of ['win32', 'linux'] as const) {
+      assert.equal(matchShortcutInput({ key: 't', code: 'KeyT', control: true }, plat), 'new-tab');
+      assert.equal(matchShortcutInput({ key: 'T', code: 'KeyT', control: true, shift: true }, plat), 'reopen-closed-tab');
+      assert.equal(matchShortcutInput({ key: 'w', code: 'KeyW', control: true }, plat), 'close-tab');
+      assert.equal(matchShortcutInput({ key: 'F4', code: 'F4', control: true }, plat), 'close-tab');
+      assert.equal(matchShortcutInput({ key: 'n', code: 'KeyN', control: true }, plat), 'new-window');
+      assert.equal(matchShortcutInput({ key: 'N', code: 'KeyN', control: true, shift: true }, plat), 'new-incognito-tab');
+      assert.equal(matchShortcutInput({ key: 'M', code: 'KeyM', control: true, shift: true }, plat), 'detach-tab');
+      assert.equal(matchShortcutInput({ key: 'l', code: 'KeyL', control: true }, plat), 'focus-address');
+      assert.equal(matchShortcutInput({ key: 'd', code: 'KeyD', alt: true }, plat), 'focus-address');
+      assert.equal(matchShortcutInput({ key: 'F6', code: 'F6' }, plat), 'focus-address');
+      assert.equal(matchShortcutInput({ key: 'r', code: 'KeyR', control: true }, plat), 'reload');
+      assert.equal(matchShortcutInput({ key: 'F5', code: 'F5' }, plat), 'reload');
+      assert.equal(matchShortcutInput({ key: 'R', code: 'KeyR', control: true, shift: true }, plat), 'hard-reload');
+      assert.equal(matchShortcutInput({ key: 'F5', code: 'F5', control: true }, plat), 'hard-reload');
+      assert.equal(matchShortcutInput({ key: 'F5', code: 'F5', shift: true }, plat), 'hard-reload');
+      assert.equal(matchShortcutInput({ key: 'ArrowLeft', code: 'ArrowLeft', alt: true }, plat), 'go-back');
+      assert.equal(matchShortcutInput({ key: 'ArrowRight', code: 'ArrowRight', alt: true }, plat), 'go-forward');
+      assert.equal(matchShortcutInput({ key: 'Tab', code: 'Tab', control: true }, plat), 'next-tab');
+      assert.equal(matchShortcutInput({ key: 'Tab', code: 'Tab', control: true, shift: true }, plat), 'prev-tab');
+      assert.equal(matchShortcutInput({ key: 'PageDown', code: 'PageDown', control: true }, plat), 'next-tab');
+      assert.equal(matchShortcutInput({ key: 'PageUp', code: 'PageUp', control: true }, plat), 'prev-tab');
+      assert.equal(matchShortcutInput({ key: '1', code: 'Digit1', control: true }, plat), 'select-tab-1');
+      assert.equal(matchShortcutInput({ key: '8', code: 'Digit8', control: true }, plat), 'select-tab-8');
+      assert.equal(matchShortcutInput({ key: '9', code: 'Digit9', control: true }, plat), 'select-last-tab');
+      assert.equal(matchShortcutInput({ key: 'f', code: 'KeyF', control: true }, plat), 'find-in-page');
+      assert.equal(matchShortcutInput({ key: '=', code: 'Equal', control: true }, plat), 'zoom-in');
+      assert.equal(matchShortcutInput({ key: '+', code: 'Equal', control: true, shift: true }, plat), 'zoom-in');
+      assert.equal(matchShortcutInput({ key: '-', code: 'Minus', control: true }, plat), 'zoom-out');
+      assert.equal(matchShortcutInput({ key: '0', code: 'Digit0', control: true }, plat), 'zoom-reset');
+      assert.equal(matchShortcutInput({ key: 'F11', code: 'F11' }, plat), 'toggle-fullscreen');
+      assert.equal(matchShortcutInput({ key: 'F12', code: 'F12' }, plat), 'toggle-devtools');
+      assert.equal(matchShortcutInput({ key: 'I', code: 'KeyI', control: true, shift: true }, plat), 'toggle-devtools');
+      assert.equal(matchShortcutInput({ key: 'h', code: 'KeyH', control: true }, plat), 'toggle-history');
+      assert.equal(matchShortcutInput({ key: 'j', code: 'KeyJ', control: true }, plat), 'toggle-downloads');
+      assert.equal(matchShortcutInput({ key: 'O', code: 'KeyO', control: true, shift: true }, plat), 'toggle-bookmarks');
+      assert.equal(matchShortcutInput({ key: 'd', code: 'KeyD', control: true }, plat), 'bookmark-page');
+      assert.equal(matchShortcutInput({ key: 'S', code: 'KeyS', control: true, shift: true }, plat), 'capture-screenshot');
+      assert.equal(matchShortcutInput({ key: 'p', code: 'KeyP', control: true }, plat), 'print-page');
+      assert.equal(matchShortcutInput({ key: 'Delete', code: 'Delete', control: true, shift: true }, plat), 'clear-browsing-data');
+      assert.equal(matchShortcutInput({ key: ',', code: 'Comma', control: true }, plat), 'open-settings');
+    }
+  });
+
+  test('matches macOS native Cmd/Option shortcuts while preserving OS Hide App and cursor navigation', () => {
+    assert.equal(matchShortcutInput({ key: 't', code: 'KeyT', meta: true }, 'darwin'), 'new-tab');
+    assert.equal(matchShortcutInput({ key: 'T', code: 'KeyT', meta: true, shift: true }, 'darwin'), 'reopen-closed-tab');
+    assert.equal(matchShortcutInput({ key: 'w', code: 'KeyW', meta: true }, 'darwin'), 'close-tab');
+    assert.equal(matchShortcutInput({ key: 'n', code: 'KeyN', meta: true }, 'darwin'), 'new-window');
+    assert.equal(matchShortcutInput({ key: 'N', code: 'KeyN', meta: true, shift: true }, 'darwin'), 'new-incognito-tab');
+    assert.equal(matchShortcutInput({ key: 'M', code: 'KeyM', meta: true, shift: true }, 'darwin'), 'detach-tab');
+    assert.equal(matchShortcutInput({ key: 'l', code: 'KeyL', meta: true }, 'darwin'), 'focus-address');
+    assert.equal(matchShortcutInput({ key: 'r', code: 'KeyR', meta: true }, 'darwin'), 'reload');
+    assert.equal(matchShortcutInput({ key: 'R', code: 'KeyR', meta: true, shift: true }, 'darwin'), 'hard-reload');
+    assert.equal(matchShortcutInput({ key: '[', code: 'BracketLeft', meta: true }, 'darwin'), 'go-back');
+    assert.equal(matchShortcutInput({ key: ']', code: 'BracketRight', meta: true }, 'darwin'), 'go-forward');
+    assert.equal(matchShortcutInput({ key: 'ArrowRight', code: 'ArrowRight', meta: true, alt: true }, 'darwin'), 'next-tab');
+    assert.equal(matchShortcutInput({ key: 'ArrowLeft', code: 'ArrowLeft', meta: true, alt: true }, 'darwin'), 'prev-tab');
+    assert.equal(matchShortcutInput({ key: 'Tab', code: 'Tab', control: true }, 'darwin'), 'next-tab');
+    assert.equal(matchShortcutInput({ key: 'Tab', code: 'Tab', control: true, shift: true }, 'darwin'), 'prev-tab');
+    assert.equal(matchShortcutInput({ key: '1', code: 'Digit1', meta: true }, 'darwin'), 'select-tab-1');
+    assert.equal(matchShortcutInput({ key: '9', code: 'Digit9', meta: true }, 'darwin'), 'select-last-tab');
+    assert.equal(matchShortcutInput({ key: 'f', code: 'KeyF', meta: true }, 'darwin'), 'find-in-page');
+    assert.equal(matchShortcutInput({ key: '=', code: 'Equal', meta: true }, 'darwin'), 'zoom-in');
+    assert.equal(matchShortcutInput({ key: '-', code: 'Minus', meta: true }, 'darwin'), 'zoom-out');
+    assert.equal(matchShortcutInput({ key: '0', code: 'Digit0', meta: true }, 'darwin'), 'zoom-reset');
+    assert.equal(matchShortcutInput({ key: 'f', code: 'KeyF', control: true, meta: true }, 'darwin'), 'toggle-fullscreen');
+    // Option+Cmd+I emits dead-key 'ˆ' in Electron on macOS; must still match via code: 'KeyI'
+    assert.equal(matchShortcutInput({ key: 'ˆ', code: 'KeyI', meta: true, alt: true }, 'darwin'), 'toggle-devtools');
+    assert.equal(matchShortcutInput({ key: 'y', code: 'KeyY', meta: true }, 'darwin'), 'toggle-history');
+    assert.equal(matchShortcutInput({ key: 'h', code: 'KeyH', meta: true }, 'darwin'), null);
+    assert.equal(matchShortcutInput({ key: 'ArrowLeft', code: 'ArrowLeft', meta: true }, 'darwin'), null);
+    assert.equal(matchShortcutInput({ key: 'ArrowRight', code: 'ArrowRight', meta: true }, 'darwin'), null);
+    assert.equal(matchShortcutInput({ key: 'j', code: 'KeyJ', meta: true }, 'darwin'), 'toggle-downloads');
+    assert.equal(matchShortcutInput({ key: 'J', code: 'KeyJ', meta: true, shift: true }, 'darwin'), 'toggle-downloads');
+    assert.equal(matchShortcutInput({ key: '∫', code: 'KeyB', meta: true, alt: true }, 'darwin'), 'toggle-bookmarks');
+    assert.equal(matchShortcutInput({ key: '¬', code: 'KeyL', meta: true, alt: true }, 'darwin'), 'toggle-downloads');
+    assert.equal(matchShortcutInput({ key: 'O', code: 'KeyO', meta: true, shift: true }, 'darwin'), 'toggle-bookmarks');
+    assert.equal(matchShortcutInput({ key: 'S', code: 'KeyS', meta: true, shift: true }, 'darwin'), 'capture-screenshot');
+    assert.equal(matchShortcutInput({ key: 'p', code: 'KeyP', meta: true }, 'darwin'), 'print-page');
+    assert.equal(matchShortcutInput({ key: 'Backspace', code: 'Backspace', meta: true, shift: true }, 'darwin'), 'clear-browsing-data');
+    assert.equal(matchShortcutInput({ key: ',', code: 'Comma', meta: true }, 'darwin'), 'open-settings');
+  });
+
+  test('handles IME Process keys, repeat guards, keyUp ignoring, editing exclusions & labels', () => {
+    assert.equal(matchShortcutInput({ type: 'keyDown', key: 'Process', code: 'KeyT', control: true }, 'win32'), 'new-tab');
+    assert.equal(matchShortcutInput({ type: 'keyUp', key: 't', code: 'KeyT', control: true }, 'win32'), null);
+
+    // Repeat guard: suppress destructive/one-shot actions, allow zoom and tab cycling
+    assert.equal(matchShortcutInput({ key: 't', code: 'KeyT', control: true, isAutoRepeat: true }, 'win32'), null);
+    assert.equal(matchShortcutInput({ key: 'w', code: 'KeyW', control: true, isAutoRepeat: true }, 'win32'), null);
+    assert.equal(matchShortcutInput({ key: '=', code: 'Equal', control: true, isAutoRepeat: true }, 'win32'), 'zoom-in');
+    assert.equal(matchShortcutInput({ key: '-', code: 'Minus', meta: true, isAutoRepeat: true }, 'darwin'), 'zoom-out');
+    assert.equal(matchShortcutInput({ key: 'Tab', code: 'Tab', control: true, isAutoRepeat: true }, 'linux'), 'next-tab');
+
+    // Never intercept standard text-editing keys or Escape
+    for (const key of ['c', 'v', 'x', 'a', 'z']) {
+      assert.equal(matchShortcutInput({ key, code: `Key${key.toUpperCase()}`, control: true }, 'win32'), null);
+      assert.equal(matchShortcutInput({ key, code: `Key${key.toUpperCase()}`, meta: true }, 'darwin'), null);
+    }
+    assert.equal(matchShortcutInput({ key: 'Escape', code: 'Escape' }, 'win32'), null);
+    assert.equal(matchShortcutInput({ key: 'Escape', code: 'Escape' }, 'darwin'), null);
+
+    // Display labels
+    assert.equal(formatShortcutLabel('new-tab', 'darwin'), '⌘T');
+    assert.equal(formatShortcutLabel('reopen-closed-tab', 'darwin'), '⇧⌘T');
+    assert.equal(formatShortcutLabel('toggle-history', 'darwin'), '⌘Y');
+    assert.equal(formatShortcutLabel('toggle-fullscreen', 'darwin'), '⌃⌘F');
+    assert.equal(formatShortcutLabel('toggle-devtools', 'darwin'), '⌥⌘I');
+    assert.equal(formatShortcutLabel('clear-browsing-data', 'darwin'), '⇧⌘⌫');
+    assert.equal(formatShortcutLabel('new-tab', 'win32'), 'Ctrl+T');
+    assert.equal(formatShortcutLabel('reopen-closed-tab', 'linux'), 'Ctrl+Shift+T');
+    assert.equal(formatShortcutLabel('toggle-history', 'win32'), 'Ctrl+H');
+    assert.equal(formatShortcutLabel('toggle-fullscreen', 'linux'), 'F11');
+    assert.equal(formatShortcutLabel('toggle-devtools', 'win32'), 'F12');
+    assert.equal(formatShortcutLabel('clear-browsing-data', 'linux'), 'Ctrl+Shift+Del');
   });
 });

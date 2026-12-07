@@ -9,6 +9,7 @@ import {
   resolveTargetNode,
 } from '../../shared/countryGroups';
 import { getSearchEngineDisplay } from '../../shared/searchEngines';
+import { formatShortcutLabel } from '../../shared/shortcuts';
 import type {
   AgentActionLogEntry,
   AgentPageSnapshot,
@@ -186,6 +187,7 @@ export default function BrowserWorkspace({
 }: BrowserWorkspaceProps) {
   const ui = useUi();
   const { t, lang, countryName } = useI18n();
+  const hostPlatform = api.platform ?? 'win32';
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const splitLeftRef = useRef<HTMLDivElement | null>(null);
   const splitRightRef = useRef<HTMLDivElement | null>(null);
@@ -1452,7 +1454,22 @@ export default function BrowserWorkspace({
                       <PlusIcon size={15} />
                       <span>{t('新建标签页', 'New Tab')}</span>
                     </span>
-                    <span className="edge-menu-kbd">Ctrl+T</span>
+                    <span className="edge-menu-kbd">{formatShortcutLabel('new-tab', hostPlatform)}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="edge-menu-item"
+                    onClick={() => {
+                      void api.reopenClosedTab();
+                      onSetRightPanel(null);
+                    }}
+                  >
+                    <span className="edge-menu-left">
+                      <HistoryIcon size={15} />
+                      <span>{t('重新打开关闭的标签页', 'Reopen Closed Tab')}</span>
+                    </span>
+                    <span className="edge-menu-kbd">{formatShortcutLabel('reopen-closed-tab', hostPlatform)}</span>
                   </button>
 
                   <button
@@ -1467,7 +1484,7 @@ export default function BrowserWorkspace({
                       <WindowIcon size={15} />
                       <span>{t('新建窗口', 'New Window')}</span>
                     </span>
-                    <span className="edge-menu-kbd">Ctrl+N</span>
+                    <span className="edge-menu-kbd">{formatShortcutLabel('new-window', hostPlatform)}</span>
                   </button>
 
                   <button
@@ -1482,7 +1499,7 @@ export default function BrowserWorkspace({
                       <ShieldIcon size={15} />
                       <span>{t('新建 InPrivate 隐私标签页', 'New InPrivate Tab')}</span>
                     </span>
-                    <span className="edge-menu-kbd">Ctrl+Shift+N</span>
+                    <span className="edge-menu-kbd">{formatShortcutLabel('new-incognito-tab', hostPlatform)}</span>
                   </button>
 
                   <div className="edge-menu-sep" />
@@ -1512,7 +1529,10 @@ export default function BrowserWorkspace({
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
-                        title={t('切换全屏 (F11)', 'Toggle Fullscreen (F11)')}
+                        title={t(
+                          `切换全屏 (${formatShortcutLabel('toggle-fullscreen', hostPlatform)})`,
+                          `Toggle Fullscreen (${formatShortcutLabel('toggle-fullscreen', hostPlatform)})`,
+                        )}
                         onClick={() => void api.windowToggleFullscreen()}
                       >
                         ⛶
@@ -1531,7 +1551,7 @@ export default function BrowserWorkspace({
                       <StarIcon size={15} />
                       <span>{t(`收藏夹 (${bookmarks.length})`, `Bookmarks (${bookmarks.length})`)}</span>
                     </span>
-                    <span className="edge-menu-kbd">Ctrl+Shift+O</span>
+                    <span className="edge-menu-kbd">{formatShortcutLabel('toggle-bookmarks', hostPlatform)}</span>
                   </button>
 
                   <button
@@ -1543,7 +1563,7 @@ export default function BrowserWorkspace({
                       <HistoryIcon size={15} />
                       <span>{t('历史记录', 'History')}</span>
                     </span>
-                    <span className="edge-menu-kbd">Ctrl+H</span>
+                    <span className="edge-menu-kbd">{formatShortcutLabel('toggle-history', hostPlatform)}</span>
                   </button>
 
                   <button
@@ -1555,7 +1575,7 @@ export default function BrowserWorkspace({
                       <DownloadIcon size={15} />
                       <span>{t(`下载内容 (${downloads.length})`, `Downloads (${downloads.length})`)}</span>
                     </span>
-                    <span className="edge-menu-kbd">Ctrl+J</span>
+                    <span className="edge-menu-kbd">{formatShortcutLabel('toggle-downloads', hostPlatform)}</span>
                   </button>
 
                   <button
@@ -1590,7 +1610,7 @@ export default function BrowserWorkspace({
                       <TrashIcon size={15} />
                       <span>{t('删除浏览数据', 'Clear Browsing Data')}</span>
                     </span>
-                    <span className="edge-menu-kbd">Ctrl+Shift+Del</span>
+                    <span className="edge-menu-kbd">{formatShortcutLabel('clear-browsing-data', hostPlatform)}</span>
                   </button>
 
                   <button
@@ -1605,7 +1625,7 @@ export default function BrowserWorkspace({
                       <PrinterIcon size={15} />
                       <span>{t('打印', 'Print')}</span>
                     </span>
-                    <span className="edge-menu-kbd">Ctrl+P</span>
+                    <span className="edge-menu-kbd">{formatShortcutLabel('print-page', hostPlatform)}</span>
                   </button>
 
                   <button
@@ -1650,7 +1670,7 @@ export default function BrowserWorkspace({
                       <CameraIcon size={15} />
                       <span>{t('网页截图', 'Screenshot')}</span>
                     </span>
-                    <span className="edge-menu-kbd">Ctrl+Shift+S</span>
+                    <span className="edge-menu-kbd">{formatShortcutLabel('capture-screenshot', hostPlatform)}</span>
                   </button>
 
                   <button
@@ -1665,7 +1685,7 @@ export default function BrowserWorkspace({
                       <SearchIcon size={15} />
                       <span>{t('在页面上查找', 'Find on Page')}</span>
                     </span>
-                    <span className="edge-menu-kbd">Ctrl+F</span>
+                    <span className="edge-menu-kbd">{formatShortcutLabel('find-in-page', hostPlatform)}</span>
                   </button>
 
                   <div className="edge-menu-sep" />

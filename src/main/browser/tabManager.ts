@@ -27,6 +27,7 @@ import {
 import { allocateUniqueFilePath, sanitizeDownloadFilename } from '../../shared/downloadFilename';
 import { buildLoadErrorPageUrl, isErrorPageUrl } from '../../shared/errorPage';
 import { buildSearchUrl } from '../../shared/searchEngines';
+import { matchShortcutInput, type ShortcutAction } from '../../shared/shortcuts';
 
 export const HOME_URL = 'about:home';
 export const HOME_TITLE = '新标签页';
@@ -97,6 +98,7 @@ export interface TabManagerCallbacks {
   onFullscreenChanged?: (fullscreen: boolean) => void;
   onSessionCreated?: (ses: Session) => Promise<void> | void;
   onProxyFallbackWarning?: (requestedTargetId: string) => void;
+  onShortcut?: (action: ShortcutAction) => void;
   getBrowserSettings?: () => BrowserSettings;
   enableSpareTab?: boolean;
 }
@@ -211,6 +213,13 @@ export class TabManager {
     }
   };
   private readonly tabLruOrder: string[] = [];
+  private readonly closedTabs: Array<{
+    url: string;
+    nodeId: string;
+    partition?: string;
+    fingerprintProtection?: boolean;
+    zoomFactor?: number;
+  }> = [];
   private readonly portGeoCache = new Map<number, CachedPortGeo>();
   private readonly pendingPortGeo = new Map<number, Promise<void>>();
   private readonly stealthPreloadPath = resolveTabStealthPreloadPath();
@@ -520,6 +529,21 @@ export class TabManager {
     const index = ids.indexOf(tabId);
     const wasActive = this.activeTabId === tabId;
 
+    if (!tab.state.incognito && tab.state.url && tab.state.url !== HOME_URL) {
+      this.closedTabs.push({
+        url: tab.state.url,
+        nodeId: tab.state.nodeId,
+        ...(tab.state.partition.startsWith('persist:') ? { partition: tab.state.partition } : {}),
+        ...(typeof tab.state.fingerprintProtection === 'boolean'
+          ? { fingerprintProtection: tab.state.fingerprintProtection }
+          : {}),
+        ...(typeof tab.state.zoomFactor === 'number' ? { zoomFactor: tab.state.zoomFactor } : {}),
+      });
+      if (this.closedTabs.length > 20) {
+        this.closedTabs.splice(0, this.closedTabs.length - 20);
+      }
+    }
+
     this.tabs.delete(tabId);
     this.attachedTabIds.delete(tabId);
     const lruIdx = this.tabLruOrder.indexOf(tabId);
@@ -559,6 +583,51 @@ export class TabManager {
 
     this.syncViewAttachment();
     this.emitTabs();
+  }
+
+  async reopenLastClosedTab(): Promise<BrowserTabState | null> {
+    const entry = this.closedTabs.pop();
+    if (!entry) return null;
+    return this.createTab({
+      url: entry.url,
+      nodeId: entry.nodeId,
+      ...(entry.partition ? { partition: entry.partition } : {}),
+      ...(typeof entry.fingerprintProtection === 'boolean'
+        ? { fingerprintProtection: entry.fingerprintProtection }
+        : {}),
+      ...(typeof entry.zoomFactor === 'number' ? { zoomFactor: entry.zoomFactor } : {}),
+    });
+  }
+
+  switchTabByOffset(delta: number): void {
+    const ids = [...this.tabs.keys()];
+    if (ids.length <= 1) return;
+    const currentIdx = this.activeTabId ? ids.indexOf(this.activeTabId) : 0;
+    const safeIdx = currentIdx >= 0 ? currentIdx : 0;
+    const nextIdx = (safeIdx + delta + ids.length) % ids.length;
+    const targetId = ids[nextIdx];
+    if (targetId) this.activateTab(targetId);
+  }
+
+  activateTabByIndex(indexOneBased: number): void {
+    const ids = [...this.tabs.keys()];
+    if (ids.length === 0) return;
+    if (indexOneBased === 9) {
+      this.activateTab(ids[ids.length - 1]);
+      return;
+    }
+    if (indexOneBased >= 1 && indexOneBased <= ids.length) {
+      this.activateTab(ids[indexOneBased - 1]);
+    }
+  }
+
+  adjustActiveZoom(mode: 'in' | 'out' | 'reset'): number | null {
+    if (!this.activeTabId) return null;
+    const tab = this.tabs.get(this.activeTabId);
+    if (!tab) return null;
+    const current = tab.state.zoomFactor ?? 1;
+    const next = mode === 'reset' ? 1 : current + (mode === 'in' ? 0.1 : -0.1);
+    return this.setTabZoom(this.activeTabId, next);
   }
 
   activateTab(tabId: string): void {
@@ -786,6 +855,16 @@ export class TabManager {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.view.webContents.isDestroyed()) return;
     tab.view.webContents.openDevTools({ mode: 'detach' });
+  }
+
+  toggleDevTools(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.view.webContents.isDestroyed()) return;
+    if (tab.view.webContents.isDevToolsOpened()) {
+      tab.view.webContents.closeDevTools();
+    } else {
+      tab.view.webContents.openDevTools({ mode: 'detach' });
+    }
   }
 
   setTabZoom(tabId: string, zoomFactor: number): number {
@@ -2214,17 +2293,10 @@ export class TabManager {
     };
 
     const onBeforeInput = (event: Electron.Event, input: Electron.Input) => {
-      if (
-        input.type === 'keyDown' &&
-        input.key === 'F11' &&
-        !input.control &&
-        !input.alt &&
-        !input.meta &&
-        !this.win.isDestroyed()
-      ) {
-        event.preventDefault();
-        this.win.setFullScreen(!this.win.isFullScreen());
-      }
+      const action = matchShortcutInput(input, process.platform);
+      if (!action) return;
+      event.preventDefault();
+      this.callbacks.onShortcut?.(action);
     };
 
     wc.on('enter-html-full-screen', onEnterHtmlFullscreen);
