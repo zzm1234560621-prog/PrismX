@@ -45,6 +45,8 @@ import { parseAndMergeAppRules, serializeAppRules } from '../src/shared/appRules
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildLoadErrorPageUrl, describeLoadError, isErrorPageUrl } from '../src/shared/errorPage.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
+import { extractDroppedLinkUrl } from '../src/shared/linkDrop.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildChromeBaselineScript, buildFingerprintInjectionScript, buildStandardChromeClientHints, deriveFingerprintProfile, isSameSiteUrl, sanitizeChromeUserAgent } from '../src/shared/fingerprintProfile.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { aggregateTrafficSnapshot, createInitialTrafficRateState, matchConnectionToRule } from '../src/main/core/clashApiClient.ts';
@@ -4116,5 +4118,23 @@ describe('Security warnings, secret encryption, browser urltest, Bypass CN & spe
     assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
     assert.ok(html.includes('重新加载'));
     assert.ok(html.includes('#181b20'));
+  });
+
+  test('extractDroppedLinkUrl extracts valid http(s) URLs and rejects unsafe schemes', () => {
+    assert.equal(
+      extractDroppedLinkUrl('# comment line\nhttps://www.youtube.com/watch?v=123\n', ''),
+      'https://www.youtube.com/watch?v=123',
+    );
+    assert.equal(
+      extractDroppedLinkUrl('', 'http://example.com/path?a=1&b=2'),
+      'http://example.com/path?a=1&b=2',
+    );
+    assert.equal(
+      extractDroppedLinkUrl('', '', '<a href="https://example.org/test?x=1&amp;y=2">link</a>'),
+      'https://example.org/test?x=1&y=2',
+    );
+    assert.equal(extractDroppedLinkUrl('javascript:alert(1)', 'javascript:alert(1)'), null);
+    assert.equal(extractDroppedLinkUrl('file:///C:/Windows/System32/calc.exe', ''), null);
+    assert.equal(extractDroppedLinkUrl('', 'not a url', '<a href="data:text/html,hi">x</a>'), null);
   });
 });

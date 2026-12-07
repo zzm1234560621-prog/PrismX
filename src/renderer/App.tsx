@@ -7,6 +7,7 @@ import {
   groupNodesByCountry,
   resolveTargetNode,
 } from '../shared/countryGroups';
+import { extractDroppedLinkUrl } from '../shared/linkDrop';
 import { getSearchEngineDisplay } from '../shared/searchEngines';
 import type {
   AgentActionLogEntry,
@@ -148,6 +149,9 @@ export default function App() {
   } | null>(null);
   const dragMovedRef = useRef(false);
   const lastDragHighlightRef = useRef(false);
+  const [linkDropOverTabStrip, setLinkDropOverTabStrip] = useState(false);
+  const [linkDraggingInWindow, setLinkDraggingInWindow] = useState(false);
+  const linkDragResetTimerRef = useRef<number | null>(null);
   const [dragUi, setDragUi] = useState<{
     tabId: string;
     detaching: boolean;
@@ -156,6 +160,50 @@ export default function App() {
     title: string;
     badgeLabel: string;
   } | null>(null);
+
+  useEffect(() => {
+    const hasLinkPayload = (dt: DataTransfer | null): boolean => {
+      if (!dt || !dt.types) return false;
+      const types = Array.from(dt.types);
+      return (
+        types.includes('text/uri-list') ||
+        types.includes('text/plain') ||
+        types.includes('text/html')
+      );
+    };
+    const clearDragTimers = () => {
+      if (linkDragResetTimerRef.current !== null) {
+        window.clearTimeout(linkDragResetTimerRef.current);
+        linkDragResetTimerRef.current = null;
+      }
+    };
+    const bumpDragActive = (e: DragEvent) => {
+      if (!hasLinkPayload(e.dataTransfer)) return;
+      setLinkDraggingInWindow(true);
+      clearDragTimers();
+      linkDragResetTimerRef.current = window.setTimeout(() => {
+        setLinkDraggingInWindow(false);
+        setLinkDropOverTabStrip(false);
+        linkDragResetTimerRef.current = null;
+      }, 800);
+    };
+    const endDrag = () => {
+      clearDragTimers();
+      setLinkDraggingInWindow(false);
+      setLinkDropOverTabStrip(false);
+    };
+    window.addEventListener('dragenter', bumpDragActive, true);
+    window.addEventListener('dragover', bumpDragActive, true);
+    window.addEventListener('drop', endDrag, true);
+    window.addEventListener('dragend', endDrag, true);
+    return () => {
+      clearDragTimers();
+      window.removeEventListener('dragenter', bumpDragActive, true);
+      window.removeEventListener('dragover', bumpDragActive, true);
+      window.removeEventListener('drop', endDrag, true);
+      window.removeEventListener('dragend', endDrag, true);
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -957,7 +1005,60 @@ export default function App() {
         ) : null}
 
         {/* Edge / Chrome Row 1: Tab Strip + Native Window Controls */}
-        <header className="edge-tabstrip">
+        <header
+          className={`edge-tabstrip${linkDraggingInWindow ? ' is-link-dragging' : ''}${linkDropOverTabStrip ? ' is-link-drop-target' : ''}`}
+          onDragEnter={(e) => {
+            const types = e.dataTransfer ? Array.from(e.dataTransfer.types) : [];
+            if (
+              types.includes('text/uri-list') ||
+              types.includes('text/plain') ||
+              types.includes('text/html')
+            ) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              setLinkDraggingInWindow(true);
+              setLinkDropOverTabStrip(true);
+            }
+          }}
+          onDragOver={(e) => {
+            const types = e.dataTransfer ? Array.from(e.dataTransfer.types) : [];
+            if (
+              types.includes('text/uri-list') ||
+              types.includes('text/plain') ||
+              types.includes('text/html')
+            ) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              setLinkDraggingInWindow(true);
+              if (!linkDropOverTabStrip) setLinkDropOverTabStrip(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setLinkDropOverTabStrip(false);
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            setLinkDropOverTabStrip(false);
+            setLinkDraggingInWindow(false);
+            const droppedUrl = extractDroppedLinkUrl(
+              e.dataTransfer.getData('text/uri-list'),
+              e.dataTransfer.getData('text/plain'),
+              e.dataTransfer.getData('text/html'),
+            );
+            if (!droppedUrl) return;
+            void api
+              .createTab({
+                url: droppedUrl,
+                ...(activeTab
+                  ? { inheritFromTabId: activeTab.id, insertAfterTabId: activeTab.id }
+                  : {}),
+              })
+              .then(() => setView('browser'))
+              .catch((err) => notify(errorMessage(err), 'error'));
+          }}
+        >
           <div className="edge-tabs-bar">
             <div ref={tabsScrollRef} className="edge-tabs-scroll" role="tablist" aria-label={t('标签页', 'Tabs')}>
               {tabs.map((tab, tabIdx) => {
@@ -1056,6 +1157,11 @@ export default function App() {
             >
               <PlusIcon size={15} />
             </button>
+            {linkDropOverTabStrip ? (
+              <span className="edge-link-drop-hint">
+                {t('松开在新标签页打开（沿用当前 Cookie 与配置）', 'Drop to open in new tab (same cookies & config)')}
+              </span>
+            ) : null}
           </div>
 
           {!isMac ? (

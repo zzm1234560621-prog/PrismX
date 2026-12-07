@@ -1638,8 +1638,11 @@ function registerIpcHandlers(): void {
         nodeId?: string;
         incognito?: boolean;
         partition?: string;
+        background?: boolean;
         fingerprintProtection?: boolean;
         zoomFactor?: number;
+        inheritFromTabId?: string;
+        insertAfterTabId?: string;
       }
     ) => {
       const ctx = getWindowContext(event);
@@ -1653,15 +1656,28 @@ function registerIpcHandlers(): void {
         typeof options?.zoomFactor === 'number' && Number.isFinite(options.zoomFactor)
           ? Math.min(3, Math.max(0.25, Math.round(options.zoomFactor * 100) / 100))
           : undefined;
+      const safeInheritId =
+        typeof options?.inheritFromTabId === 'string' &&
+        /^[a-zA-Z0-9_-]{1,64}$/.test(options.inheritFromTabId.trim())
+          ? options.inheritFromTabId.trim()
+          : undefined;
+      const safeInsertAfterId =
+        typeof options?.insertAfterTabId === 'string' &&
+        /^[a-zA-Z0-9_-]{1,64}$/.test(options.insertAfterTabId.trim())
+          ? options.insertAfterTabId.trim()
+          : undefined;
       const created = await ctx.tabManager.createTab({
         url: options?.url,
         nodeId: options?.nodeId,
-        incognito: options?.incognito,
+        ...(typeof options?.incognito === 'boolean' ? { incognito: options.incognito } : {}),
+        ...(typeof options?.background === 'boolean' ? { background: options.background } : {}),
         ...(safePartition ? { partition: safePartition } : {}),
         ...(typeof options?.fingerprintProtection === 'boolean'
           ? { fingerprintProtection: options.fingerprintProtection }
           : {}),
         ...(typeof safeZoom === 'number' ? { zoomFactor: safeZoom } : {}),
+        ...(safeInheritId ? { inheritFromTabId: safeInheritId } : {}),
+        ...(safeInsertAfterId ? { insertAfterTabId: safeInsertAfterId } : {}),
       });
       ensureTargetExitIpInBackground(created.nodeId);
       ensureTargetFreshInBackground(created.nodeId);

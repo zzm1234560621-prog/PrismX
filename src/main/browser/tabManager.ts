@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { app, session, WebContentsView } from 'electron';
+import { app, clipboard, Menu, session, WebContentsView } from 'electron';
 import type { BrowserWindow, NativeImage, NavigationHistory, Session, WebContents } from 'electron';
 import type {
   BrowserSettings,
@@ -21,7 +21,6 @@ import {
   buildFingerprintInjectionScript,
   buildStandardChromeClientHints,
   deriveFingerprintProfile,
-  isSameSiteUrl,
   sanitizeChromeUserAgent,
   type TabFingerprintProfile,
 } from '../../shared/fingerprintProfile';
@@ -74,6 +73,8 @@ export interface CreateTabOptions {
   background?: boolean;
   fingerprintProtection?: boolean;
   zoomFactor?: number;
+  inheritFromTabId?: string;
+  insertAfterTabId?: string;
 }
 
 export interface TabManagerCallbacks {
@@ -313,11 +314,23 @@ export class TabManager {
   }
 
   async createTab(options: CreateTabOptions = {}): Promise<BrowserTabState> {
-    const incognito = Boolean(options.incognito);
-    const customPartition = Boolean(options.partition?.trim());
+    const sourceTab = options.inheritFromTabId ? this.tabs.get(options.inheritFromTabId) : undefined;
+    const incognito =
+      typeof options.incognito === 'boolean'
+        ? options.incognito
+        : Boolean(sourceTab?.state.incognito);
+    const explicitPartition = options.partition?.trim();
+    const inheritedPartition =
+      !explicitPartition && sourceTab && typeof options.incognito !== 'boolean'
+        ? sourceTab.state.partition
+        : !explicitPartition && sourceTab && options.incognito === Boolean(sourceTab.state.incognito)
+          ? sourceTab.state.partition
+          : '';
+    const customPartition = Boolean(explicitPartition || inheritedPartition);
     const useSpare =
       !incognito &&
       !customPartition &&
+      !sourceTab &&
       this.spareView !== null &&
       !this.spareView.view.webContents.isDestroyed();
     const spare = useSpare ? this.spareView : null;
@@ -327,16 +340,19 @@ export class TabManager {
 
     const id = spare?.id ?? makeTabId();
     const partition =
-      options.partition?.trim() ||
+      explicitPartition ||
+      inheritedPartition ||
       spare?.partition ||
       (incognito ? `incognito-${id}` : `persist:tab-${id}`);
-    const nodeId = options.nodeId?.trim() || DIRECT_NODE_ID;
+    const nodeId = options.nodeId?.trim() || sourceTab?.state.nodeId || DIRECT_NODE_ID;
     const url = normalizeUrl(options.url ?? '', this.callbacks.getBrowserSettings?.());
     const ses = spare?.ses ?? session.fromPartition(partition);
     const browserSettings = this.callbacks.getBrowserSettings?.();
     const fingerprintProtection =
       options.fingerprintProtection ??
-      Boolean(browserSettings?.ultimateStealthMode || browserSettings?.fingerprintProtectionByDefault);
+      (sourceTab
+        ? Boolean(sourceTab.state.fingerprintProtection)
+        : Boolean(browserSettings?.ultimateStealthMode || browserSettings?.fingerprintProtectionByDefault));
 
     this.bindDownloadsForSession(ses);
     this.bindLocaleHeadersForSession(ses);
@@ -368,9 +384,10 @@ export class TabManager {
       view.setBackgroundColor(this.backgroundColor);
     } catch {}
 
+    const rawZoom = options.zoomFactor ?? sourceTab?.state.zoomFactor;
     const zoomFactor =
-      typeof options.zoomFactor === 'number' && Number.isFinite(options.zoomFactor)
-        ? Math.min(3, Math.max(0.25, Math.round(options.zoomFactor * 100) / 100))
+      typeof rawZoom === 'number' && Number.isFinite(rawZoom)
+        ? Math.min(3, Math.max(0.25, Math.round(rawZoom * 100) / 100))
         : 1;
 
     const state: BrowserTabState = {
@@ -396,7 +413,18 @@ export class TabManager {
       consoleLogs: [],
       disposeListeners: () => {},
     };
-    this.tabs.set(id, tab);
+    const insertAfterId = options.insertAfterTabId || options.inheritFromTabId;
+    if (insertAfterId && this.tabs.has(insertAfterId)) {
+      const ordered = [...this.tabs.entries()];
+      const afterIdx = ordered.findIndex(([entryId]) => entryId === insertAfterId);
+      ordered.splice(afterIdx + 1, 0, [id, tab]);
+      this.tabs.clear();
+      for (const [k, v] of ordered) {
+        this.tabs.set(k, v);
+      }
+    } else {
+      this.tabs.set(id, tab);
+    }
     tab.disposeListeners = this.wireTabEvents(tab);
 
     view.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
@@ -670,12 +698,19 @@ export class TabManager {
     const tab = this.tabs.get(tabId);
     if (!tab) return;
 
-    tab.state.fingerprintProtection = Boolean(enabled);
-    await this.applyLocaleEmulation(tab);
+    const nextEnabled = Boolean(enabled);
+    tab.state.fingerprintProtection = nextEnabled;
+    await this.applyLocaleEmulation(tab, { blockOnPortGeo: false });
+    for (const candidate of this.tabs.values()) {
+      if (candidate !== tab && candidate.ses === tab.ses) {
+        candidate.state.fingerprintProtection = nextEnabled;
+        void this.applyLocaleEmulation(candidate, { blockOnPortGeo: false });
+      }
+    }
     this.emitTabs();
 
-    if (reloadAfter && tab.state.url !== HOME_URL && !tab.view.webContents.isDestroyed()) {
-      tab.view.webContents.reload();
+    if (reloadAfter && tab.state.url !== HOME_URL) {
+      this.reload(tab.state.id, true);
     }
   }
 
@@ -1810,23 +1845,123 @@ export class TabManager {
     if (wc.isDestroyed()) return () => {};
 
     wc.setWindowOpenHandler(({ url: popupUrl, disposition }) => {
-      const reusePartition =
-        !tab.state.incognito &&
-        tab.state.partition.startsWith('persist:') &&
-        isSameSiteUrl(tab.state.url, popupUrl)
-          ? tab.state.partition
-          : undefined;
       void this.createTab({
         url: popupUrl,
-        nodeId: tab.state.nodeId,
-        incognito: Boolean(tab.state.incognito),
-        ...(reusePartition ? { partition: reusePartition } : {}),
+        inheritFromTabId: tab.state.id,
+        insertAfterTabId: tab.state.id,
         background: disposition === 'background-tab',
-        fingerprintProtection: tab.state.fingerprintProtection,
-        zoomFactor: tab.state.zoomFactor,
       });
       return { action: 'deny' };
     });
+
+    const onContextMenu = (_event: Electron.Event, params: Electron.ContextMenuParams) => {
+      if (!this.isLive(tab) || this.win.isDestroyed()) return;
+      const linkUrl =
+        typeof params.linkURL === 'string' && /^https?:\/\//i.test(params.linkURL)
+          ? params.linkURL
+          : '';
+      const selText = typeof params.selectionText === 'string' ? params.selectionText.trim() : '';
+      const history = this.historyOf(tab);
+      const template: Electron.MenuItemConstructorOptions[] = [];
+
+      if (linkUrl) {
+        template.push(
+          {
+            label: '在新标签页中打开链接（延续当前环境与 Cookie）',
+            click: () => {
+              void this.createTab({
+                url: linkUrl,
+                inheritFromTabId: tab.state.id,
+                insertAfterTabId: tab.state.id,
+              });
+            },
+          },
+          {
+            label: '在后台标签页打开链接',
+            click: () => {
+              void this.createTab({
+                url: linkUrl,
+                inheritFromTabId: tab.state.id,
+                insertAfterTabId: tab.state.id,
+                background: true,
+              });
+            },
+          },
+          {
+            label: '用全新独立环境打开链接（不含 Cookie）',
+            click: () => {
+              void this.createTab({
+                url: linkUrl,
+                nodeId: tab.state.nodeId,
+                insertAfterTabId: tab.state.id,
+              });
+            },
+          },
+          {
+            label: '复制链接地址',
+            click: () => clipboard.writeText(linkUrl),
+          },
+          { type: 'separator' },
+        );
+      }
+
+      if (selText) {
+        const shortSel = selText.length > 18 ? `${selText.slice(0, 18)}…` : selText;
+        template.push(
+          { label: '复制', role: 'copy' },
+          {
+            label: `在新标签页搜索 “${shortSel}”`,
+            click: () => {
+              const searchUrl = normalizeUrl(selText, this.callbacks.getBrowserSettings?.());
+              void this.createTab({
+                url: searchUrl,
+                inheritFromTabId: tab.state.id,
+                insertAfterTabId: tab.state.id,
+              });
+            },
+          },
+          { type: 'separator' },
+        );
+      }
+
+      if (params.isEditable) {
+        template.push(
+          { label: '剪切', role: 'cut' },
+          { label: '复制', role: 'copy' },
+          { label: '粘贴', role: 'paste' },
+          { label: '全选', role: 'selectAll' },
+          { type: 'separator' },
+        );
+      }
+
+      template.push(
+        {
+          label: '后退',
+          enabled: Boolean(history?.canGoBack()),
+          click: () => this.goBack(tab.state.id),
+        },
+        {
+          label: '前进',
+          enabled: Boolean(history?.canGoForward()),
+          click: () => this.goForward(tab.state.id),
+        },
+        {
+          label: '重新加载',
+          click: () => this.reload(tab.state.id),
+        },
+        { type: 'separator' },
+        {
+          label: '检查元素',
+          click: () => {
+            if (!wc.isDestroyed()) {
+              wc.inspectElement(params.x, params.y);
+            }
+          },
+        },
+      );
+
+      Menu.buildFromTemplate(template).popup({ window: this.win });
+    };
 
     const recordHistory = (visitUrl: string) => {
       if (
@@ -1986,6 +2121,7 @@ export class TabManager {
       }
     };
 
+    wc.on('context-menu', onContextMenu);
     wc.on('found-in-page', onFindInPage);
     wc.on('page-title-updated', onTitleUpdated);
     wc.on('did-start-loading', onStartLoading);
@@ -1998,6 +2134,7 @@ export class TabManager {
 
     return () => {
       if (wc.isDestroyed()) return;
+      wc.removeListener('context-menu', onContextMenu);
       wc.removeListener('found-in-page', onFindInPage);
       wc.removeListener('page-title-updated', onTitleUpdated);
       wc.removeListener('did-start-loading', onStartLoading);

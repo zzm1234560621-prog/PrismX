@@ -145,7 +145,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   max-width: calc(100% - 34px);
   overflow-x: auto;
   overflow-y: hidden;
-  -webkit-app-region: drag;
+  -webkit-app-region: no-drag;
 }
 .edge-tabs-scroll::-webkit-scrollbar { height: 0; }
 
@@ -320,6 +320,33 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   flex: 0 0 auto;
 }
 .edge-newtab-btn:hover { background: var(--tab-hover); color: var(--text); }
+
+.edge-tabstrip.is-link-dragging,
+.edge-tabstrip.is-link-dragging .edge-tabs-bar {
+  -webkit-app-region: no-drag;
+}
+
+.edge-tabstrip.is-link-drop-target .edge-newtab-btn {
+  background: var(--accent, #3b82f6);
+  color: #fff;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.28);
+  transform: scale(1.08);
+}
+
+.edge-link-drop-hint {
+  -webkit-app-region: no-drag;
+  margin-bottom: 5px;
+  margin-left: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fff;
+  background: var(--accent, #3b82f6);
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 4px 12px rgba(59, 130, 246, 0.3);
+}
 
 .edge-win-controls {
   -webkit-app-region: no-drag;

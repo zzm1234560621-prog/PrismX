@@ -60,8 +60,11 @@ const api: ElectronAPI = {
     nodeId?: string;
     incognito?: boolean;
     partition?: string;
+    background?: boolean;
     fingerprintProtection?: boolean;
     zoomFactor?: number;
+    inheritFromTabId?: string;
+    insertAfterTabId?: string;
   }) => ipcRenderer.invoke('tabs:create', options),
   closeTab: (tabId: string) => ipcRenderer.invoke('tabs:close', tabId),
   activateTab: (tabId: string) => ipcRenderer.invoke('tabs:activate', tabId),

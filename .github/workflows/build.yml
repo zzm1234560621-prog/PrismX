@@ -182,6 +182,10 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **Drag Link to New Tab, Webpage Context Menu & Full Session Inheritance (v1.5.3)**:
+            - **Drag Links Anywhere on Tab Strip**: Dragging any webpage link onto the tab bar or \`+\` button opens a new tab inserted immediately after the source tab (automatically disabling \`-webkit-app-region: drag\` while a link drag is active).
+            - **Native Webpage Right-Click Context Menu**: Right-clicking a webpage link, selection, or input now offers "Open in new tab (keep cookies & config)", "Open in background tab", "Open in fresh isolated session", "Copy link address", text search, edit actions, navigation, and Inspect.
+            - **Full Source-Tab Session & Cookie Inheritance**: Tabs spawned from another tab (drag-to-tabstrip, \`target="_blank"\`, Ctrl/Middle-Click, right-click open) inherit the source tab's exact Cookie partition, exit route, fingerprint setting, incognito flag, and zoom factor.
           - **Error Page Recovery, Working Reload & Proxy-Race Fix (v1.5.2)**:
             - **No More Solid Dark Blank Pages**: Replaced blank uncommitted `WebContentsView` screens on `did-fail-load` with an inline themed error card (`无法访问此网站` + Chromium error code + one-click retry & node-switch hints) while keeping the original `tab.state.url` intact.
             - **Working Toolbar Reload on Failed First Load**: Fixed `TabManager.reload()` calling `wc.reload()` on uncommitted `""` WebContents (no-op); failed/error-page tabs now cleanly re-invoke `loadInTab(tab, tab.state.url)`.
