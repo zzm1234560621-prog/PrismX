@@ -43,6 +43,7 @@ const api: ElectronAPI = {
   deleteNode: (nodeId: string) => ipcRenderer.invoke('nodes:delete', nodeId),
   clearAllNodes: () => ipcRenderer.invoke('nodes:clearAll'),
   testNode: (nodeId: string) => ipcRenderer.invoke('nodes:testOne', nodeId),
+  testNodeSpeed: (nodeId: string) => ipcRenderer.invoke('nodes:testSpeed', nodeId),
   lookupNodeExitIp: (nodeId: string) => ipcRenderer.invoke('nodes:lookupExitIp', nodeId),
   testAllNodes: () => ipcRenderer.invoke('nodes:testAll'),
   cancelTestAll: () => ipcRenderer.invoke('nodes:cancelTestAll'),

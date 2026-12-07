@@ -32,14 +32,22 @@ export interface PersistedState {
   aiStats: AiUsageStats;
 }
 
+export interface StateSecretCodec {
+  encrypt: (plaintext: string) => string;
+  decrypt: (ciphertext: string) => string;
+}
+
 export interface StateStoreOptions {
   /** File name inside `userDataDir`. Defaults to `state.json`. */
   fileName?: string;
   /** Sink for non-fatal warnings (missing/corrupt state file). Defaults to `console.warn`. */
   onWarn?: (message: string) => void;
+  /** Optional OS-backed secret cipher (`safeStorage` on Electron). */
+  secretCodec?: StateSecretCodec;
 }
 
 const DEFAULT_FILE_NAME = 'state.json';
+const ENCRYPTED_PREFIX = 'enc:v1:';
 
 /** Fresh default TUN settings (never share a single object between call sites). */
 export function createDefaultTunSettings(): TunSettings {
@@ -52,6 +60,7 @@ export function createDefaultTunSettings(): TunSettings {
     autoHealthCheckMinutes: 5,
     ipv4OnlyDns: true,
     blockQuicOnProxy: true,
+    bypassCn: false,
   };
 }
 
@@ -236,6 +245,7 @@ function sanitizeTunSettings(value: unknown): TunSettings {
       typeof value['blockQuicOnProxy'] === 'boolean'
         ? value['blockQuicOnProxy']
         : defaults.blockQuicOnProxy,
+    bypassCn: typeof value['bypassCn'] === 'boolean' ? value['bypassCn'] : defaults.bypassCn,
   };
 }
 
@@ -342,10 +352,89 @@ function sanitizeAiStats(value: unknown): AiUsageStats {
  * then call {@link save} once; use {@link getSnapshot} when a detached copy is
  * needed (e.g. to send over IPC).
  */
+function encryptSecretValue(value: unknown, codec: StateSecretCodec): unknown {
+  if (typeof value !== 'string' || value.length === 0 || value.startsWith(ENCRYPTED_PREFIX)) {
+    return value;
+  }
+  try {
+    return `${ENCRYPTED_PREFIX}${codec.encrypt(value)}`;
+  } catch {
+    return value;
+  }
+}
+
+function decryptSecretValue(
+  value: unknown,
+  codec: StateSecretCodec,
+  warn: (message: string) => void,
+): unknown {
+  if (typeof value !== 'string' || !value.startsWith(ENCRYPTED_PREFIX)) {
+    return value;
+  }
+  try {
+    return codec.decrypt(value.slice(ENCRYPTED_PREFIX.length));
+  } catch (error) {
+    warn(`Failed to decrypt persisted secret (${errorMessage(error)})`);
+    return '';
+  }
+}
+
+function transformStateSecrets(
+  state: PersistedState,
+  mode: 'encrypt' | 'decrypt',
+  codec: StateSecretCodec,
+  warn: (message: string) => void,
+): PersistedState {
+  const copy = clone(state);
+  const fn = (val: unknown): unknown =>
+    mode === 'encrypt' ? encryptSecretValue(val, codec) : decryptSecretValue(val, codec, warn);
+
+  if (copy.aiSettings && typeof copy.aiSettings.authToken === 'string') {
+    copy.aiSettings.authToken = String(fn(copy.aiSettings.authToken) ?? '');
+  }
+  if (Array.isArray(copy.subscriptions)) {
+    for (const sub of copy.subscriptions) {
+      if (sub && typeof sub.url === 'string') {
+        sub.url = String(fn(sub.url) ?? '');
+      }
+    }
+  }
+  if (Array.isArray(copy.nodes)) {
+    for (const node of copy.nodes) {
+      if (!node) continue;
+      if (typeof node.rawUri === 'string') {
+        node.rawUri = String(fn(node.rawUri) ?? '');
+      }
+      const outbound = node.singboxOutbound;
+      if (outbound && typeof outbound === 'object') {
+        if (typeof outbound['password'] === 'string') {
+          outbound['password'] = fn(outbound['password']);
+        }
+        if (typeof outbound['uuid'] === 'string') {
+          outbound['uuid'] = fn(outbound['uuid']);
+        }
+        if (typeof outbound['private_key'] === 'string') {
+          outbound['private_key'] = fn(outbound['private_key']);
+        }
+        const obfs = outbound['obfs'];
+        if (isRecord(obfs) && typeof obfs['password'] === 'string') {
+          obfs['password'] = fn(obfs['password']);
+        }
+        const tls = outbound['tls'];
+        if (isRecord(tls) && isRecord(tls['reality']) && typeof tls['reality']['public_key'] === 'string') {
+          tls['reality']['public_key'] = fn(tls['reality']['public_key']);
+        }
+      }
+    }
+  }
+  return copy;
+}
+
 export class StateStore {
   private readonly userDataDir: string;
   private readonly statePath: string;
   private readonly warn: (message: string) => void;
+  private readonly secretCodec?: StateSecretCodec;
 
   private state: PersistedState = createDefaultState();
   private loaded = false;
@@ -356,6 +445,7 @@ export class StateStore {
     this.userDataDir = userDataDir;
     this.statePath = path.join(userDataDir, fileName);
     this.warn = options.onWarn ?? ((message: string) => console.warn(`[storage] ${message}`));
+    this.secretCodec = options.secretCodec;
   }
 
   /** Absolute path of `state.json`. */
@@ -458,6 +548,10 @@ export class StateStore {
       aiTasks: sanitizeArray<AiTaskRecord>(parsed['aiTasks'], 'aiTasks', this.warn).slice(0, 100),
       aiStats: sanitizeAiStats(parsed['aiStats']),
     };
+
+    if (this.secretCodec) {
+      this.state = transformStateSecrets(this.state, 'decrypt', this.secretCodec, this.warn);
+    }
 
     return this.getSnapshot();
   }
@@ -731,12 +825,22 @@ export class StateStore {
       this.persistTimer = null;
     }
     const tmpPath = `${this.statePath}.tmp`;
-    const payload = JSON.stringify(this.state, null, 2);
+    const serialized = this.secretCodec
+      ? transformStateSecrets(this.state, 'encrypt', this.secretCodec, this.warn)
+      : this.state;
+    const payload = JSON.stringify(serialized, null, 2);
 
     try {
       fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
-      fs.writeFileSync(tmpPath, payload, 'utf8');
+      fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(tmpPath, this.statePath);
+      if (process.platform !== 'win32') {
+        try {
+          fs.chmodSync(this.statePath, 0o600);
+        } catch {
+          // ignore on filesystems without POSIX mode bits
+        }
+      }
     } catch (error) {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);

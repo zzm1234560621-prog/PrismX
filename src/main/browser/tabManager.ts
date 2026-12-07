@@ -11,7 +11,8 @@ import type {
   TabConsoleEntry,
   ViewportBounds,
 } from '../../shared/types';
-import { resolveTargetNode } from '../../shared/countryGroups';
+import { extractCountryCode, resolveTargetNode } from '../../shared/countryGroups';
+import { computeCountryAutoPorts } from '../core/configBuilder';
 import { resolveLocaleForTarget, type CountryLocaleProfile } from '../../shared/countryLocale';
 import {
   buildFingerprintInjectionScript,
@@ -46,6 +47,7 @@ export interface TabManagerCallbacks {
   onDownloadUpdate?: (item: DownloadItem) => void;
   onHistoryVisit?: (visit: { url: string; title: string; nodeId: string }) => void;
   onSessionCreated?: (ses: Session) => Promise<void> | void;
+  onProxyFallbackWarning?: (requestedTargetId: string) => void;
   getBrowserSettings?: () => BrowserSettings;
 }
 
@@ -160,9 +162,27 @@ export class TabManager {
   }
 
   async applyProxyToSession(ses: Session, nodeId: string): Promise<number | null> {
-    const node = resolveTargetNode(this.getNodes(), nodeId);
+    const nodes = this.getNodes();
+    const countryCode = extractCountryCode(nodeId);
+    if (countryCode) {
+      const autoPort = computeCountryAutoPorts(nodes).get(countryCode);
+      if (autoPort) {
+        await ses.setProxy({
+          mode: 'fixed_servers',
+          proxyRules: `socks5://127.0.0.1:${autoPort}`,
+          proxyBypassRules: '<local>',
+        });
+        return autoPort;
+      }
+    }
+
+    const node = resolveTargetNode(nodes, nodeId);
 
     if (!node) {
+      if (nodeId && nodeId !== DIRECT_NODE_ID) {
+        console.warn(`[TabManager] Proxy target "${nodeId}" unavailable; falling back to direct.`);
+        this.callbacks.onProxyFallbackWarning?.(nodeId);
+      }
       await ses.setProxy({ mode: 'direct' });
       return null;
     }

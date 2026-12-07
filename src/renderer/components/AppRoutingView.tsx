@@ -823,6 +823,22 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               </span>
             </label>
 
+            <label className="toggle-switch">
+              <input
+                type="checkbox"
+                checked={Boolean(tunSettings.bypassCn)}
+                onChange={(e) =>
+                  void api.updateTunSettings({ bypassCn: e.target.checked }).then(onRefresh)
+                }
+              />
+              <span>
+                {t(
+                  '代理软件自动绕过中国大陆常见域名（国内站点/CDN 直连提速）',
+                  'Bypass common Mainland China domains on proxied apps (faster local/CDN access)',
+                )}
+              </span>
+            </label>
+
             <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>{t('TUN 协议栈：', 'TUN stack:')}</span>
               <select

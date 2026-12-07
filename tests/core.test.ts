@@ -33,7 +33,11 @@ import { getCountryLocale, resolveLocaleForTarget } from '../src/shared/countryL
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildSearchUrl, getSearchEngineDisplay } from '../src/shared/searchEngines.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, stringifySingboxConfig } from '../src/main/core/configBuilder.ts';
+import { getNodeSecurityWarnings } from '../src/shared/nodeSecurity.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { measureNodeDownloadSpeed } from '../src/main/core/nodeTester.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { CN_BYPASS_DOMAIN_SUFFIXES, COUNTRY_AUTO_PORT_START, FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, computeCountryAutoPorts, stringifySingboxConfig } from '../src/main/core/configBuilder.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { allocateLocalPort, decodeBase64Flexible, parseProxyInput } from '../src/main/parsers/proxyParser.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -3695,6 +3699,154 @@ describe('Universal algorithmic speed optimizations (v1.2.0)', () => {
       assert.equal(reloaded.getTunSettings().blockQuicOnProxy, false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Security warnings, secret encryption, browser urltest, Bypass CN & speed scoring (v1.3.0)', () => {
+  test('getNodeSecurityWarnings flags insecure TLS and non-loopback plaintext while sparing local & TLS-verified nodes', () => {
+    const insecureTls = parseClean(
+      `vless://${VLESS_UUID}@edge.example.com:443?security=tls&allowInsecure=1&type=ws#Insecure-TLS`
+    )[0];
+    assert.deepEqual(getNodeSecurityWarnings(insecureTls), ['skip-tls-verify']);
+
+    const remotePlainHttp = parseClean('http://user:pass@proxy.example.com:8080#Remote-HTTP')[0];
+    assert.deepEqual(getNodeSecurityWarnings(remotePlainHttp), ['unencrypted-transport']);
+
+    const localPlainSocks = parseClean('socks5://127.0.0.1:10808#Local-Mixed')[0];
+    assert.deepEqual(getNodeSecurityWarnings(localPlainSocks), []);
+
+    const safeReality = parseClean(vlessRealityUri())[0];
+    assert.deepEqual(getNodeSecurityWarnings(safeReality), []);
+  });
+
+  test('StateStore encrypts secrets on disk via secretCodec and migrates legacy plaintext state transparently', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-secret-store-'));
+    const codec = {
+      encrypt: (text: string) => Buffer.from(text, 'utf8').toString('base64'),
+      decrypt: (cipher: string) => Buffer.from(cipher, 'base64').toString('utf8'),
+    };
+    try {
+      const node = parseClean(`vless://${VLESS_UUID}@secret.example.com:443?security=tls&type=ws#Secret`)[0];
+      const store = new StateStore(dir, { secretCodec: codec });
+      store.load();
+      store.setNodes([node], false);
+      store.setSubscriptions(
+        [{ id: 'sub_1', name: 'Sub', url: 'https://sub.example.com/tok?k=supersecret', nodeCount: 1 }],
+        false
+      );
+      store.save({ aiSettings: { ...store.getAiSettings(), authToken: 'api-secret-token-xyz' } });
+
+      const diskText = fs.readFileSync(path.join(dir, 'state.json'), 'utf8');
+      assert.equal(diskText.includes(VLESS_UUID), false, 'UUID must not be written in plaintext');
+      assert.equal(diskText.includes('supersecret'), false, 'Subscription secret must not be plaintext');
+      assert.equal(diskText.includes('api-secret-token-xyz'), false, 'AI token must not be plaintext');
+      assert.ok(diskText.includes('enc:v1:'));
+
+      const reloaded = new StateStore(dir, { secretCodec: codec });
+      reloaded.load();
+      assert.equal(reloaded.getNodes()[0].singboxOutbound.uuid, VLESS_UUID);
+      assert.equal(reloaded.getSubscriptions()[0].url, 'https://sub.example.com/tok?k=supersecret');
+      assert.equal(reloaded.getAiSettings().authToken, 'api-secret-token-xyz');
+
+      // Legacy plaintext file migration
+      const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-legacy-plain-'));
+      try {
+        const plainStore = new StateStore(legacyDir);
+        plainStore.load();
+        plainStore.setNodes([node], false);
+        plainStore.save({ aiSettings: { ...plainStore.getAiSettings(), authToken: 'legacy-plain-token' } });
+
+        const migrated = new StateStore(legacyDir, { secretCodec: codec });
+        migrated.load();
+        assert.equal(migrated.getNodes()[0].singboxOutbound.uuid, VLESS_UUID);
+        assert.equal(migrated.getAiSettings().authToken, 'legacy-plain-token');
+      } finally {
+        fs.rmSync(legacyDir, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('buildBrowserConfig with enableCountryUrltest & buildTunConfig with bypassCn pass sing-box check', () => {
+    const jp1 = parseClean(`vless://${VLESS_UUID}@jp1.example.com:443?security=tls&type=ws#JP-01`)[0];
+    jp1.latencyMs = 120;
+    const jp2 = parseClean(`vless://${VLESS_UUID}@jp2.example.com:443?security=tls&type=ws#JP-02`)[0];
+    jp2.latencyMs = 150;
+    const nodes = [jp1, jp2];
+
+    const autoPorts = computeCountryAutoPorts(nodes);
+    assert.equal(autoPorts.get('JP'), COUNTRY_AUTO_PORT_START);
+
+    const browserCfg = buildBrowserConfig(nodes, { enableCountryUrltest: true });
+    assert.ok(browserCfg.inbounds.some((i) => i.tag === 'in-auto-JP' && i.listen_port === COUNTRY_AUTO_PORT_START));
+    const autoJp = browserCfg.outbounds.find((o) => o.tag === 'auto-JP');
+    assert.ok(autoJp && autoJp.type === 'urltest');
+    assert.deepEqual(autoJp.outbounds, [`out-${jp1.id}`, `out-${jp2.id}`]);
+
+    const tunCfg = buildTunConfig(
+      nodes,
+      [
+        {
+          id: 'rule-chrome-jp',
+          enabled: true,
+          label: 'Chrome',
+          matchType: 'process_name',
+          matchValue: 'chrome.exe',
+          targetNodeId: 'country:JP',
+        },
+      ],
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, bypassCn: true }
+    );
+    assert.ok(
+      tunCfg.dns.rules?.some(
+        (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('bilibili.com') && r.server === LOCAL_DNS_TAG
+      )
+    );
+    assert.ok(
+      tunCfg.route.rules.some(
+        (r) =>
+          Array.isArray(r.domain_suffix) &&
+          r.domain_suffix.length === CN_BYPASS_DOMAIN_SUFFIXES.length &&
+          r.outbound === 'direct'
+      )
+    );
+
+    if (SINGBOX_AVAILABLE) {
+      assertCheckOk(runSingboxCheck(browserCfg, 'v13-browser-urltest'), 'v1.3.0 browser urltest config');
+      assertCheckOk(runSingboxCheck(tunCfg, 'v13-tun-bypass-cn'), 'v1.3.0 TUN bypassCn config');
+    }
+  });
+
+  test('computeNodeQualityScore rewards high throughput & measureNodeDownloadSpeed computes real MB/s', async () => {
+    const fastBw = parseClean('socks5://1.1.1.1:1080#Fast-BW')[0];
+    fastBw.latencyMs = 200;
+    fastBw.speedMbps = 18;
+    const slowBw = parseClean('socks5://1.1.1.2:1080#Slow-BW')[0];
+    slowBw.latencyMs = 200;
+    slowBw.speedMbps = 0.4;
+    assert.ok(computeNodeQualityScore(fastBw) < computeNodeQualityScore(slowBw));
+
+    const chunk = Buffer.alloc(256 * 1024, 65);
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(chunk);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const port = (server.address() as net.AddressInfo).port;
+      const probeNode: ProxyNode = { ...fastBw, localPort: port };
+      const measured = await measureNodeDownloadSpeed(probeNode, {
+        testUrl: `http://127.0.0.1:${port}/payload`,
+        timeoutMs: 3000,
+      });
+      assert.equal(typeof measured.speedMbps, 'number');
+      assert.ok((measured.speedMbps ?? 0) > 0, 'measured speedMbps should be positive');
+      assert.equal(measured.latencyMs, 200, 'existing latencyMs must be preserved');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

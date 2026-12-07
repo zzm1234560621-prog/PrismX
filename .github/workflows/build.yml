@@ -182,11 +182,13 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
-          - **Universal Algorithmic Speed Optimizations (v1.2.0) / 全局算法与内核级提速**:
-            - **Smart QUIC Fallback (\`blockQuicOnProxy\`, default ON)**: Rejects UDP/443 for proxied TCP/WS apps so browsers & AI clients fall back to TCP/TLS in 0ms instead of waiting 1-3s for UDP timeouts (native UDP nodes like Hysteria2 bypass automatically).
-            - **Kernel-Native \`urltest\` Groups**: Country-auto rules with 2+ healthy nodes compile to native sing-box \`urltest\` groups (\`tolerance: 50\`, \`interrupt_exist_connections: false\`) for zero-drop kernel failover without restarting TUN.
-            - **EWMA + Reliability + Hysteresis Scoring**: Node auto-selection combines EWMA RTT (\`alpha = 0.35\`), rolling-window failure penalty, and 20%/50ms hysteresis to avoid flaky nodes and jitter flapping.
-            - **Universal Dial Tuning & Previous v1.1.0 Wins**: \`connect_timeout: 5s\`, \`tcp_keep_alive: 60s\`, \`udp_fragment: true\`, \`<1ms\` per-app FakeIP DNS fast-path, \`dns.independent_cache\`, FakeIP \`cache_file\`, TUN \`mtu: 9000\`, WS \`?ed=\` 0-RTT early data, and Hysteria2 bandwidth parsing.
+          - **Security & Privacy Enhancements (v1.3.0, Warn-Only) / 安全防护与提示升级（不拦截连接）**:
+            - **OS Keychain Secret Encryption + \`0o600\`**: Persists node credentials, subscription URLs, and API tokens using OS Keychain/DPAPI (\`safeStorage\`) with seamless legacy plaintext migration and owner-only \`0o600\` config permissions + stale \`tun-session.json\` cleanup.
+            - **Advisory Node Security Warnings**: Flags \`skip-tls-verify\` (\`insecure\`) and remote plaintext (\`unencrypted-transport\`) nodes with clear warning badges in NodesView (strictly informational — connections remain enabled) plus main-process log warnings if an unavailable proxy falls back to direct.
+          - **Speed Optimizations (v1.3.0 + v1.2.0) / 速度与分流优化**:
+            - **Browser-Core Country \`urltest\` Groups**: Built-in browser tabs using \`country:<CODE>\` route through kernel-native \`urltest\` ports (\`40001+\`) for zero-reload failover.
+            - **Offline Bypass CN (\`bypassCn\`)**: One-click Mainland China domain/CDN direct routing + local DNS in TUN mode.
+            - **Real Download Bandwidth Probing (\`MB/s\`)**: On-demand streaming download test integrated into node quality scoring alongside EWMA RTT, Smart UDP/443 QUIC fallback, FakeIP \`<1ms\` DNS, TUN \`mtu: 9000\`, and WS \`?ed=\` 0-RTT early data.
           - **Cross-Platform Stability & Features / 三端稳定性与功能增强**:
             - Fixed App Routing page scroll jumping back every 1.5s during live Clash API connection refreshes (\`overflow-anchor: none\` + bounded sticky-header connections table).
             - Launch at startup (with minimized mode) on Windows, macOS, and Linux.

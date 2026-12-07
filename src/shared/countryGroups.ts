@@ -438,7 +438,15 @@ export function computeNodeQualityScore(node: ProxyNode): number {
   const success = Math.min(total, node.probeSuccessCount ?? total);
   const failRate = total >= 2 ? Math.max(0, (total - success) / total) : 0;
   const failures = node.consecutiveFailures ?? 0;
-  return base * (1 + 2.5 * failRate) + failures * 500;
+  let score = base * (1 + 2.5 * failRate) + failures * 500;
+  if (typeof node.speedMbps === 'number' && Number.isFinite(node.speedMbps) && node.speedMbps > 0) {
+    if (node.speedMbps < 1) {
+      score += 120;
+    } else if (node.speedMbps >= 5) {
+      score -= Math.min(60, Math.round((node.speedMbps - 5) * 4));
+    }
+  }
+  return Math.max(1, score);
 }
 
 /**

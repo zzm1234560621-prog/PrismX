@@ -16,6 +16,11 @@ const IPWHO_URL = 'http://ipwho.is/';
 const IPIFY_URL = 'http://api.ipify.org?format=json';
 const AWS_CHECKIP_URL = 'http://checkip.amazonaws.com/';
 const MAX_BODY_BYTES = 256 * 1024;
+const DEFAULT_SPEED_MAX_BYTES = 2 * 1024 * 1024;
+const SPEED_TEST_URLS = [
+  'http://speed.cloudflare.com/__down?bytes=2097152',
+  'http://cachefly.cachefly.net/1mb.test',
+];
 const USER_AGENT = 'PrismX/1.0 (node-probe)';
 
 export interface ProxyHttpResponse {
@@ -229,6 +234,176 @@ export async function lookupNodeExitIp(node: ProxyNode, timeoutMs = 3500): Promi
     exitIp: info.ip,
     ...(info.location ? { exitLocation: info.location } : {}),
   };
+}
+
+export interface SpeedTestOptions {
+  timeoutMs?: number;
+  maxBytes?: number;
+  signal?: AbortSignal;
+  testUrl?: string;
+}
+
+function measureHttpDownloadThroughProxy(
+  localPort: number,
+  absoluteUrl: string,
+  timeoutMs: number,
+  maxBytes: number,
+  signal?: AbortSignal
+): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('测速已取消'));
+      return;
+    }
+
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    let request: http.ClientRequest | undefined;
+    let receivedBytes = 0;
+    let firstByteAt: number | null = null;
+    const requestedAt = Date.now();
+
+    const finish = (run: () => void): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      run();
+    };
+
+    const onAbort = () => {
+      const err = new Error('测速已取消');
+      request?.destroy(err);
+      finish(() => reject(err));
+    };
+
+    const completeMeasurement = (): void => {
+      if (receivedBytes <= 0) {
+        finish(() => reject(new Error('测速返回空数据')));
+        return;
+      }
+      const start = firstByteAt ?? requestedAt;
+      const elapsedSec = Math.max(0.05, (Date.now() - start) / 1000);
+      const mbps = Number((receivedBytes / (1024 * 1024) / elapsedSec).toFixed(2));
+      finish(() => resolve(mbps));
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    let hostHeader = 'localhost';
+    try {
+      hostHeader = new URL(absoluteUrl).host;
+    } catch {
+      // let http.request handle invalid URL
+    }
+
+    request = http.request(
+      {
+        host: '127.0.0.1',
+        port: localPort,
+        method: 'GET',
+        path: absoluteUrl,
+        agent: false,
+        timeout: timeoutMs,
+        headers: {
+          Host: hostHeader,
+          Accept: '*/*',
+          'User-Agent': USER_AGENT,
+          Connection: 'close',
+        },
+      },
+      (response) => {
+        if ((response.statusCode ?? 0) >= 400) {
+          response.resume();
+          finish(() => reject(new Error(`HTTP ${response.statusCode}`)));
+          return;
+        }
+        response.on('data', (chunk: Buffer) => {
+          if (firstByteAt === null) firstByteAt = Date.now();
+          receivedBytes += chunk.length;
+          if (receivedBytes >= maxBytes) {
+            completeMeasurement();
+            request?.destroy();
+          }
+        });
+        response.on('end', completeMeasurement);
+        response.on('error', (error) => {
+          if (receivedBytes > 16 * 1024) {
+            completeMeasurement();
+          } else {
+            finish(() => reject(error));
+          }
+        });
+      }
+    );
+
+    request.on('error', (error) => finish(() => reject(error)));
+    request.on('timeout', () => {
+      if (receivedBytes > 16 * 1024) {
+        completeMeasurement();
+      } else {
+        request?.destroy(new Error(`带宽测速超时 (${timeoutMs}ms)`));
+      }
+    });
+
+    timer = setTimeout(() => {
+      if (receivedBytes > 16 * 1024) {
+        completeMeasurement();
+        request?.destroy();
+      } else {
+        request?.destroy(new Error(`带宽测速超时 (${timeoutMs}ms)`));
+      }
+    }, timeoutMs + 250);
+    timer.unref?.();
+
+    request.end();
+  });
+}
+
+/**
+ * Lightweight streaming download throughput check (in MB/s, up to 2 MB).
+ * Never throws: updates `speedMbps` while preserving existing `latencyMs`.
+ */
+export async function measureNodeDownloadSpeed(
+  node: ProxyNode,
+  options: SpeedTestOptions = {}
+): Promise<ProxyNode> {
+  const timeoutMs =
+    Number.isFinite(options.timeoutMs) && (options.timeoutMs ?? 0) > 0
+      ? (options.timeoutMs as number)
+      : 8000;
+  const maxBytes =
+    Number.isFinite(options.maxBytes) && (options.maxBytes ?? 0) > 0
+      ? (options.maxBytes as number)
+      : DEFAULT_SPEED_MAX_BYTES;
+
+  if (!node || typeof node.localPort !== 'number' || !Number.isFinite(node.localPort) || node.localPort <= 0) {
+    return { ...node, speedMbps: null };
+  }
+
+  const urls = options.testUrl ? [options.testUrl] : SPEED_TEST_URLS;
+  for (const url of urls) {
+    if (options.signal?.aborted) break;
+    try {
+      const speedMbps = await measureHttpDownloadThroughProxy(
+        node.localPort,
+        url,
+        timeoutMs,
+        maxBytes,
+        options.signal
+      );
+      return {
+        ...node,
+        speedMbps,
+        lastTestedAt: Date.now(),
+        testError: undefined,
+      };
+    } catch {
+      // Try next mirror URL
+    }
+  }
+
+  return { ...node, speedMbps: null };
 }
 
 async function probeProxyWarmLatency(

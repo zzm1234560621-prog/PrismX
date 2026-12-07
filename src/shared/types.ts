@@ -31,6 +31,7 @@ export interface ProxyNode {
   probeSuccessCount?: number;
   probeTotalCount?: number;
   consecutiveFailures?: number;
+  speedMbps?: number | null;
   exitIp?: string;
   exitLocation?: string;
   lastTestedAt?: number;
@@ -334,6 +335,7 @@ export interface TunSettings {
   autoHealthCheckMinutes?: number;
   ipv4OnlyDns?: boolean;
   blockQuicOnProxy?: boolean;
+  bypassCn?: boolean;
 }
 
 export interface SystemProxyStatus {
@@ -525,6 +527,7 @@ export interface ElectronAPI {
   deleteNode: (nodeId: string) => Promise<void>;
   clearAllNodes: () => Promise<void>;
   testNode: (nodeId: string) => Promise<ProxyNode | null>;
+  testNodeSpeed: (nodeId: string) => Promise<ProxyNode | null>;
   lookupNodeExitIp: (nodeId: string) => Promise<ProxyNode | null>;
   testAllNodes: () => Promise<ProxyNode[]>;
   cancelTestAll: () => Promise<void>;

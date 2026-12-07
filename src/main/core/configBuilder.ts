@@ -34,6 +34,56 @@ export const TUN_MTU = 9000;
 export const DEFAULT_TUN_STACK = 'gvisor' as const;
 export const URLTEST_GROUP_MAX_NODES = 6;
 export const URLTEST_TOLERANCE_MS = 50;
+export const COUNTRY_AUTO_PORT_START = 40001;
+
+export const CN_BYPASS_DOMAIN_SUFFIXES: string[] = [
+  '.cn',
+  'qq.com',
+  'weixin.qq.com',
+  'wechat.com',
+  'bilibili.com',
+  'hdslb.com',
+  'bilivideo.com',
+  'baidu.com',
+  'bdstatic.com',
+  'taobao.com',
+  'tmall.com',
+  'alicdn.com',
+  'aliyun.com',
+  'aliyuncs.com',
+  'jd.com',
+  '360buyimg.com',
+  '163.com',
+  '126.net',
+  'netease.com',
+  'douyin.com',
+  'bytedance.com',
+  'byteimg.com',
+  'toutiao.com',
+  'zhihu.com',
+  'weibo.com',
+  'xiaomi.com',
+  'mi.com',
+  'huawei.com',
+  'meituan.com',
+  'dianping.com',
+  'xiaohongshu.com',
+  'xhscdn.com',
+  'feishu.cn',
+  'dingtalk.com',
+  'douban.com',
+  'ctrip.com',
+  'alipay.com',
+  'alipayobjects.com',
+  'myqcloud.com',
+  'qcloud.com',
+  'qpic.cn',
+  'gtimg.com',
+  'sogou.com',
+  'csdn.net',
+  'gitee.com',
+  'npmmirror.com',
+];
 
 export type SingboxLogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'fatal';
 
@@ -430,12 +480,43 @@ function buildExperimentalConfig(options?: {
 }
 
 /**
- * Browser-core config: one `mixed` inbound per node, each pinned to its own outbound.
- * Browsers point their per-profile proxy at 127.0.0.1:<localPort> to get a stable per-tab IP.
+ * Deterministic loopback mixed-inbound port per country for countries with 2+ healthy nodes.
+ * Enables built-in browser tabs using `country:<CODE>` to ride kernel-native `urltest` groups.
+ */
+export function computeCountryAutoPorts(nodes: ProxyNode[]): Map<string, number> {
+  const result = new Map<string, number>();
+  const safeNodes = Array.isArray(nodes) ? nodes : [];
+  const usedPorts = new Set<number>(safeNodes.map((n) => n.localPort));
+  const counts = new Map<string, number>();
+
+  for (const node of safeNodes) {
+    if (node.testError) continue;
+    const code = detectNodeCountry(node).code;
+    if (!code) continue;
+    counts.set(code, (counts.get(code) ?? 0) + 1);
+  }
+
+  let nextPort = COUNTRY_AUTO_PORT_START;
+  for (const code of [...counts.keys()].sort()) {
+    if ((counts.get(code) ?? 0) < 2) continue;
+    while (usedPorts.has(nextPort)) {
+      nextPort += 1;
+    }
+    usedPorts.add(nextPort);
+    result.set(code, nextPort);
+    nextPort += 1;
+  }
+
+  return result;
+}
+
+/**
+ * Browser-core config: one `mixed` inbound per node, each pinned to its own outbound,
+ * plus optional per-country kernel `urltest` groups on dedicated loopback ports (40001+).
  */
 export function buildBrowserConfig(
   nodes: ProxyNode[],
-  options?: { clashApi?: SingboxClashApiOptions }
+  options?: { clashApi?: SingboxClashApiOptions; enableCountryUrltest?: boolean }
 ): SingboxConfig {
   const safeNodes = Array.isArray(nodes) ? nodes : [];
 
@@ -455,6 +536,39 @@ export function buildBrowserConfig(
       outbound: `out-${node.id}`,
     })),
   ];
+
+  if (options?.enableCountryUrltest) {
+    const autoPorts = computeCountryAutoPorts(safeNodes);
+    for (const [code, port] of autoPorts.entries()) {
+      const topNodes = rankNodesByQuality(
+        safeNodes.filter((n) => !n.testError && detectNodeCountry(n).code === code)
+      ).slice(0, URLTEST_GROUP_MAX_NODES);
+      if (topNodes.length < 2) continue;
+
+      const groupTag = `auto-${code}`;
+      const inboundTag = `in-${groupTag}`;
+      inbounds.push({
+        type: 'mixed',
+        tag: inboundTag,
+        listen: '127.0.0.1',
+        listen_port: port,
+      });
+      outbounds.push({
+        type: 'urltest',
+        tag: groupTag,
+        outbounds: topNodes.map((n) => `out-${n.id}`),
+        url: 'http://cp.cloudflare.com/generate_204',
+        interval: '3m',
+        tolerance: URLTEST_TOLERANCE_MS,
+        idle_timeout: '30m',
+        interrupt_exist_connections: false,
+      });
+      routeRules.push({
+        inbound: [inboundTag],
+        outbound: groupTag,
+      });
+    }
+  }
 
   return {
     ...buildExperimentalConfig(options),
@@ -568,6 +682,7 @@ export function buildTunConfig(
   const defaultDnsTag = resolvedDnsTagMap.get(defaultOutbound) ?? LOCAL_DNS_TAG;
   const defaultAllowsQuic = targetAllowsQuicMap.get(defaultOutbound) ?? false;
   const blockQuicOnProxy = Boolean(tunSettings?.blockQuicOnProxy);
+  const bypassCn = Boolean(tunSettings?.bypassCn);
   const strictRoute = Boolean(tunSettings?.strictRoute);
   const ipv4OnlyDns = Boolean(tunSettings?.ipv4OnlyDns);
   const stack =
@@ -682,6 +797,12 @@ export function buildTunConfig(
       domain_suffix: ['.local', '.lan', '.home.arpa', '.internal', '.localhost', '.ts.net'],
       server: LOCAL_DNS_TAG,
     });
+    if (bypassCn) {
+      dnsRules.push({
+        domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
+        server: LOCAL_DNS_TAG,
+      });
+    }
   }
   const fakeipQueryTypes = ipv4OnlyDns ? ['A'] : ['A', 'AAAA'];
   for (const item of expandedRules) {
@@ -740,16 +861,38 @@ export function buildTunConfig(
     { process_name: ['sing-box.exe', 'sing-box'], outbound: DIRECT_OUTBOUND_TAG },
   ];
 
-  for (const item of expandedRules) {
-    if (item.targetId === 'block') {
-      routeRules.push({ ...item.match, action: 'reject' });
-    } else if (item.targetId === DIRECT_OUTBOUND_TAG) {
-      routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
-    } else if (item.outboundTag) {
-      if (blockQuicOnProxy && !item.allowQuicUdp443) {
-        routeRules.push({ ...item.match, network: 'udp', port: [443], action: 'reject' });
+  if (bypassCn && referenced.length > 0) {
+    for (const item of expandedRules) {
+      if (item.targetId === 'block') {
+        routeRules.push({ ...item.match, action: 'reject' });
       }
-      routeRules.push({ ...item.match, outbound: item.outboundTag });
+    }
+    routeRules.push({
+      domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
+      outbound: DIRECT_OUTBOUND_TAG,
+    });
+    for (const item of expandedRules) {
+      if (item.targetId === DIRECT_OUTBOUND_TAG) {
+        routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
+      } else if (item.targetId !== 'block' && item.outboundTag) {
+        if (blockQuicOnProxy && !item.allowQuicUdp443) {
+          routeRules.push({ ...item.match, network: 'udp', port: [443], action: 'reject' });
+        }
+        routeRules.push({ ...item.match, outbound: item.outboundTag });
+      }
+    }
+  } else {
+    for (const item of expandedRules) {
+      if (item.targetId === 'block') {
+        routeRules.push({ ...item.match, action: 'reject' });
+      } else if (item.targetId === DIRECT_OUTBOUND_TAG) {
+        routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
+      } else if (item.outboundTag) {
+        if (blockQuicOnProxy && !item.allowQuicUdp443) {
+          routeRules.push({ ...item.match, network: 'udp', port: [443], action: 'reject' });
+        }
+        routeRules.push({ ...item.match, outbound: item.outboundTag });
+      }
     }
   }
 

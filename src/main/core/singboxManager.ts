@@ -15,7 +15,7 @@ import type {
   ProxyNode,
   TunSettings,
 } from '../../shared/types';
-import { buildBrowserConfig, buildTunConfig, stringifySingboxConfig } from './configBuilder';
+import { buildBrowserConfig, buildTunConfig, computeCountryAutoPorts, stringifySingboxConfig } from './configBuilder';
 
 /**
  * sing-box process supervisor.
@@ -222,7 +222,7 @@ function writeFileAtomic(target: string, content: string): void {
   const dir = path.dirname(target);
   fs.mkdirSync(dir, { recursive: true });
   const temp = path.join(dir, `.${path.basename(target)}.${process.pid}.tmp`);
-  fs.writeFileSync(temp, content, 'utf8');
+  fs.writeFileSync(temp, content, { encoding: 'utf8', mode: 0o600 });
   try {
     fs.renameSync(temp, target);
   } catch {
@@ -233,6 +233,13 @@ function writeFileAtomic(target: string, content: string): void {
       // ignore
     }
     fs.renameSync(temp, target);
+  }
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(target, 0o600);
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -587,6 +594,13 @@ export class SingboxManager {
       this.appendLog('app', 'warn', `关闭浏览器内核时出错: ${errorMessage(error)}`);
     }
     this.stopLogTail();
+    for (const stale of [this.statusFile, this.sessionFile]) {
+      try {
+        fs.rmSync(stale, { force: true });
+      } catch {
+        // ignore
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -598,7 +612,10 @@ export class SingboxManager {
     await this.stopBrowserCore();
 
     const clashApi = await this.allocateClashApiEndpoint();
-    const config = buildBrowserConfig(nodes, SingboxManager.clashApiOptions(clashApi));
+    const config = buildBrowserConfig(nodes, {
+      ...SingboxManager.clashApiOptions(clashApi),
+      enableCountryUrltest: true,
+    });
     writeJsonAtomic(this.browserConfigPath, config);
     try {
       await this.validateConfig(this.browserConfigPath);
@@ -643,9 +660,11 @@ export class SingboxManager {
       this.emitStatus();
     });
 
-    const ports = (Array.isArray(nodes) ? nodes : [])
-      .map((node) => node.localPort)
-      .filter((port) => Number.isInteger(port) && port > 0);
+    const safeNodes = Array.isArray(nodes) ? nodes : [];
+    const ports = [
+      ...safeNodes.map((node) => node.localPort),
+      ...computeCountryAutoPorts(safeNodes).values(),
+    ].filter((port) => Number.isInteger(port) && port > 0);
 
     try {
       await this.waitForPorts(ports, BROWSER_START_TIMEOUT_MS, child);

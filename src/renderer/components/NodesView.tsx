@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 
 import { groupNodesByCountry, makeCountryTargetId } from '../../shared/countryGroups';
+import { getNodeSecurityWarnings } from '../../shared/nodeSecurity';
 import type { AppStateSnapshot, BatchTestProgress, ImportResult, ProxyNode } from '../../shared/types';
 import { api } from '../lib/api';
 import {
@@ -70,9 +71,14 @@ export default function NodesView({
   const [groupMode, setGroupMode] = useState<'country' | 'list'>('country');
   const [sortByLatency, setSortByLatency] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [testingSpeedId, setTestingSpeedId] = useState<string | null>(null);
   const [testingAll, setTestingAll] = useState(false);
   const [testProgress, setTestProgress] = useState<BatchTestProgress | null>(null);
   const countryGroups = useMemo(() => groupNodesByCountry(nodes), [nodes]);
+  const securityWarningCount = useMemo(
+    () => nodes.filter((n) => getNodeSecurityWarnings(n).length > 0).length,
+    [nodes],
+  );
 
   useEffect(() => {
     return api.onTestProgress((progress) => {
@@ -203,6 +209,33 @@ export default function NodesView({
       ui.notify(t(`测速失败：${errorMessage(err)}`, `Speed test failed: ${errorMessage(err)}`), 'error');
     } finally {
       setTestingId(null);
+    }
+  };
+
+  const handleTestSpeed = async (nodeId: string) => {
+    if (testingSpeedId) return;
+    setTestingSpeedId(nodeId);
+    try {
+      const updated = await api.testNodeSpeed(nodeId);
+      await onRefresh();
+      if (updated && typeof updated.speedMbps === 'number' && updated.speedMbps > 0) {
+        ui.notify(
+          t(
+            `${updated.name} 下载测速：${updated.speedMbps.toFixed(1)} MB/s`,
+            `${updated.name} download speed: ${updated.speedMbps.toFixed(1)} MB/s`,
+          ),
+          'success',
+        );
+      } else {
+        ui.notify(
+          t('带宽测速失败或节点暂不可用', 'Download speed test failed or node unreachable'),
+          'error',
+        );
+      }
+    } catch (err) {
+      ui.notify(t(`带宽测速失败：${errorMessage(err)}`, `Bandwidth test failed: ${errorMessage(err)}`), 'error');
+    } finally {
+      setTestingSpeedId(null);
     }
   };
 
@@ -506,6 +539,18 @@ export default function NodesView({
         <div className="card-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <h2>{t(`已导入节点（${nodes.length}）`, `Imported Nodes (${nodes.length})`)}</h2>
+            {securityWarningCount > 0 ? (
+              <span
+                className="chip chip-tiny chip-warn"
+                title={t(
+                  '检测到部分节点跳过 TLS 证书校验或使用明文传输，仅作安全风险提示，不影响正常连接使用',
+                  'Some nodes skip TLS verification or use plaintext transport. Advisory only — connections remain enabled.',
+                )}
+              >
+                <AlertIcon size={11} />{' '}
+                {t(`${securityWarningCount} 个安全提示`, `${securityWarningCount} security notice(s)`)}
+              </span>
+            ) : null}
             {nodes.length > 0 ? (
               <div className="seg-tabs">
                 <button
@@ -644,6 +689,7 @@ export default function NodesView({
                 <th>{t('服务器', 'Server')}</th>
                 <th>{t('本地映射', 'Local Mapping')}</th>
                 <th>{t('延迟', 'Latency')}</th>
+                <th>{t('带宽', 'Speed')}</th>
                 <th>{t('出口 IP / 地区', 'Exit IP / Region')}</th>
                 <th style={{ textAlign: 'right' }}>{t('操作', 'Actions')}</th>
               </tr>
@@ -651,12 +697,35 @@ export default function NodesView({
             <tbody>
               {filteredNodes.map((node: ProxyNode) => {
                 const c = nodeAccent(node.id);
+                const warnings = getNodeSecurityWarnings(node);
                 return (
                   <tr key={node.id}>
                     <td>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
                         <span className="node-dot" style={{ background: c.color }} />
                         <strong title={node.name}>{truncate(node.name, 26)}</strong>
+                        {warnings.includes('skip-tls-verify') ? (
+                          <span
+                            className="chip chip-tiny chip-warn"
+                            title={t(
+                              '此节点启用了跳过 TLS 证书校验（insecure），仅作安全提示，不影响连接',
+                              'TLS certificate verification disabled (insecure). Advisory only — connection works normally.',
+                            )}
+                          >
+                            ⚠ {t('跳过证书', 'Skip TLS')}
+                          </span>
+                        ) : null}
+                        {warnings.includes('unencrypted-transport') ? (
+                          <span
+                            className="chip chip-tiny chip-warn"
+                            title={t(
+                              '此远程节点未使用 TLS 加密传输，仅作安全提示，不影响连接',
+                              'Remote proxy uses plaintext transport without TLS. Advisory only — connection works normally.',
+                            )}
+                          >
+                            ⚠ {t('未加密', 'Plaintext')}
+                          </span>
+                        ) : null}
                       </div>
                     </td>
                     <td>
@@ -678,6 +747,11 @@ export default function NodesView({
                           {formatLatency(node.latencyMs, lang)}
                         </span>
                       )}
+                    </td>
+                    <td className="mono" style={{ color: 'var(--text-soft)', whiteSpace: 'nowrap' }}>
+                      {typeof node.speedMbps === 'number' && node.speedMbps > 0
+                        ? `${node.speedMbps.toFixed(1)} MB/s`
+                        : '—'}
                     </td>
                     <td>
                       {node.exitIp ? (
@@ -709,6 +783,15 @@ export default function NodesView({
                           title={t('测速并查询出口 IP', 'Test latency and look up exit IP')}
                         >
                           {testingId === node.id ? <span className="spinner spinner-xs" /> : <GaugeIcon size={12} />}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          disabled={testingSpeedId === node.id}
+                          onClick={() => void handleTestSpeed(node.id)}
+                          title={t('测试真实下载带宽 (MB/s)', 'Test real download throughput (MB/s)')}
+                        >
+                          {testingSpeedId === node.id ? <span className="spinner spinner-xs" /> : t('带宽', 'Speed')}
                         </button>
                         <button
                           type="button"

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, screen, session, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, safeStorage, screen, session, shell } from 'electron';
 
 import { parseAndMergeAppRules, serializeAppRules } from '../shared/appRulesCodec';
 import { extractCountryCode, resolveTargetNode } from '../shared/countryGroups';
@@ -58,7 +58,7 @@ import {
   CountryHealthMonitor,
   computeResolvedTunSignature,
 } from './core/countryHealthMonitor';
-import { lookupNodeExitIp, testProxyNode, testProxyNodes } from './core/nodeTester';
+import { lookupNodeExitIp, measureNodeDownloadSpeed, testProxyNode, testProxyNodes } from './core/nodeTester';
 import { SingboxManager } from './core/singboxManager';
 import {
   SubscriptionAutoRefresher,
@@ -1420,6 +1420,25 @@ function registerIpcHandlers(): void {
     }
     if (singbox.getStatus().tunRunning && afterTunSig !== beforeTunSig) {
       await singbox.reloadTun(merged, appRules, tunSettings).catch(() => {});
+    }
+    broadcastState();
+    return updated;
+  });
+
+  ipcMain.handle('nodes:testSpeed', async (_event, nodeId: string) => {
+    const nodes = store.getNodes();
+    const target = nodes.find((n) => n.id === nodeId);
+    if (!target) return null;
+
+    if (!singbox.getStatus().browserCoreRunning && nodes.length > 0) {
+      await singbox.startBrowserCore(nodes);
+    }
+
+    const updated = await measureNodeDownloadSpeed(target);
+    const merged = store.getNodes().map((n) => (n.id === nodeId ? updated : n));
+    store.setNodes(merged);
+    for (const ctx of windows.values()) {
+      await ctx.tabManager.refreshProxiesForNodes();
     }
     broadcastState();
     return updated;
@@ -2787,6 +2806,12 @@ async function createBrowserWindow(options?: {
 
   const tm = new TabManager(win, () => store.getNodes(), {
     getBrowserSettings: () => store.getBrowserSettings(),
+    onProxyFallbackWarning: (requestedTargetId) => {
+      appendAppLog(
+        'warn',
+        `代理节点不可用 (${requestedTargetId})，该标签页已临时回退直连，请注意检查出口 IP`
+      );
+    },
     onTabsChanged: (payload) => {
       safeSend(win, 'events:tabsUpdated', payload);
     },
@@ -2850,8 +2875,24 @@ async function createBrowserWindow(options?: {
 async function initApp(): Promise<void> {
   const userDataDir = app.getPath('userData');
   migrateLegacyUserData(userDataDir);
+  const canEncryptSecrets = (() => {
+    try {
+      return Boolean(safeStorage?.isEncryptionAvailable?.());
+    } catch {
+      return false;
+    }
+  })();
   store = new StateStore(userDataDir, {
     onWarn: (msg) => appendAppLog('warn', msg),
+    ...(canEncryptSecrets
+      ? {
+          secretCodec: {
+            encrypt: (plaintext: string) => safeStorage.encryptString(plaintext).toString('base64'),
+            decrypt: (ciphertext: string) =>
+              safeStorage.decryptString(Buffer.from(ciphertext, 'base64')),
+          },
+        }
+      : {}),
   });
   store.load();
   const loadedAi = store.getAiSettings();
