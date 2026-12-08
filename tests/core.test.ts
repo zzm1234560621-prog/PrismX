@@ -46,7 +46,7 @@ import { parseAndMergeAppRules, serializeAppRules } from '../src/shared/appRules
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildLoadErrorPageUrl, describeLoadError, isErrorPageUrl } from '../src/shared/errorPage.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { extractDroppedLinkUrl } from '../src/shared/linkDrop.ts';
+import { extractDroppedLinkUrl, resolveDroppedTabTarget } from '../src/shared/linkDrop.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildChromeBaselineScript, buildFingerprintInjectionScript, buildStandardChromeClientHints, deriveFingerprintProfile, isSameSiteUrl, sanitizeChromeUserAgent } from '../src/shared/fingerprintProfile.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -4240,6 +4240,27 @@ describe('Security warnings, secret encryption, browser urltest, Bypass CN & spe
     assert.equal(extractDroppedLinkUrl('javascript:alert(1)', 'javascript:alert(1)'), null);
     assert.equal(extractDroppedLinkUrl('file:///C:/Windows/System32/calc.exe', ''), null);
     assert.equal(extractDroppedLinkUrl('', 'not a url', '<a href="data:text/html,hi">x</a>'), null);
+
+    assert.deepEqual(resolveDroppedTabTarget('', 'https://example.org/a', ''), {
+      kind: 'url',
+      url: 'https://example.org/a',
+    });
+    assert.deepEqual(resolveDroppedTabTarget('', 'Tor 洋葱站点', ''), {
+      kind: 'search',
+      query: 'Tor 洋葱站点',
+      url: 'https://www.bing.com/search?q=Tor%20%E6%B4%8B%E8%91%B1%E7%AB%99%E7%82%B9',
+    });
+    assert.deepEqual(resolveDroppedTabTarget('', '  Tor   洋葱站点 \n ', '', { searchEngine: 'google' }), {
+      kind: 'search',
+      query: 'Tor 洋葱站点',
+      url: 'https://www.google.com/search?q=Tor%20%E6%B4%8B%E8%91%B1%E7%AB%99%E7%82%B9',
+    });
+    assert.deepEqual(resolveDroppedTabTarget('', 'github.com/zzm1234560621-prog/PrismX', ''), {
+      kind: 'url',
+      url: 'https://github.com/zzm1234560621-prog/PrismX',
+    });
+    assert.equal(resolveDroppedTabTarget('', 'javascript:alert(1)', ''), null);
+    assert.equal(resolveDroppedTabTarget('', 'file:///C:/test.txt', ''), null);
   });
 });
 

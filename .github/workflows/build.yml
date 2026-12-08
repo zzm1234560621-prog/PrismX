@@ -229,6 +229,8 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **Drag Selected Text to Tab Strip Search (v1.5.14)**:
+            - **Search or Open Dragged Text in New Tab**: Dragging selected webpage text (such as \`Tor 洋葱站点\`) or bare domains onto the top tab strip / \`+\` button now opens a new inherited tab using your configured default search engine (or opens the domain directly), instead of ignoring non-URL plain text.
           - **Background TUN Tray & Quick Window Close Shortcuts (v1.5.13)**:
             - **Keep Software Routing Running in Background**: Closing the last window hides PrismX cleanly to the system tray (Windows/Linux) or menu bar icon (macOS) instead of killing the app, keeping per-app TUN routing active. Restore the window, jump straight to App Routing, toggle TUN, or quit completely from the tray menu (configurable via **Keep running in system tray** in Settings).
             - **Window Close Keyboard Shortcuts**: Supports \`Cmd+W\` / \`Shift+Cmd+W\` (macOS) and \`Ctrl+W\` / \`Ctrl+Shift+W\` / \`Alt+F4\` (Windows/Linux) to close the window cleanly — pressing \`Cmd/Ctrl+W\` on non-browser views (App Routing / Settings / AI Hub) or on the last browser tab closes the window directly, while \`Shift+Cmd/Ctrl+W\` closes the entire window from any tab.

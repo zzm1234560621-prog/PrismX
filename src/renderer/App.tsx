@@ -7,7 +7,7 @@ import {
   groupNodesByCountry,
   resolveTargetNode,
 } from '../shared/countryGroups';
-import { extractDroppedLinkUrl } from '../shared/linkDrop';
+import { extractDroppedLinkUrl, resolveDroppedTabTarget } from '../shared/linkDrop';
 import { getSearchEngineDisplay } from '../shared/searchEngines';
 import type {
   AgentActionLogEntry,
@@ -1077,15 +1077,16 @@ export default function App() {
             e.preventDefault();
             setLinkDropOverTabStrip(false);
             setLinkDraggingInWindow(false);
-            const droppedUrl = extractDroppedLinkUrl(
+            const target = resolveDroppedTabTarget(
               e.dataTransfer.getData('text/uri-list'),
               e.dataTransfer.getData('text/plain'),
               e.dataTransfer.getData('text/html'),
+              snapshot?.browserSettings,
             );
-            if (!droppedUrl) return;
+            if (!target) return;
             void api
               .createTab({
-                url: droppedUrl,
+                url: target.url,
                 ...(activeTab
                   ? { inheritFromTabId: activeTab.id, insertAfterTabId: activeTab.id }
                   : {}),
@@ -1194,7 +1195,7 @@ export default function App() {
             </button>
             {linkDropOverTabStrip ? (
               <span className="edge-link-drop-hint">
-                {t('松开在新标签页打开（沿用当前 Cookie 与配置）', 'Drop to open in new tab (same cookies & config)')}
+                {t('松开在新标签页打开或搜索（沿用当前 Cookie 与配置）', 'Drop to open link or search in new tab (same cookies & config)')}
               </span>
             ) : null}
           </div>
