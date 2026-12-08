@@ -13,6 +13,7 @@ import type {
   AppRouteRule,
   AppStateSnapshot,
   BatchTestProgress,
+  EnvProxyEntry,
   InstalledAppInfo,
   ProxyNode,
   SystemProxyStatus,
@@ -475,6 +476,67 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     }
   };
 
+  const formatEnvProxyScope = (scope: EnvProxyEntry['scope']) => {
+    if (scope === 'machine') return t('系统级', 'Machine');
+    if (scope === 'user') return t('用户级', 'User');
+    return t('当前进程', 'Process');
+  };
+
+  const buildClearEnvProxyCommand = (entries: EnvProxyEntry[]): string => {
+    if (hostPlatform === 'win32') {
+      const lines: string[] = [];
+      const seen = new Set<string>();
+      for (const entry of entries) {
+        const target = entry.scope === 'machine' ? 'Machine' : entry.scope === 'user' ? 'User' : null;
+        if (target) {
+          const line = `[Environment]::SetEnvironmentVariable('${entry.name}', $null, '${target}')`;
+          if (!seen.has(line)) {
+            seen.add(line);
+            lines.push(line);
+          }
+        } else {
+          for (const scope of ['User', 'Machine'] as const) {
+            const line = `[Environment]::SetEnvironmentVariable('${entry.name}', $null, '${scope}')`;
+            if (!seen.has(line)) {
+              seen.add(line);
+              lines.push(line);
+            }
+          }
+        }
+      }
+      return lines.join('\n');
+    }
+    const names = [...new Set(entries.map((e) => e.name))];
+    return `unset ${names.join(' ')}`;
+  };
+
+  const handleCopyClearEnvProxyCommand = async (entries: EnvProxyEntry[]) => {
+    const cmd = buildClearEnvProxyCommand(entries);
+    const copied = await copyText(cmd);
+    if (!copied) {
+      ui.notify(t('复制清除命令失败', 'Failed to copy clear command'), 'error');
+      return;
+    }
+    const hasMachine = entries.some((e) => e.scope === 'machine');
+    ui.notify(
+      hostPlatform === 'win32'
+        ? hasMachine
+          ? t(
+              '已复制清理命令：请以「管理员」身份打开 PowerShell 粘贴执行，然后重启 Antigravity 等受影响软件。',
+              'Copied command: run it in an Administrator PowerShell window, then restart affected apps like Antigravity.',
+            )
+          : t(
+              '已复制清理命令：请在 PowerShell 中执行，然后重启 Antigravity 等受影响软件。',
+              'Copied command: run it in PowerShell, then restart affected apps like Antigravity.',
+            )
+        : t(
+            '已复制清除命令，请移除相关环境代理配置并重启受影响应用。',
+            'Copied unset command; clear the shell/app proxy variables and restart affected apps.',
+          ),
+      'success',
+    );
+  };
+
   const handleExportRules = async () => {
     try {
       const result = await api.exportAppRules();
@@ -929,6 +991,33 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 onClick={() => void handleRestoreSystemProxy()}
               >
                 {t('恢复原系统代理', 'Restore System Proxy')}
+              </button>
+            </div>
+          ) : null}
+
+          {sysProxy?.envProxies && sysProxy.envProxies.length > 0 ? (
+            <div className="inline-alert warn" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <AlertIcon size={14} />
+                <span>
+                  {t(
+                    '检测到代理环境变量（会让 Go/命令行/Electron 等软件如 Antigravity 直接连接该本地端口、绕过 PrismX 软件分流；第三方代理关闭后会报 actively refused）：',
+                    'Conflicting proxy environment variables detected (Go/CLI/Electron apps such as Antigravity will dial that local port, bypass PrismX TUN, and fail with "actively refused" when the third-party proxy is stopped):',
+                  )}
+                </span>
+                <span className="mono" style={{ fontSize: 12 }}>
+                  {sysProxy.envProxies
+                    .map((e) => `${formatEnvProxyScope(e.scope)} ${e.name}=${e.value}`)
+                    .join(' · ')}
+                </span>
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleCopyClearEnvProxyCommand(sysProxy.envProxies!)}
+              >
+                <CopyIcon size={13} />
+                {t('复制清除命令', 'Copy Clear Command')}
               </button>
             </div>
           ) : null}

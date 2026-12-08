@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 
-import type { SystemProxyStatus } from '../../shared/types';
+import type { EnvProxyEntry, SystemProxyStatus } from '../../shared/types';
 
 const INTERNET_SETTINGS_KEY = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 
@@ -53,6 +53,100 @@ function runCommand(file: string, args: string[], timeoutMs = 8000): Promise<str
       },
     );
   });
+}
+
+const PROXY_ENV_KEYS = [
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+  'AGY_PROXY_URL',
+] as const;
+
+const REG_PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'AGY_PROXY_URL'] as const;
+
+/** Collect active proxy environment variables, deduplicating case variants with identical values. */
+export function collectProcessEnvProxies(
+  env: Record<string, string | undefined>,
+): EnvProxyEntry[] {
+  const entries: EnvProxyEntry[] = [];
+  const seen = new Set<string>();
+
+  for (const key of PROXY_ENV_KEYS) {
+    const raw = env[key];
+    if (typeof raw !== 'string') continue;
+    const value = raw.trim();
+    if (!value) continue;
+
+    const dedupeKey = `${key.toUpperCase()}=${value}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    entries.push({ name: key, value, scope: 'process' });
+  }
+
+  return entries;
+}
+
+async function readWindowsEnvProxies(): Promise<EnvProxyEntry[]> {
+  const processEntries = collectProcessEnvProxies(process.env);
+  if (process.platform !== 'win32') return processEntries;
+
+  const keysLiteral = REG_PROXY_ENV_KEYS.map(psSingleQuote).join(',');
+  const script = [
+    '$out = @()',
+    '$scopes = @(@{ scope = "machine"; path = "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment" }, @{ scope = "user"; path = "HKCU:\\Environment" })',
+    'foreach ($s in $scopes) {',
+    '  $props = Get-ItemProperty -Path $s.path -ErrorAction SilentlyContinue',
+    '  if (-not $props) { continue }',
+    `  foreach ($k in @(${keysLiteral})) {`,
+    '    $prop = $props.PSObject.Properties | Where-Object { $_.Name -ieq $k } | Select-Object -First 1',
+    '    if ($prop -and $prop.Value) {',
+    '      $val = [string]$prop.Value',
+    '      if ($val.Trim().Length -gt 0) { $out += [PSCustomObject]@{ name = $k; value = $val.Trim(); scope = $s.scope } }',
+    '    }',
+    '  }',
+    '}',
+    'if ($out.Count -gt 0) { ConvertTo-Json -InputObject @($out) -Compress } else { "[]" }',
+  ].join('; ');
+
+  const registryEntries: EnvProxyEntry[] = [];
+  try {
+    const raw = (await runPowerShell(script)).trim();
+    if (raw && raw !== '[]') {
+      const parsed = JSON.parse(raw) as unknown;
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as { name?: unknown; value?: unknown; scope?: unknown };
+        const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+        const value = typeof rec.value === 'string' ? rec.value.trim() : '';
+        const scope = rec.scope === 'machine' || rec.scope === 'user' ? rec.scope : null;
+        if (name && value && scope) {
+          registryEntries.push({ name, value, scope });
+        }
+      }
+    }
+  } catch {
+    // Ignore registry read failure and fall back to process env vars.
+  }
+
+  // Merge in priority order: machine > user > process, deduplicating on (upperName, value).
+  const ordered: EnvProxyEntry[] = [];
+  const seen = new Set<string>();
+  const sorted = [
+    ...registryEntries.filter((e) => e.scope === 'machine'),
+    ...registryEntries.filter((e) => e.scope === 'user'),
+    ...processEntries,
+  ];
+  for (const entry of sorted) {
+    const key = `${entry.name.toUpperCase()}=${entry.value}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    ordered.push(entry);
+  }
+  return ordered;
 }
 
 function psSingleQuote(value: string): string {
@@ -255,15 +349,22 @@ function macServerLabel(entries: MacProxySnapshotEntry[]): string {
 }
 
 async function getMacSystemProxyStatus(): Promise<SystemProxyStatus> {
+  const envProxies = collectProcessEnvProxies(process.env);
   const snapshot = await readMacProxySnapshot();
   if (snapshot === null) {
-    return { enabled: false, server: '', disabledByApp: savedMacState !== null };
+    return {
+      enabled: false,
+      server: '',
+      disabledByApp: savedMacState !== null,
+      envProxies,
+    };
   }
   const enabled = snapshot.some((entry) => entry.enabled);
   return {
     enabled,
     server: macServerLabel(snapshot),
     disabledByApp: savedMacState !== null && !enabled,
+    envProxies,
   };
 }
 
@@ -366,15 +467,22 @@ async function readLinuxProxyServer(): Promise<string> {
 }
 
 async function getLinuxSystemProxyStatus(): Promise<SystemProxyStatus> {
+  const envProxies = collectProcessEnvProxies(process.env);
   const mode = await readLinuxProxyMode();
   if (mode === null) {
-    return { enabled: false, server: '', disabledByApp: savedLinuxState !== null };
+    return {
+      enabled: false,
+      server: '',
+      disabledByApp: savedLinuxState !== null,
+      envProxies,
+    };
   }
   const enabled = mode === 'manual' || mode === 'auto';
   return {
     enabled,
     server: enabled ? await readLinuxProxyServer() : '',
     disabledByApp: savedLinuxState !== null && !enabled,
+    envProxies,
   };
 }
 
@@ -417,11 +525,15 @@ export async function getSystemProxyStatus(): Promise<SystemProxyStatus> {
   if (process.platform === 'darwin') return getMacSystemProxyStatus();
   if (process.platform === 'linux') return getLinuxSystemProxyStatus();
 
-  const current = await readWindowsProxy();
+  const [current, envProxies] = await Promise.all([
+    readWindowsProxy(),
+    readWindowsEnvProxies(),
+  ]);
   return {
     enabled: current.enabled,
     server: current.server,
     disabledByApp: savedProxy !== null && !current.enabled,
+    envProxies,
   };
 }
 
@@ -436,6 +548,7 @@ export async function disableSystemProxy(): Promise<SystemProxyStatus> {
       enabled: false,
       server: current.server,
       disabledByApp: savedProxy !== null,
+      envProxies: await readWindowsEnvProxies(),
     };
   }
 

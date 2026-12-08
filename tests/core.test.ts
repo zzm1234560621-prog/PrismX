@@ -59,6 +59,10 @@ import { allocateUniqueFilePath, sanitizeDownloadFilename } from '../src/shared/
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { formatShortcutLabel, matchShortcutInput } from '../src/shared/shortcuts.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
+import { buildPosixShellLauncherScript } from '../src/main/core/singboxManager.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { collectProcessEnvProxies } from '../src/main/core/systemProxy.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
 import type { AppRouteRule, ProxyNode, ProxyProtocol, TunSettings } from '../src/shared/types.ts';
 
 // ---------------------------------------------------------------------------
@@ -4328,5 +4332,68 @@ describe('Cross-platform keyboard shortcuts (macOS / Linux / Windows)', () => {
     assert.equal(formatShortcutLabel('toggle-fullscreen', 'linux'), 'F11');
     assert.equal(formatShortcutLabel('toggle-devtools', 'win32'), 'F12');
     assert.equal(formatShortcutLabel('clear-browsing-data', 'linux'), 'Ctrl+Shift+Del');
+  });
+});
+
+describe('macOS/POSIX TUN launcher detachment & proxy env conflict detection', () => {
+  test('buildPosixShellLauncherScript double-forks via setsid, logs startup, chmods 0644, and gates ELECTRON_RUN_AS_NODE', () => {
+    const withoutNode = buildPosixShellLauncherScript({
+      nodeExe: null,
+      execPath: '/Applications/PrismX.app/Contents/MacOS/PrismX',
+      helperPath: '/Applications/PrismX.app/Contents/Resources/scripts/tun-helper.cjs',
+      sessionPath: '/Users/alice/Library/Application Support/PrismX/tun-session.json',
+      logPath: '/Users/alice/Library/Application Support/PrismX/tun-core.log',
+      statusFile: '/Users/alice/Library/Application Support/PrismX/tun-status.json',
+      platform: 'darwin',
+    });
+
+    assert.ok(withoutNode.startsWith('#!/bin/sh\n'));
+    assert.ok(withoutNode.includes('export ELECTRON_RUN_AS_NODE=1'));
+    assert.ok(withoutNode.includes('POSIX::setsid()'));
+    assert.ok(withoutNode.includes('$SIG{HUP} = "IGNORE"'));
+    assert.ok(withoutNode.includes('open(STDIN, "<", "/dev/null")'));
+    assert.ok(withoutNode.includes('open(STDOUT, ">>", $log)'));
+    assert.ok(withoutNode.includes('open(STDERR, ">>", $log)'));
+    assert.ok(withoutNode.includes('setsid "$EXE" "$HELPER" "$SESSION" </dev/null >>"$LOG" 2>&1 &'));
+    assert.ok(withoutNode.includes('nohup "$EXE" "$HELPER" "$SESSION" </dev/null >>"$LOG" 2>&1 &'));
+    assert.equal(
+      withoutNode.split('\n').some((line) => line.includes('"$HELPER"') && line.includes('>/dev/null')),
+      false,
+      'must not discard helper stderr'
+    );
+    assert.ok(withoutNode.includes('chmod 0644 "$STATUS"'));
+    assert.ok(withoutNode.includes('chmod 0644 "$LOG"'));
+    assert.ok(withoutNode.includes('[ -s "$STATUS" ]'));
+
+    const withNode = buildPosixShellLauncherScript({
+      nodeExe: '/opt/homebrew/bin/node',
+      execPath: '/Applications/PrismX.app/Contents/MacOS/PrismX',
+      helperPath: '/Applications/PrismX.app/Contents/Resources/scripts/tun-helper.cjs',
+      sessionPath: '/tmp/tun-session.json',
+      logPath: '/tmp/tun-core.log',
+      statusFile: '/tmp/tun-status.json',
+      platform: 'darwin',
+    });
+
+    assert.equal(withNode.includes('ELECTRON_RUN_AS_NODE'), false);
+    assert.ok(withNode.includes("EXE='/opt/homebrew/bin/node'"));
+  });
+
+  test('collectProcessEnvProxies detects, trims, and deduplicates proxy env vars', () => {
+    const detected = collectProcessEnvProxies({
+      HTTP_PROXY: ' http://127.0.0.1:10808 ',
+      http_proxy: 'http://127.0.0.1:10808',
+      HTTPS_PROXY: 'http://127.0.0.1:10808',
+      https_proxy: 'http://127.0.0.1:7890',
+      ALL_PROXY: '   ',
+      AGY_PROXY_URL: 'http://127.0.0.1:10808',
+    });
+
+    assert.deepEqual(detected, [
+      { name: 'HTTP_PROXY', value: 'http://127.0.0.1:10808', scope: 'process' },
+      { name: 'HTTPS_PROXY', value: 'http://127.0.0.1:10808', scope: 'process' },
+      { name: 'https_proxy', value: 'http://127.0.0.1:7890', scope: 'process' },
+      { name: 'AGY_PROXY_URL', value: 'http://127.0.0.1:10808', scope: 'process' },
+    ]);
   });
 });

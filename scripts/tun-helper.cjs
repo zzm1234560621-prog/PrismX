@@ -50,7 +50,40 @@ const KILL_HARD_TIMEOUT_MS = 4000;
 /* bootstrap                                                                  */
 /* -------------------------------------------------------------------------- */
 
+let logPath = null;
+let statusFile = null;
+
+function ensureReadableMode(filePath) {
+  if (process.platform === 'win32' || !filePath) return;
+  try {
+    fs.chmodSync(filePath, 0o644);
+  } catch {
+    // best-effort only
+  }
+}
+
+function writeStatusError(message) {
+  if (!statusFile) return;
+  try {
+    fs.mkdirSync(path.dirname(path.resolve(statusFile)), { recursive: true });
+    fs.writeFileSync(statusFile, `${JSON.stringify({ error: message })}\n`, { mode: 0o644 });
+    ensureReadableMode(statusFile);
+  } catch {
+    // best-effort only
+  }
+}
+
 function die(message) {
+  if (logPath) {
+    try {
+      fs.mkdirSync(path.dirname(path.resolve(logPath)), { recursive: true });
+      fs.appendFileSync(logPath, `[${new Date().toISOString()}] [helper] fatal: ${message}\n`, { mode: 0o644 });
+      ensureReadableMode(logPath);
+    } catch {
+      // ignore
+    }
+  }
+  writeStatusError(message);
   process.stderr.write(`tun-helper: ${message}\n`);
   process.exit(1);
 }
@@ -74,8 +107,8 @@ if (!bootstrap || typeof bootstrap !== 'object') {
 const token = typeof bootstrap.token === 'string' && bootstrap.token.length > 0 ? bootstrap.token : null;
 const singboxPath = typeof bootstrap.singboxPath === 'string' && bootstrap.singboxPath ? bootstrap.singboxPath : null;
 const configPath = typeof bootstrap.configPath === 'string' && bootstrap.configPath ? bootstrap.configPath : null;
-const logPath = typeof bootstrap.logPath === 'string' && bootstrap.logPath ? bootstrap.logPath : null;
-const statusFile = typeof bootstrap.statusFile === 'string' && bootstrap.statusFile ? bootstrap.statusFile : null;
+logPath = typeof bootstrap.logPath === 'string' && bootstrap.logPath ? bootstrap.logPath : null;
+statusFile = typeof bootstrap.statusFile === 'string' && bootstrap.statusFile ? bootstrap.statusFile : null;
 const parentPid = Number(bootstrap.parentPid);
 
 if (!token) {
@@ -131,7 +164,8 @@ function logLine(message) {
 if (logPath) {
   try {
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
-    logStream = fs.createWriteStream(logPath, { flags: 'a' });
+    logStream = fs.createWriteStream(logPath, { flags: 'a', mode: 0o644 });
+    ensureReadableMode(logPath);
     logStream.on('error', (err) => {
       try {
         process.stderr.write(`tun-helper: log write failed: ${err.message}\n`);
@@ -190,7 +224,8 @@ function writeStatusFile() {
   };
   try {
     fs.mkdirSync(path.dirname(path.resolve(statusFile)), { recursive: true });
-    fs.writeFileSync(statusFile, `${JSON.stringify(payload)}\n`);
+    fs.writeFileSync(statusFile, `${JSON.stringify(payload)}\n`, { mode: 0o644 });
+    ensureReadableMode(statusFile);
   } catch (err) {
     logLine(`[helper] failed to write status file "${statusFile}": ${err.message}`);
   }

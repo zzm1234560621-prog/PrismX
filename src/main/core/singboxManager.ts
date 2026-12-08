@@ -90,6 +90,86 @@ function delay(ms: number): Promise<void> {
   });
 }
 
+function shQuote(value: string): string {
+  if (value === '') return "''";
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export interface PosixShellLauncherOptions {
+  nodeExe: string | null;
+  execPath: string;
+  helperPath: string;
+  sessionPath: string;
+  logPath: string;
+  statusFile: string;
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * Builds the elevated POSIX shell wrapper invoked by `osascript` (macOS) or
+ * `pkexec` (Linux). Double-forks via `POSIX::setsid()` so tearing down the
+ * temporary `osascript` / `pkexec` session never sends SIGHUP/kills the helper,
+ * tees startup output into `tun-core.log`, and enforces `0644` permissions so
+ * the non-root Electron UI can always read status & logs.
+ */
+export function buildPosixShellLauncherScript(options: PosixShellLauncherOptions): string {
+  const exe = options.nodeExe ?? options.execPath;
+  const lines = [
+    '#!/bin/sh',
+    '# PrismX elevated TUN helper launcher (auto-generated, do not edit)',
+    `LOG=${shQuote(options.logPath)}`,
+    `STATUS=${shQuote(options.statusFile)}`,
+    `EXE=${shQuote(exe)}`,
+    `HELPER=${shQuote(options.helperPath)}`,
+    `SESSION=${shQuote(options.sessionPath)}`,
+  ];
+  if (!options.nodeExe) {
+    // The Electron binary doubles as a plain node runtime when this flag is set.
+    lines.push('export ELECTRON_RUN_AS_NODE=1');
+  }
+  const targetOs = options.platform ?? process.platform;
+  lines.push(
+    'mkdir -p "$(dirname "$LOG")" "$(dirname "$STATUS")" 2>/dev/null || true',
+    `printf '[%s] [launcher] starting (%s) %s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo boot)" ${shQuote(targetOs)} "$EXE" >>"$LOG" 2>/dev/null || true`,
+    'chmod 0644 "$LOG" 2>/dev/null || true',
+    'if command -v /usr/bin/perl >/dev/null 2>&1 || command -v perl >/dev/null 2>&1; then',
+    '  PERL_BIN=$(command -v /usr/bin/perl 2>/dev/null || command -v perl)',
+    '  "$PERL_BIN" -MPOSIX -e \'',
+    '    $SIG{HUP} = "IGNORE";',
+    '    my $log = shift @ARGV;',
+    '    open(STDIN, "<", "/dev/null");',
+    '    open(STDOUT, ">>", $log);',
+    '    open(STDERR, ">>", $log);',
+    '    my $pid = fork();',
+    '    exit(0) if defined($pid) && $pid > 0;',
+    '    POSIX::setsid() if defined($pid);',
+    '    my $pid2 = fork();',
+    '    exit(0) if defined($pid2) && $pid2 > 0;',
+    '    exec { $ARGV[0] } @ARGV;',
+    '    print STDERR "[launcher] exec failed: $!\\n";',
+    '    exit(1);',
+    '  \' "$LOG" "$EXE" "$HELPER" "$SESSION"',
+    'elif command -v setsid >/dev/null 2>&1; then',
+    '  setsid "$EXE" "$HELPER" "$SESSION" </dev/null >>"$LOG" 2>&1 &',
+    'else',
+    '  nohup "$EXE" "$HELPER" "$SESSION" </dev/null >>"$LOG" 2>&1 &',
+    'fi',
+    'i=0',
+    'while [ "$i" -lt 40 ]; do',
+    '  if [ -s "$STATUS" ]; then',
+    '    chmod 0644 "$STATUS" 2>/dev/null || true',
+    '    break',
+    '  fi',
+    '  sleep 0.1 2>/dev/null || sleep 1',
+    '  i=$((i + 1))',
+    'done',
+    'chmod 0644 "$LOG" 2>/dev/null || true',
+    'exit 0',
+    '',
+  );
+  return lines.join('\n');
+}
+
 /** `require` is only available in the CJS main bundle; never crash without it. */
 function nodeRequire(id: string): unknown {
   const req = (globalThis as unknown as { require?: (moduleId: string) => unknown }).require;
@@ -1278,8 +1358,7 @@ export class SingboxManager {
 
   /** POSIX single-quoting: safe for any path, including spaces, quotes and `$`. */
   private static shQuote(value: string): string {
-    if (value === '') return "''";
-    return `'${value.replace(/'/g, `'\\''`)}'`;
+    return shQuote(value);
   }
 
   /** Wrap a shell command in an AppleScript string literal for `do shell script`. */
@@ -1320,26 +1399,40 @@ export class SingboxManager {
   }
 
   /**
-   * POSIX launcher used by the macOS / Linux elevation paths. It backgrounds the helper
-   * with all stdio redirected to /dev/null, so the elevating tool (`osascript` /
-   * `pkexec`) returns immediately while the helper keeps owning the TUN core. The app
-   * then waits through `waitForTunStatusFile` like it does on Windows.
+   * POSIX launcher used by the macOS / Linux elevation paths. Delegates to
+   * {@link buildPosixShellLauncherScript} so double-fork/setsid detachment
+   * survives `osascript`/`pkexec` session teardown and preserves startup logs.
    */
   private buildShellLauncherScript(
     nodeExe: string | null,
     helperPath: string,
     sessionPath: string
   ): string {
-    const quote = SingboxManager.shQuote;
-    const exe = nodeExe ?? process.execPath;
-    const lines = ['#!/bin/sh', '# PrismX elevated TUN helper launcher (auto-generated, do not edit)'];
-    if (!nodeExe) {
-      // The Electron binary doubles as a plain node runtime when this flag is set.
-      lines.push('export ELECTRON_RUN_AS_NODE=1');
+    return buildPosixShellLauncherScript({
+      nodeExe,
+      execPath: process.execPath,
+      helperPath,
+      sessionPath,
+      logPath: this.tunLogPath,
+      statusFile: this.statusFile,
+      platform: process.platform,
+    });
+  }
+
+  private readTunLogTail(maxChars = 350): string {
+    try {
+      if (!fs.existsSync(this.tunLogPath)) return '';
+      const raw = fs.readFileSync(this.tunLogPath, 'utf8');
+      const lines = raw
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (lines.length === 0) return '';
+      const tail = lines.slice(-6).join(' | ');
+      return tail.length > maxChars ? tail.slice(-maxChars) : tail;
+    } catch {
+      return '';
     }
-    lines.push(`nohup ${quote(exe)} ${quote(helperPath)} ${quote(sessionPath)} >/dev/null 2>&1 &`);
-    lines.push('exit 0', '');
-    return lines.join('\n');
   }
 
   private async waitForTunStatusFile(timeoutMs: number): Promise<TunStatusFilePayload> {
@@ -1370,11 +1463,22 @@ export class SingboxManager {
     }
 
     const sessionExists = fs.existsSync(this.sessionFile);
-    throw new Error(
+    const logTail = this.readTunLogTail();
+    const isMacDmgOrTranslocated =
+      process.platform === 'darwin' &&
+      (process.execPath.includes('/AppTranslocation/') || process.execPath.includes('/Volumes/'));
+    let message =
       lastDetail ||
-        `等待 TUN 助手状态文件超时 (${timeoutMs}ms)` +
-          (sessionExists ? '，提权进程可能未能启动' : '')
-    );
+      `等待 TUN 助手状态文件超时 (${timeoutMs}ms)` +
+        (sessionExists ? '，提权进程可能未能启动' : '');
+    if (logTail) {
+      message += ` | 日志: ${logTail}`;
+    }
+    if (isMacDmgOrTranslocated) {
+      message +=
+        '（检测到应用正从 DMG 镜像或临时隔离路径运行，请先将 PrismX.app 拖入「应用程序 /Applications」文件夹，并执行 xattr -cr /Applications/PrismX.app 后重新打开）';
+    }
+    throw new Error(message);
   }
 
   private async waitForHelperExit(auth: TunHelperAuth, timeoutMs: number): Promise<void> {

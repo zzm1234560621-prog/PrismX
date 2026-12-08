@@ -347,10 +347,17 @@ export interface TunSettings {
   bypassCn?: boolean;
 }
 
+export interface EnvProxyEntry {
+  name: string;
+  value: string;
+  scope: 'process' | 'user' | 'machine';
+}
+
 export interface SystemProxyStatus {
   enabled: boolean;
   server: string;
   disabledByApp: boolean;
+  envProxies?: EnvProxyEntry[];
 }
 
 export interface CoreStatus {
