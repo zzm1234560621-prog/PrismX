@@ -109,6 +109,8 @@ const singboxPath = typeof bootstrap.singboxPath === 'string' && bootstrap.singb
 const configPath = typeof bootstrap.configPath === 'string' && bootstrap.configPath ? bootstrap.configPath : null;
 logPath = typeof bootstrap.logPath === 'string' && bootstrap.logPath ? bootstrap.logPath : null;
 statusFile = typeof bootstrap.statusFile === 'string' && bootstrap.statusFile ? bootstrap.statusFile : null;
+const macTunDns = typeof bootstrap.macTunDns === 'string' && bootstrap.macTunDns ? bootstrap.macTunDns.trim() : null;
+const macDnsBackupPath = typeof bootstrap.macDnsBackupPath === 'string' && bootstrap.macDnsBackupPath ? bootstrap.macDnsBackupPath : null;
 const parentPid = Number(bootstrap.parentPid);
 
 if (!token) {
@@ -133,6 +135,7 @@ let watchdogTimer = null;
 let server = null;
 let logStream = null;
 const suspendedForwarding = [];
+let savedMacDns = null;
 let cleanedUpTunState = false;
 let delayedDnsFlushTimer = null;
 
@@ -515,10 +518,173 @@ function restoreWindowsForwarding() {
   }
 }
 
+function macNetworksetupBin() {
+  return fs.existsSync('/usr/sbin/networksetup') ? '/usr/sbin/networksetup' : 'networksetup';
+}
+
+function listActiveMacNetworkServices() {
+  const bin = macNetworksetupBin();
+  let output = '';
+  try {
+    output = execFileSync(bin, ['-listallnetworkservices'], {
+      timeout: 5000,
+      encoding: 'utf8',
+    });
+  } catch (err) {
+    logLine(`[helper] failed to list macOS network services: ${err.message}`);
+    return [];
+  }
+
+  const enabledServices = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^an asterisk/i.test(line) || line.startsWith('*')) continue;
+    if (!enabledServices.includes(line)) enabledServices.push(line);
+  }
+
+  const active = [];
+  for (const service of enabledServices) {
+    try {
+      const info = execFileSync(bin, ['-getinfo', service], {
+        timeout: 4000,
+        encoding: 'utf8',
+      });
+      const ipMatch = info.match(/^IP address:\s*(\S+)/im);
+      if (ipMatch && ipMatch[1] && !/^none$/i.test(ipMatch[1])) {
+        active.push(service);
+      }
+    } catch {
+      // ignore unreachable/virtual service
+    }
+  }
+
+  if (active.length === 0 && enabledServices.includes('Wi-Fi')) {
+    active.push('Wi-Fi');
+  }
+  return active;
+}
+
+function readMacServiceDns(service) {
+  const bin = macNetworksetupBin();
+  try {
+    const out = execFileSync(bin, ['-getdnsservers', service], {
+      timeout: 4000,
+      encoding: 'utf8',
+    });
+    if (/there aren't any dns servers/i.test(out)) {
+      return ['Empty'];
+    }
+    const servers = out
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => Boolean(l) && !/there aren't any/i.test(l));
+    return servers.length > 0 ? servers : ['Empty'];
+  } catch {
+    return ['Empty'];
+  }
+}
+
+function readMacDnsBackupFile() {
+  if (!macDnsBackupPath || !fs.existsSync(macDnsBackupPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(macDnsBackupPath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // ignore corrupt backup
+  }
+  return null;
+}
+
+function setupMacTunDns() {
+  if (process.platform !== 'darwin' || !macTunDns) return;
+  const bin = macNetworksetupBin();
+
+  if (!savedMacDns) {
+    const existingBackup = readMacDnsBackupFile();
+    if (existingBackup) {
+      savedMacDns = existingBackup;
+    } else {
+      const services = listActiveMacNetworkServices();
+      if (services.length === 0) {
+        logLine('[helper] no active macOS network services found for TUN DNS setup');
+        return;
+      }
+      const nextSaved = {};
+      for (const service of services) {
+        const current = readMacServiceDns(service);
+        if (current.length === 1 && current[0] === macTunDns) {
+          nextSaved[service] = ['Empty'];
+        } else {
+          nextSaved[service] = current;
+        }
+      }
+      savedMacDns = nextSaved;
+      if (macDnsBackupPath) {
+        try {
+          fs.mkdirSync(path.dirname(path.resolve(macDnsBackupPath)), { recursive: true });
+          fs.writeFileSync(macDnsBackupPath, `${JSON.stringify(nextSaved, null, 2)}\n`, { mode: 0o644 });
+          ensureReadableMode(macDnsBackupPath);
+        } catch (err) {
+          logLine(`[helper] failed to persist macOS DNS backup: ${err.message}`);
+        }
+      }
+    }
+  }
+
+  for (const service of Object.keys(savedMacDns)) {
+    try {
+      execFileSync(bin, ['-setdnsservers', service, macTunDns], {
+        timeout: 4000,
+        stdio: 'ignore',
+      });
+      logLine(`[helper] set macOS DNS for "${service}" -> ${macTunDns}`);
+    } catch (err) {
+      logLine(`[helper] failed to set macOS DNS for "${service}": ${err.message}`);
+    }
+  }
+  flushSystemDnsCache();
+}
+
+function restoreMacTunDns() {
+  if (process.platform !== 'darwin' || !macTunDns) return;
+  const toRestore = savedMacDns || readMacDnsBackupFile();
+  savedMacDns = null;
+
+  if (toRestore && typeof toRestore === 'object') {
+    const bin = macNetworksetupBin();
+    for (const [service, servers] of Object.entries(toRestore)) {
+      const args = Array.isArray(servers) && servers.length > 0 && servers[0] !== 'Empty'
+        ? servers
+        : ['Empty'];
+      try {
+        execFileSync(bin, ['-setdnsservers', service, ...args], {
+          timeout: 4000,
+          stdio: 'ignore',
+        });
+        logLine(`[helper] restored macOS DNS for "${service}" -> ${args.join(', ')}`);
+      } catch (err) {
+        logLine(`[helper] failed to restore macOS DNS for "${service}": ${err.message}`);
+      }
+    }
+  }
+
+  if (macDnsBackupPath) {
+    try {
+      fs.rmSync(macDnsBackupPath, { force: true });
+    } catch {
+      // best-effort only
+    }
+  }
+  flushSystemDnsCacheSync();
+}
+
 function cleanupTunState() {
   if (cleanedUpTunState) return;
   cleanedUpTunState = true;
   restoreWindowsForwarding();
+  restoreMacTunDns();
   flushSystemDnsCacheSync();
 }
 
@@ -562,6 +728,9 @@ function spawnSingbox() {
       logLine(`[helper] sing-box pid ${record.proc.pid} exited (${detail})`);
       if (code !== 0 || signal) {
         lastError = `sing-box exited (${detail})`;
+      }
+      if (!reloading && !stopping && !exiting) {
+        restoreMacTunDns();
       }
     }
   });
@@ -703,7 +872,10 @@ async function handleReload(res) {
 
     suspendWindowsForwarding();
     const record = spawnSingbox();
-    if (record) lastError = null;
+    if (record) {
+      lastError = null;
+      if (isRunning()) setupMacTunDns();
+    }
     writeStatusFile();
 
     sendJson(res, 200, { ok: true, singboxPid: singboxPid() });
@@ -837,6 +1009,9 @@ function startWatchdog() {
 function start() {
   suspendWindowsForwarding();
   spawnSingbox();
+  if (isRunning()) {
+    setupMacTunDns();
+  }
 
   server.listen(0, '127.0.0.1', () => {
     const address = server.address();

@@ -229,6 +229,10 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **macOS Chrome/App TUN DNS Hijacking & APFS Firmlink Fix (v1.5.9)**:
+            - **macOS System DNS Binding & Auto-Restore**: Automatically points active macOS network services to \`172.19.0.2\` via \`networksetup\` when TUN starts (flushing \`mDNSResponder\`) so Chrome and external apps actually use TUN FakeIP instead of ISP DNS, backed up safely to \`mac-dns-backup.json\` and guaranteed to restore on stop, exit, or core crash.
+            - **Loop-Free Physical Upstream Resolver**: Captures pre-TUN IPv4 DNS from \`scutil --dns\` (fallback \`223.5.5.5\`) and emits \`type: "udp"\` for \`local-dns\` on macOS to avoid \`mDNSResponder\` DNS loops.
+            - **APFS Firmlink Matching**: Matches both \`/Applications/...\` and \`/System/Volumes/Data/Applications/...\` bundle paths so Google Chrome and its Helpers route cleanly.
           - **Bad Node Quarantine & Strict Reality/WireGuard Key Validation (v1.5.8)**:
             - **Strict Reality & WireGuard Validation**: Normalizes and validates Reality \`public_key\` (32-byte Base64URL) and WireGuard keys in \`proxyParser\`, routing corrupt nodes cleanly into subscription parse errors without rejecting valid sibling nodes.
             - **Automatic Per-Node Quarantine**: \`buildBrowserConfig\`, \`buildTunConfig\`, and \`SingboxManager.startBrowserCore()\` automatically filter/quarantine malformed outbounds/endpoints from saved state so a single broken subscription node never crashes \`sing-box check\` or blocks \`Test All\` (\`全部测速\`).

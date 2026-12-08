@@ -16,6 +16,7 @@ import type {
   TunSettings,
 } from '../../shared/types';
 import {
+  TUN_DNS_ADDRESS,
   buildBrowserConfig,
   buildTunConfig,
   computeCountryAutoPorts,
@@ -95,6 +96,24 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
+}
+
+export function parseMacScutilDirectDns(output: string): string | undefined {
+  if (!output) return undefined;
+  const lines = output.split(/\r?\n/);
+  for (const line of lines) {
+    const match = line.match(/nameserver\[\d+\]\s*:\s*([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/i);
+    if (!match) continue;
+    const ip = match[1].trim();
+    const parts = ip.split('.').map((p) => Number(p));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) continue;
+    if (ip === '0.0.0.0') continue;
+    if (ip.startsWith('127.')) continue;
+    if (ip.startsWith('172.19.0.')) continue;
+    if (ip.startsWith('198.18.') || ip.startsWith('198.19.')) continue;
+    return ip;
+  }
+  return undefined;
 }
 
 /**
@@ -531,6 +550,7 @@ export class SingboxManager {
   private browserClashApi: ClashApiEndpoint | null = null;
   private tunClashApi: ClashApiEndpoint | null = null;
   private suspendedForwarding: Array<{ index: number; alias: string; family: 'ipv4' | 'ipv6' }> = [];
+  private macDirectDnsServer?: string;
   private forwardingLoopWarned = false;
   private logTailTimer?: NodeJS.Timeout;
   private logTailOffset = 0;
@@ -850,6 +870,12 @@ export class SingboxManager {
     this.ensureSingbox();
     await this.stopTun();
 
+    if (process.platform === 'darwin') {
+      this.macDirectDnsServer = await this.detectMacUpstreamDns();
+    } else {
+      this.macDirectDnsServer = undefined;
+    }
+
     const clashApi = await this.allocateClashApiEndpoint();
     const config = buildTunConfig(
       nodes,
@@ -859,6 +885,7 @@ export class SingboxManager {
       {
         ...SingboxManager.clashApiOptions(clashApi),
         cacheFilePath: path.join(this.userDataDir, 'tun-cache.db'),
+        ...(this.macDirectDnsServer ? { directDnsServer: this.macDirectDnsServer } : {}),
       }
     );
     writeJsonAtomic(this.tunConfigPath, config);
@@ -901,6 +928,7 @@ export class SingboxManager {
       {
         ...SingboxManager.clashApiOptions(clashApi),
         cacheFilePath: path.join(this.userDataDir, 'tun-cache.db'),
+        ...(this.macDirectDnsServer ? { directDnsServer: this.macDirectDnsServer } : {}),
       }
     );
     writeFileAtomic(this.tunConfigPath, `${JSON.stringify(config, null, 2)}\n`);
@@ -956,6 +984,7 @@ export class SingboxManager {
     }
 
     this.helperAuth = undefined;
+    this.macDirectDnsServer = undefined;
     this.stopLogTail();
     this.status.tunRunning = false;
     this.status.tunElevated = false;
@@ -1180,6 +1209,17 @@ export class SingboxManager {
     }
   }
 
+  private async detectMacUpstreamDns(): Promise<string | undefined> {
+    if (process.platform !== 'darwin') return undefined;
+    const scutilBin = fs.existsSync('/usr/sbin/scutil') ? '/usr/sbin/scutil' : 'scutil';
+    try {
+      const { stdout } = await execFileAsync(scutilBin, ['--dns'], 4000);
+      return parseMacScutilDirectDns(stdout);
+    } catch {
+      return undefined;
+    }
+  }
+
   private async startElevatedTun(): Promise<void> {
     const helperPath = path.join(this.scriptsDir, 'tun-helper.cjs');
     if (!fs.existsSync(helperPath)) {
@@ -1196,6 +1236,12 @@ export class SingboxManager {
       configPath: this.tunConfigPath,
       logPath: this.tunLogPath,
       statusFile: this.statusFile,
+      ...(process.platform === 'darwin'
+        ? {
+            macTunDns: TUN_DNS_ADDRESS,
+            macDnsBackupPath: path.join(this.userDataDir, 'mac-dns-backup.json'),
+          }
+        : {}),
     };
 
     // Clear leftovers before the helper starts publishing.

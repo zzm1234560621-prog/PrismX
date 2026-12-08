@@ -35,6 +35,8 @@ export const TUN_INTERFACE_NAME = 'PrismXTUN';
 export const LINUX_TUN_INTERFACE_NAME = 'prismx0';
 export const TUN_GATEWAY_ADDRESS = '172.19.0.1/30';
 export const TUN_GATEWAY_ADDRESS_V6 = 'fdfe:dcba:9876::1/126';
+export const TUN_DNS_ADDRESS = '172.19.0.2';
+export const MAC_DEFAULT_DIRECT_DNS = '223.5.5.5';
 export const TUN_MTU = 9000;
 export const DEFAULT_TUN_STACK = 'gvisor' as const;
 export const URLTEST_GROUP_MAX_NODES = 6;
@@ -527,10 +529,13 @@ function buildRuleMatches(rule: AppRouteRule): EmittedRuleMatch[] {
   const matches: EmittedRuleMatch[] = [{ tier: 0, prefixLen: raw.length, match: { [rule.matchType]: pathValues } }];
   const dirInfo = extractDedicatedAppDirRegex(raw);
   if (dirInfo) {
+    const regexes = dirInfo.regex.startsWith('^/Applications/')
+      ? [dirInfo.regex, `^/System/Volumes/Data${dirInfo.regex.slice(1)}`]
+      : [dirInfo.regex];
     matches.push({
       tier: 1,
       prefixLen: dirInfo.prefixLen,
-      match: { process_path_regex: [dirInfo.regex] },
+      match: { process_path_regex: regexes },
     });
   }
   return matches;
@@ -685,7 +690,7 @@ export function buildTunConfig(
   rules: AppRouteRule[],
   tunSettings: TunSettings,
   targetPlatform: NodeJS.Platform = process.platform,
-  options?: { clashApi?: SingboxClashApiOptions; cacheFilePath?: string }
+  options?: { clashApi?: SingboxClashApiOptions; cacheFilePath?: string; directDnsServer?: string }
 ): SingboxConfig {
   const safeNodes = (Array.isArray(nodes) ? nodes : []).filter(
     (node) => validateOutboundNodeForSingbox(node) === null
@@ -845,7 +850,16 @@ export function buildTunConfig(
   });
 
   // --- dns -------------------------------------------------------------------
-  const dnsServers: DnsServerConfig[] = [{ tag: LOCAL_DNS_TAG, type: 'local' }];
+  const rawDirectDns = options?.directDnsServer?.trim() ?? '';
+  const isValidIpv4 =
+    /^(?:\d{1,3}\.){3}\d{1,3}$/.test(rawDirectDns) &&
+    rawDirectDns.split('.').every((octet) => Number(octet) >= 0 && Number(octet) <= 255);
+  const macDirectDns = isValidIpv4 ? rawDirectDns : MAC_DEFAULT_DIRECT_DNS;
+  const localDnsServer: DnsServerConfig =
+    targetPlatform === 'darwin'
+      ? { tag: LOCAL_DNS_TAG, type: 'udp', server: macDirectDns }
+      : { tag: LOCAL_DNS_TAG, type: 'local' };
+  const dnsServers: DnsServerConfig[] = [localDnsServer];
   for (const node of referenced) {
     dnsServers.push({
       tag: `dns-${node.id}`,

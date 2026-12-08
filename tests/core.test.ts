@@ -37,7 +37,7 @@ import { getNodeSecurityWarnings } from '../src/shared/nodeSecurity.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { lookupExitInfo, measureNodeDownloadSpeed } from '../src/main/core/nodeTester.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { CN_BYPASS_DOMAIN_SUFFIXES, COUNTRY_AUTO_PORT_START, FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, computeCountryAutoPorts, stringifySingboxConfig, validateOutboundNodeForSingbox } from '../src/main/core/configBuilder.ts';
+import { CN_BYPASS_DOMAIN_SUFFIXES, COUNTRY_AUTO_PORT_START, FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, MAC_DEFAULT_DIRECT_DNS, TUN_DNS_ADDRESS, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, computeCountryAutoPorts, stringifySingboxConfig, validateOutboundNodeForSingbox } from '../src/main/core/configBuilder.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { allocateLocalPort, decodeBase64Flexible, isValidRealityPublicKey, parseProxyInput } from '../src/main/parsers/proxyParser.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -59,7 +59,7 @@ import { allocateUniqueFilePath, sanitizeDownloadFilename } from '../src/shared/
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { formatShortcutLabel, matchShortcutInput } from '../src/shared/shortcuts.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { buildPosixShellLauncherScript, extractFailingOutboundFromSingboxError } from '../src/main/core/singboxManager.ts';
+import { buildPosixShellLauncherScript, extractFailingOutboundFromSingboxError, parseMacScutilDirectDns } from '../src/main/core/singboxManager.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { collectProcessEnvProxies } from '../src/main/core/systemProxy.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -2612,15 +2612,37 @@ describe('Cross-platform TUN rule ordering, macOS/Linux builders & process parse
       'darwin'
     );
     assert.equal(macCfg.inbounds[0].interface_name, undefined);
+    assert.deepEqual(macCfg.dns.servers[0], {
+      tag: LOCAL_DNS_TAG,
+      type: 'udp',
+      server: MAC_DEFAULT_DIRECT_DNS,
+    });
     assert.ok(
       macCfg.route.rules.some(
         (r) =>
           Array.isArray((r as Record<string, unknown>).process_path_regex) &&
-          ((r as Record<string, unknown>).process_path_regex as string[])[0] === '^/Applications/Telegram\\.app/'
+          ((r as Record<string, unknown>).process_path_regex as string[])[0] === '^/Applications/Telegram\\.app/' &&
+          ((r as Record<string, unknown>).process_path_regex as string[])[1] === '^/System/Volumes/Data/Applications/Telegram\\.app/'
       )
     );
     if (SINGBOX_AVAILABLE) {
       assertCheckOk(runSingboxCheck(macCfg, 'darwin-tun'), 'macOS TUN config');
+    }
+
+    const macCustomDnsCfg = buildTunConfig(
+      [nodeA],
+      [],
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false },
+      'darwin',
+      { directDnsServer: '192.168.1.1' }
+    );
+    assert.deepEqual(macCustomDnsCfg.dns.servers[0], {
+      tag: LOCAL_DNS_TAG,
+      type: 'udp',
+      server: '192.168.1.1',
+    });
+    if (SINGBOX_AVAILABLE) {
+      assertCheckOk(runSingboxCheck(macCustomDnsCfg, 'darwin-tun-custom-dns'), 'macOS TUN config with physical DNS');
     }
 
     const linuxCfg = buildTunConfig(
@@ -4501,5 +4523,29 @@ describe('Malformed Reality/WireGuard node quarantine & sing-box protection', ()
       ),
       null
     );
+  });
+
+  test('parseMacScutilDirectDns skips TUN/loopback/FakeIP resolvers and extracts physical IPv4 DNS', () => {
+    assert.equal(TUN_DNS_ADDRESS, '172.19.0.2');
+    const scutilSample = `
+DNS configuration
+
+resolver #1
+  nameserver[0] : 127.0.0.1
+  nameserver[1] : fe80::1%en0
+  nameserver[2] : 172.19.0.2
+  nameserver[3] : 198.18.0.1
+  nameserver[4] : 192.168.1.1
+  if_index : 6 (en0)
+`;
+    assert.equal(parseMacScutilDirectDns(scutilSample), '192.168.1.1');
+
+    const onlyTunAndLoopback = `
+resolver #1
+  nameserver[0] : 127.0.0.1
+  nameserver[1] : 172.19.0.2
+  nameserver[2] : 0.0.0.0
+`;
+    assert.equal(parseMacScutilDirectDns(onlyTunAndLoopback), undefined);
   });
 });
