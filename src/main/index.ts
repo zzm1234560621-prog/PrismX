@@ -5,7 +5,21 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, safeStorage, screen, session, shell } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  net,
+  safeStorage,
+  screen,
+  session,
+  shell,
+  Tray,
+} from 'electron';
 
 import { parseAndMergeAppRules, serializeAppRules } from '../shared/appRulesCodec';
 import { extractCountryCode, resolveTargetNode } from '../shared/countryGroups';
@@ -79,6 +93,12 @@ import { parseProxyInput } from './parsers/proxyParser';
 import { createDefaultAiSettings, StateStore } from './storage/store';
 import { applyAutoLaunchSetting, isLaunchedMinimized } from './system/autoLaunch';
 import { AppUpdater } from './system/appUpdater';
+import {
+  createTrayIconRgba,
+  decideCloseShortcutBehavior,
+  shouldHideLastWindowToBackground,
+  type WindowViewId,
+} from './system/backgroundMode';
 import { listRunningProcesses, scanInstalledApps } from './system/processScanner';
 
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
@@ -144,16 +164,7 @@ if (!hasSingleInstanceLock) {
   app.quit();
 } else if (!isSmokeTest && !capturePreviewDir) {
   app.on('second-instance', () => {
-    const existing = [...windows.values()].find((ctx) => !ctx.win.isDestroyed());
-    if (existing) {
-      if (existing.win.isMinimized()) existing.win.restore();
-      existing.win.show();
-      existing.win.focus();
-      return;
-    }
-    if (windows.size === 0 && app.isReady() && store) {
-      void createBrowserWindow({ initialTab: { url: 'about:home', nodeId: 'direct' } });
-    }
+    restoreOrCreateMainWindow();
   });
 }
 
@@ -233,6 +244,7 @@ interface WindowContext {
   id: number;
   win: BrowserWindow;
   tabManager: TabManager;
+  activeView: WindowViewId;
 }
 
 const windows = new Map<number, WindowContext>();
@@ -243,6 +255,9 @@ let extensionManager: ExtensionManager;
 let agentServer: AgentControlServer | null = null;
 let extensionPopupWin: BrowserWindow | null = null;
 let isShuttingDown = false;
+let isForceQuitting = false;
+let appTray: Tray | null = null;
+let hasLoggedBackgroundHide = false;
 let activeTestAbort: AbortController | null = null;
 let healthMonitor: CountryHealthMonitor | null = null;
 let startupHealthTimer: NodeJS.Timeout | null = null;
@@ -328,6 +343,9 @@ function sendToAllWindows(channel: string, payload: unknown): void {
 
 function broadcastState(): void {
   sendToAllWindows('events:stateUpdated', buildSnapshot());
+  if (appTray) {
+    refreshSystemTray();
+  }
 }
 
 function broadcastLog(entry: LogEntry): void {
@@ -417,6 +435,7 @@ function initAppUpdater(userDataDir: string): void {
       }
     },
     onQuitApp: () => {
+      isForceQuitting = true;
       app.quit();
     },
   });
@@ -2592,64 +2611,8 @@ function registerIpcHandlers(): void {
     return next;
   });
 
-  async function collectAdoptableProxyPorts(
-    sysProxyBefore?: SystemProxyStatus | null
-  ): Promise<number[]> {
-    const sysProxy = sysProxyBefore ?? (await getSystemProxyStatus().catch(() => null));
-    const ai = store.getAiSettings();
-    return extractLoopbackProxyPorts(
-      [sysProxy?.server, ...(sysProxy?.envProxies ?? []).map((entry) => entry.value)],
-      [ai.apiPort, ai.cdpPort]
-    );
-  }
-
-  ipcMain.handle('tun:start', async () => {
-    const sysProxyBefore = await getSystemProxyStatus().catch(() => null);
-    let pausedSystemProxy = false;
-    if (sysProxyBefore?.enabled) {
-      try {
-        await disableSystemProxy();
-        pausedSystemProxy = true;
-        appendAppLog(
-          'info',
-          `开启 TUN 前已自动暂停系统代理 (${sysProxyBefore.server || 'System Proxy'})，停止 TUN 后将自动恢复`
-        );
-      } catch (err) {
-        appendAppLog(
-          'warn',
-          `尝试暂停系统代理失败: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    }
-
-    const adoptCandidatePorts = await collectAdoptableProxyPorts(sysProxyBefore);
-    const settings = store.setTunSettings({ enabled: true });
-    try {
-      const status = await singbox.startTun(store.getNodes(), store.getAppRules(), settings, {
-        adoptCandidatePorts,
-      });
-      broadcastState();
-      if (healthMonitor) {
-        void healthMonitor.checkNow('tun-start').catch(() => {});
-      }
-      return status;
-    } catch (err) {
-      store.setTunSettings({ enabled: false });
-      if (pausedSystemProxy) {
-        await restoreSystemProxy().catch(() => {});
-      }
-      broadcastState();
-      throw err;
-    }
-  });
-
-  ipcMain.handle('tun:stop', async () => {
-    store.setTunSettings({ enabled: false });
-    const status = await singbox.stopTun();
-    await restoreSystemProxy().catch(() => {});
-    broadcastState();
-    return status;
-  });
+  ipcMain.handle('tun:start', () => startTunRouting());
+  ipcMain.handle('tun:stop', () => stopTunRouting());
 
   ipcMain.handle('tun:reload', async () => {
     const adoptCandidatePorts = await collectAdoptableProxyPorts();
@@ -2746,6 +2709,17 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle('window:setTheme', (event, theme: 'light' | 'dark') => {
     getWindowContext(event)?.tabManager.setThemeBackground(theme === 'dark' ? 'dark' : 'light');
+  });
+  ipcMain.handle('window:setActiveView', (event, view: string) => {
+    const ctx = getWindowContext(event);
+    if (!ctx) return;
+    if (view === 'browser' || view === 'ai' || view === 'routing' || view === 'settings') {
+      ctx.activeView = view;
+    }
+  });
+  ipcMain.handle('app:quit', () => {
+    isForceQuitting = true;
+    app.quit();
   });
 }
 
@@ -2989,6 +2963,178 @@ async function runSmokeTest(): Promise<void> {
   }
 }
 
+function createTrayNativeImage(): Electron.NativeImage {
+  if (process.platform === 'darwin') {
+    const rgba = createTrayIconRgba(32, true);
+    const img = nativeImage.createFromBitmap(rgba, { width: 32, height: 32, scaleFactor: 2 });
+    img.setTemplateImage(true);
+    return img;
+  }
+  const icoPath = resolveAppIconPath();
+  if (icoPath) {
+    const img = nativeImage.createFromPath(icoPath);
+    if (!img.isEmpty()) return img;
+  }
+  return nativeImage.createFromBitmap(createTrayIconRgba(32, false), { width: 32, height: 32 });
+}
+
+function restoreOrCreateMainWindow(targetView?: WindowViewId): void {
+  const existing = [...windows.values()].find((ctx) => !ctx.win.isDestroyed());
+  if (existing) {
+    if (existing.win.isMinimized()) existing.win.restore();
+    existing.win.show();
+    existing.win.focus();
+    if (existing.tabManager.getTabsState().tabs.length === 0) {
+      void existing.tabManager.createTab({ url: 'about:home', nodeId: 'direct' }).then((tab) => {
+        ensureTargetExitIpInBackground(tab.nodeId);
+      });
+    }
+    if (targetView === 'routing') {
+      safeSend(existing.win, 'events:shortcutAction', 'open-routing');
+    } else if (targetView === 'settings') {
+      safeSend(existing.win, 'events:shortcutAction', 'open-settings');
+    }
+    return;
+  }
+  if (app.isReady() && store) {
+    void createBrowserWindow({ initialTab: { url: 'about:home', nodeId: 'direct' } }).then((ctx) => {
+      if (targetView === 'routing') {
+        safeSend(ctx.win, 'events:shortcutAction', 'open-routing');
+      }
+    });
+  }
+}
+
+async function collectAdoptableProxyPorts(
+  sysProxyBefore?: SystemProxyStatus | null,
+): Promise<number[]> {
+  const sysProxy = sysProxyBefore ?? (await getSystemProxyStatus().catch(() => null));
+  const ai = store.getAiSettings();
+  return extractLoopbackProxyPorts(
+    [sysProxy?.server, ...(sysProxy?.envProxies ?? []).map((entry) => entry.value)],
+    [ai.apiPort, ai.cdpPort],
+  );
+}
+
+async function startTunRouting(): Promise<ReturnType<SingboxManager['getStatus']>> {
+  const sysProxyBefore = await getSystemProxyStatus().catch(() => null);
+  let pausedSystemProxy = false;
+  if (sysProxyBefore?.enabled) {
+    try {
+      await disableSystemProxy();
+      pausedSystemProxy = true;
+      appendAppLog(
+        'info',
+        `开启 TUN 前已自动暂停系统代理 (${sysProxyBefore.server || 'System Proxy'})，停止 TUN 后将自动恢复`,
+      );
+    } catch (err) {
+      appendAppLog(
+        'warn',
+        `尝试暂停系统代理失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  const adoptCandidatePorts = await collectAdoptableProxyPorts(sysProxyBefore);
+  const settings = store.setTunSettings({ enabled: true });
+  try {
+    const status = await singbox.startTun(store.getNodes(), store.getAppRules(), settings, {
+      adoptCandidatePorts,
+    });
+    broadcastState();
+    if (healthMonitor) {
+      void healthMonitor.checkNow('tun-start').catch(() => {});
+    }
+    return status;
+  } catch (err) {
+    store.setTunSettings({ enabled: false });
+    if (pausedSystemProxy) {
+      await restoreSystemProxy().catch(() => {});
+    }
+    broadcastState();
+    throw err;
+  }
+}
+
+async function stopTunRouting(): Promise<ReturnType<SingboxManager['getStatus']>> {
+  store.setTunSettings({ enabled: false });
+  const status = await singbox.stopTun();
+  await restoreSystemProxy().catch(() => {});
+  broadcastState();
+  return status;
+}
+
+async function toggleTunFromTray(): Promise<void> {
+  if (!singbox || !store) return;
+  try {
+    if (singbox.getStatus().tunRunning) {
+      await stopTunRouting();
+    } else {
+      await startTunRouting();
+    }
+  } catch (err) {
+    appendAppLog('error', `托盘切换 TUN 失败: ${err instanceof Error ? err.message : String(err)}`);
+    restoreOrCreateMainWindow('routing');
+  }
+}
+
+function refreshSystemTray(): void {
+  if (!appTray || isShuttingDown) return;
+  const tunRunning = Boolean(singbox?.getStatus().tunRunning);
+  const keepBg = store ? store.getBrowserSettings().keepRunningInBackground !== false : true;
+  appTray.setToolTip(tunRunning ? 'PrismX — 软件分流 (TUN) 后台运行中' : 'PrismX');
+
+  const menu = Menu.buildFromTemplate([
+    { label: `PrismX v${app.getVersion()}`, enabled: false },
+    {
+      label: tunRunning ? '● 软件分流 (TUN)：运行中' : '○ 软件分流 (TUN)：未启动',
+      enabled: false,
+    },
+    { type: 'separator' },
+    { label: '显示主窗口', click: () => restoreOrCreateMainWindow() },
+    { label: '打开软件分流', click: () => restoreOrCreateMainWindow('routing') },
+    {
+      label: tunRunning ? '停止软件分流 (TUN)' : '启动软件分流 (TUN)',
+      click: () => void toggleTunFromTray(),
+    },
+    { type: 'separator' },
+    {
+      label: '关闭窗口时保持后台运行',
+      type: 'checkbox',
+      checked: keepBg,
+      click: (item) => {
+        if (!store) return;
+        store.setBrowserSettings({ keepRunningInBackground: Boolean(item.checked) });
+        broadcastState();
+      },
+    },
+    { type: 'separator' },
+    {
+      label: '彻底退出 PrismX',
+      click: () => {
+        isForceQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  appTray.setContextMenu(menu);
+}
+
+function initSystemTray(): void {
+  if (isSmokeTest || capturePreviewDir || appTray) return;
+  try {
+    appTray = new Tray(createTrayNativeImage());
+    if (process.platform !== 'darwin') {
+      appTray.on('click', () => restoreOrCreateMainWindow());
+      appTray.on('double-click', () => restoreOrCreateMainWindow());
+    }
+    refreshSystemTray();
+  } catch (err) {
+    appendAppLog('warn', `创建系统托盘图标失败: ${err instanceof Error ? err.message : String(err)}`);
+    appTray = null;
+  }
+}
+
 function resolveAppIconPath(): string | undefined {
   const candidates = [
     path.join(process.resourcesPath || '', 'prismx.ico'),
@@ -3050,8 +3196,26 @@ function dispatchWindowShortcut(ctx: WindowContext | undefined, action: Shortcut
         }
       });
       return;
-    case 'close-tab':
+    case 'close-tab': {
+      const behavior = decideCloseShortcutBehavior({
+        action: 'close-tab',
+        activeView: ctx.activeView,
+        tabCount: state.tabs.length,
+      });
+      if (behavior === 'close-window') {
+        ctx.win.close();
+        return;
+      }
+      if (behavior === 'close-tab-and-window') {
+        if (activeId) ctx.tabManager.closeTab(activeId);
+        ctx.win.close();
+        return;
+      }
       if (activeId) closeTabInContext(ctx, activeId);
+      return;
+    }
+    case 'close-window':
+      ctx.win.close();
       return;
     case 'new-window':
       void createBrowserWindow({ initialTab: { url: 'about:home', nodeId: 'direct' } });
@@ -3179,6 +3343,7 @@ function setupApplicationMenu(): void {
         },
         { type: 'separator' },
         { label: 'Close Tab', accelerator: 'Cmd+W', click: () => dispatchActive('close-tab') },
+        { label: 'Close Window', accelerator: 'Shift+Cmd+W', click: () => dispatchActive('close-window') },
         { type: 'separator' },
         { label: 'Print...', accelerator: 'Cmd+P', click: () => dispatchActive('print-page') },
       ],
@@ -3385,7 +3550,7 @@ async function createBrowserWindow(options?: {
   });
 
   windowSeq += 1;
-  const ctx: WindowContext = { id: windowSeq, win, tabManager: tm };
+  const ctx: WindowContext = { id: windowSeq, win, tabManager: tm, activeView: 'browser' };
   const wcId = win.webContents.id;
   windows.set(wcId, ctx);
 
@@ -3394,6 +3559,33 @@ async function createBrowserWindow(options?: {
     if (!action) return;
     event.preventDefault();
     dispatchWindowShortcut(ctx, action);
+  });
+
+  win.on('close', (event) => {
+    const keepBg = store ? store.getBrowserSettings().keepRunningInBackground !== false : true;
+    const hideToTray = shouldHideLastWindowToBackground({
+      isForceQuitting,
+      isAutomatedRun: isSmokeTest || Boolean(capturePreviewDir),
+      openWindowCount: windows.size,
+      keepRunningInBackground: keepBg,
+      platform: process.platform,
+      hasTray: Boolean(appTray),
+    });
+    if (!hideToTray) return;
+
+    event.preventDefault();
+    if (process.platform === 'darwin' && win.isFullScreen()) {
+      win.once('leave-full-screen', () => {
+        if (!win.isDestroyed()) win.hide();
+      });
+      win.setFullScreen(false);
+    } else {
+      win.hide();
+    }
+    if (!hasLoggedBackgroundHide) {
+      hasLoggedBackgroundHide = true;
+      appendAppLog('info', '主窗口已隐藏到系统托盘 / 菜单栏继续后台运行（软件分流保持开启，可通过托盘或 Cmd+Q 彻底退出）');
+    }
   });
 
   win.on('closed', () => {
@@ -3484,6 +3676,7 @@ async function initApp(): Promise<void> {
   clashApiClient = new ClashApiClient();
   registerIpcHandlers();
   setupApplicationMenu();
+  initSystemTray();
   if (!isSmokeTest && !capturePreviewDir && store.getBrowserSettings().autoLaunch) {
     const res = applyAutoLaunchSetting(app, {
       enabled: true,
@@ -3718,11 +3911,18 @@ app
   });
 
 app.on('before-quit', (event) => {
+  isForceQuitting = true;
   if (isSmokeTest || isShuttingDown) return;
   isShuttingDown = true;
   event.preventDefault();
   void (async () => {
     try {
+      if (appTray) {
+        try {
+          appTray.destroy();
+        } catch {}
+        appTray = null;
+      }
       if (startupHealthTimer) {
         clearTimeout(startupHealthTimer);
         startupHealthTimer = null;
@@ -3755,13 +3955,19 @@ app.on('before-quit', (event) => {
 });
 
 app.on('window-all-closed', () => {
-  if (!isSmokeTest && process.platform !== 'darwin') {
-    app.quit();
+  if (isSmokeTest || isForceQuitting) {
+    if (!isSmokeTest && process.platform !== 'darwin') app.quit();
+    return;
   }
+  const keepBg = store ? store.getBrowserSettings().keepRunningInBackground !== false : false;
+  if (process.platform === 'darwin' || (keepBg && Boolean(appTray))) {
+    return;
+  }
+  app.quit();
 });
 
 app.on('activate', () => {
-  if (!isSmokeTest && !capturePreviewDir && windows.size === 0) {
-    void createBrowserWindow({ initialTab: { url: 'about:home', nodeId: 'direct' } });
+  if (!isSmokeTest && !capturePreviewDir) {
+    restoreOrCreateMainWindow();
   }
 });

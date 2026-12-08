@@ -812,6 +812,9 @@ export default function App() {
         case 'open-settings':
           setView('settings');
           return;
+        case 'open-routing':
+          setView('routing');
+          return;
       }
     });
   }, [
@@ -821,6 +824,11 @@ export default function App() {
     toggleBookmark,
     togglePanel,
   ]);
+
+  useEffect(() => {
+    if (!hasApi()) return;
+    void api.setWindowActiveView?.(view).catch(() => {});
+  }, [view]);
 
   const handleClearLogs = useCallback(async () => {
     await api.clearLogs();

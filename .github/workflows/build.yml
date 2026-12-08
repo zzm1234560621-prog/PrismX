@@ -229,6 +229,9 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **Background TUN Tray & Quick Window Close Shortcuts (v1.5.13)**:
+            - **Keep Software Routing Running in Background**: Closing the last window hides PrismX cleanly to the system tray (Windows/Linux) or menu bar icon (macOS) instead of killing the app, keeping per-app TUN routing active. Restore the window, jump straight to App Routing, toggle TUN, or quit completely from the tray menu (configurable via **Keep running in system tray** in Settings).
+            - **Window Close Keyboard Shortcuts**: Supports \`Cmd+W\` / \`Shift+Cmd+W\` (macOS) and \`Ctrl+W\` / \`Ctrl+Shift+W\` / \`Alt+F4\` (Windows/Linux) to close the window cleanly — pressing \`Cmd/Ctrl+W\` on non-browser views (App Routing / Settings / AI Hub) or on the last browser tab closes the window directly, while \`Shift+Cmd/Ctrl+W\` closes the entire window from any tab.
           - **Download Pause/Resume/Cancel & Built-in Auto-Updater (v1.5.12)**:
             - **Download Pause, Resume & Cancel**: Added Pause / Resume / Cancel controls, live download speed, and progress bar in the Downloads drawer for in-flight and resumable downloads.
             - **Cross-Platform Auto-Updater**: Checks GitHub Releases (both on startup/schedule and manually from **Settings → General & Core** or the \`...\` menu), downloads through the fastest healthy proxy node with direct fallback, verifies \`SHA256SUMS.txt\`, and relaunches automatically to apply Windows (\`Setup\` / Portable), macOS (\`DMG\` / \`ZIP\` + \`xattr -cr\`), or Linux (\`.tar.gz\`) updates.

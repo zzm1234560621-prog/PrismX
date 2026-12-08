@@ -535,6 +535,7 @@ export interface BrowserSettings {
   autoLaunchMinimized?: boolean;
   autoCheckUpdates?: boolean;
   autoDownloadUpdates?: boolean;
+  keepRunningInBackground?: boolean;
 }
 
 export interface AppStateSnapshot {
@@ -703,6 +704,8 @@ export interface ElectronAPI {
   windowIsMaximized: () => Promise<boolean>;
   windowIsFullscreen?: () => Promise<boolean>;
   setWindowTheme?: (theme: 'light' | 'dark') => Promise<void>;
+  setWindowActiveView?: (view: 'browser' | 'ai' | 'routing' | 'settings') => Promise<void>;
+  quitApp?: () => Promise<void>;
 
   // Subscriptions to Main push events
   onTabsUpdated: (cb: (payload: { tabs: BrowserTabState[]; activeTabId: string | null; splitTabId: string | null }) => void) => () => void;

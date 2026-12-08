@@ -64,6 +64,8 @@ import { isMacSystemAppBundle } from '../src/main/system/processScanner.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { AppUpdater, buildLinuxUpdateScript, buildMacUpdateScript, buildWindowsUpdateScript, compareSemver, parseSha256Sums, resolveMacAppBundlePath, selectReleaseAsset } from '../src/main/system/appUpdater.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
+import { createTrayIconRgba, decideCloseShortcutBehavior, shouldHideLastWindowToBackground } from '../src/main/system/backgroundMode.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildPosixShellLauncherScript, extractFailingOutboundFromSingboxError, parseMacScutilDirectDns } from '../src/main/core/singboxManager.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { collectProcessEnvProxies, extractLoopbackProxyPorts } from '../src/main/core/systemProxy.ts';
@@ -4933,6 +4935,120 @@ describe('Built-in cross-platform auto-updater & download controls (v1.5.12)', (
       const reloaded = new StateStore(storeDir).load();
       assert.equal(reloaded.browserSettings.autoCheckUpdates, false);
       assert.equal(reloaded.browserSettings.autoDownloadUpdates, true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Background TUN tray & window-close shortcuts (v1.5.13)', () => {
+  test('matches Shift+Cmd+W, Ctrl+Shift+W and Alt+F4 as close-window across platforms', () => {
+    assert.equal(matchShortcutInput({ type: 'keyDown', key: 'w', code: 'KeyW', meta: true, shift: true }, 'darwin'), 'close-window');
+    assert.equal(matchShortcutInput({ type: 'keyDown', key: 'w', code: 'KeyW', control: true, shift: true }, 'win32'), 'close-window');
+    assert.equal(matchShortcutInput({ type: 'keyDown', key: 'w', code: 'KeyW', control: true, shift: true }, 'linux'), 'close-window');
+    assert.equal(matchShortcutInput({ type: 'keyDown', key: 'F4', code: 'F4', alt: true }, 'win32'), 'close-window');
+    assert.equal(matchShortcutInput({ type: 'keyDown', key: 'F4', code: 'F4', alt: true }, 'darwin'), null);
+    assert.equal(formatShortcutLabel('close-window', 'darwin'), '⇧⌘W');
+    assert.equal(formatShortcutLabel('close-window', 'win32'), 'Ctrl+Shift+W');
+  });
+
+  test('decideCloseShortcutBehavior and shouldHideLastWindowToBackground handle last-tab, non-browser view & tray hiding', async () => {
+    assert.equal(
+      decideCloseShortcutBehavior({ action: 'close-window', activeView: 'browser', tabCount: 4 }),
+      'close-window',
+    );
+    assert.equal(
+      decideCloseShortcutBehavior({ action: 'close-tab', activeView: 'routing', tabCount: 3 }),
+      'close-window',
+    );
+    assert.equal(
+      decideCloseShortcutBehavior({ action: 'close-tab', activeView: 'settings', tabCount: 2 }),
+      'close-window',
+    );
+    assert.equal(
+      decideCloseShortcutBehavior({ action: 'close-tab', activeView: 'browser', tabCount: 1 }),
+      'close-tab-and-window',
+    );
+    assert.equal(
+      decideCloseShortcutBehavior({ action: 'close-tab', activeView: 'browser', tabCount: 3 }),
+      'close-tab',
+    );
+
+    assert.equal(
+      shouldHideLastWindowToBackground({
+        isForceQuitting: false,
+        isAutomatedRun: false,
+        openWindowCount: 1,
+        keepRunningInBackground: true,
+        platform: 'win32',
+        hasTray: true,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldHideLastWindowToBackground({
+        isForceQuitting: false,
+        isAutomatedRun: false,
+        openWindowCount: 1,
+        keepRunningInBackground: true,
+        platform: 'darwin',
+        hasTray: false,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldHideLastWindowToBackground({
+        isForceQuitting: true,
+        isAutomatedRun: false,
+        openWindowCount: 1,
+        keepRunningInBackground: true,
+        platform: 'win32',
+        hasTray: true,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldHideLastWindowToBackground({
+        isForceQuitting: false,
+        isAutomatedRun: false,
+        openWindowCount: 2,
+        keepRunningInBackground: true,
+        platform: 'win32',
+        hasTray: true,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldHideLastWindowToBackground({
+        isForceQuitting: false,
+        isAutomatedRun: false,
+        openWindowCount: 1,
+        keepRunningInBackground: false,
+        platform: 'darwin',
+        hasTray: true,
+      }),
+      false,
+    );
+
+    const mono = createTrayIconRgba(32, true);
+    const color = createTrayIconRgba(32, false);
+    assert.equal(mono.length, 32 * 32 * 4);
+    assert.equal(color.length, 32 * 32 * 4);
+    let nonZeroAlpha = 0;
+    for (let i = 3; i < mono.length; i += 4) {
+      if (mono[i] > 0) nonZeroAlpha += 1;
+    }
+    assert.ok(nonZeroAlpha > 50, 'tray icon glyph must have visible non-zero alpha pixels');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-bg-store-'));
+    try {
+      const { StateStore } = await import('../src/main/storage/store');
+      const st = new StateStore(tmpDir);
+      st.load();
+      assert.equal(st.getBrowserSettings().keepRunningInBackground, true);
+      st.setBrowserSettings({ ...st.getBrowserSettings(), keepRunningInBackground: false });
+      st.save();
+      assert.equal(new StateStore(tmpDir).load().browserSettings.keepRunningInBackground, false);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

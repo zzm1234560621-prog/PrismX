@@ -2,6 +2,7 @@ export type ShortcutAction =
   | 'new-tab'
   | 'reopen-closed-tab'
   | 'close-tab'
+  | 'close-window'
   | 'new-window'
   | 'new-incognito-tab'
   | 'detach-tab'
@@ -35,6 +36,7 @@ export type ShortcutAction =
   | 'print-page'
   | 'clear-browsing-data'
   | 'open-settings'
+  | 'open-routing'
   | 'show-browser-view';
 
 export interface ShortcutKeyInput {
@@ -130,11 +132,12 @@ export function matchShortcutInput(
     else if (matchKeyOrCode(input, 'KeyL', ['l'])) matched = 'toggle-downloads';
   }
 
-  // 4. Back / Forward / Alt+D
+  // 4. Back / Forward / Alt+D / Alt+F4
   if (!matched && !isMac && alt && !ctrl && !meta && !shift) {
     if (code === 'ArrowLeft' || k === 'arrowleft') matched = 'go-back';
     else if (code === 'ArrowRight' || k === 'arrowright') matched = 'go-forward';
     else if (matchKeyOrCode(input, 'KeyD', ['d'])) matched = 'focus-address';
+    else if (code === 'F4' || k === 'f4') matched = 'close-window';
   }
   if (!matched && isMac && meta && !ctrl && !alt && !shift) {
     if (code === 'BracketLeft' || k === '[') matched = 'go-back';
@@ -171,6 +174,7 @@ export function matchShortcutInput(
       else if (code === 'Digit9' || k === '9') matched = 'select-last-tab';
     } else {
       if (matchKeyOrCode(input, 'KeyT', ['t'])) matched = 'reopen-closed-tab';
+      else if (matchKeyOrCode(input, 'KeyW', ['w'])) matched = 'close-window';
       else if (matchKeyOrCode(input, 'KeyN', ['n'])) matched = 'new-incognito-tab';
       else if (matchKeyOrCode(input, 'KeyR', ['r'])) matched = 'hard-reload';
       else if (matchKeyOrCode(input, 'KeyO', ['o'])) matched = 'toggle-bookmarks';
@@ -196,6 +200,7 @@ const MAC_LABELS: Record<ShortcutAction, string> = {
   'new-tab': '⌘T',
   'reopen-closed-tab': '⇧⌘T',
   'close-tab': '⌘W',
+  'close-window': '⇧⌘W',
   'new-window': '⌘N',
   'new-incognito-tab': '⇧⌘N',
   'detach-tab': '⇧⌘M',
@@ -229,6 +234,7 @@ const MAC_LABELS: Record<ShortcutAction, string> = {
   'print-page': '⌘P',
   'clear-browsing-data': '⇧⌘⌫',
   'open-settings': '⌘,',
+  'open-routing': '',
   'show-browser-view': '',
 };
 
@@ -236,6 +242,7 @@ const WIN_LINUX_LABELS: Record<ShortcutAction, string> = {
   'new-tab': 'Ctrl+T',
   'reopen-closed-tab': 'Ctrl+Shift+T',
   'close-tab': 'Ctrl+W',
+  'close-window': 'Ctrl+Shift+W',
   'new-window': 'Ctrl+N',
   'new-incognito-tab': 'Ctrl+Shift+N',
   'detach-tab': 'Ctrl+Shift+M',
@@ -269,6 +276,7 @@ const WIN_LINUX_LABELS: Record<ShortcutAction, string> = {
   'print-page': 'Ctrl+P',
   'clear-browsing-data': 'Ctrl+Shift+Del',
   'open-settings': 'Ctrl+,',
+  'open-routing': '',
   'show-browser-view': '',
 };
 

@@ -191,6 +191,9 @@ const api: ElectronAPI = {
   windowIsMaximized: () => ipcRenderer.invoke('window:isMaximized'),
   windowIsFullscreen: () => ipcRenderer.invoke('window:isFullscreen'),
   setWindowTheme: (theme: 'light' | 'dark') => ipcRenderer.invoke('window:setTheme', theme),
+  setWindowActiveView: (view: 'browser' | 'ai' | 'routing' | 'settings') =>
+    ipcRenderer.invoke('window:setActiveView', view),
+  quitApp: () => ipcRenderer.invoke('app:quit'),
 
   // Push events
   onTabsUpdated: (

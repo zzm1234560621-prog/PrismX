@@ -149,6 +149,7 @@ export function createDefaultBrowserSettings(): BrowserSettings {
     autoLaunchMinimized: false,
     autoCheckUpdates: true,
     autoDownloadUpdates: false,
+    keepRunningInBackground: true,
   };
 }
 
@@ -341,6 +342,10 @@ function sanitizeBrowserSettings(value: unknown): BrowserSettings {
     typeof value['autoDownloadUpdates'] === 'boolean'
       ? value['autoDownloadUpdates']
       : defaults.autoDownloadUpdates;
+  const keepRunningInBackground =
+    typeof value['keepRunningInBackground'] === 'boolean'
+      ? value['keepRunningInBackground']
+      : defaults.keepRunningInBackground;
   return {
     searchEngine,
     customSearchUrl,
@@ -354,6 +359,7 @@ function sanitizeBrowserSettings(value: unknown): BrowserSettings {
     autoLaunchMinimized,
     autoCheckUpdates,
     autoDownloadUpdates,
+    keepRunningInBackground,
   };
 }
 

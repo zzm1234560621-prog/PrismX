@@ -59,6 +59,7 @@ import {
   PauseIcon,
   PlayIcon,
   PlusIcon,
+  PowerIcon,
   PrinterIcon,
   PuzzleIcon,
   ReloadIcon,
@@ -1743,8 +1744,25 @@ export default function BrowserWorkspace({
                   >
                     <span className="edge-menu-left">
                       <CloseIcon size={15} />
-                      <span>{t('关闭 PrismX 棱镜工作台', 'Close PrismX Workbench')}</span>
+                      <span>
+                        {browserSettings?.keepRunningInBackground !== false
+                          ? t('关闭窗口（保持后台运行）', 'Close Window (Keep in Background)')
+                          : t('关闭 PrismX 棱镜工作台', 'Close PrismX Workbench')}
+                      </span>
                     </span>
+                    <span className="edge-menu-kbd">{formatShortcutLabel('close-window', hostPlatform)}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="edge-menu-item"
+                    onClick={() => void (api.quitApp?.() ?? api.windowClose())}
+                  >
+                    <span className="edge-menu-left">
+                      <PowerIcon size={15} />
+                      <span>{t('彻底退出 PrismX', 'Quit PrismX Completely')}</span>
+                    </span>
+                    <span className="edge-menu-kbd">{hostPlatform === 'darwin' ? '⌘Q' : ''}</span>
                   </button>
                 </div>
               </div>

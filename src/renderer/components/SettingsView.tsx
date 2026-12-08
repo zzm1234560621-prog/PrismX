@@ -428,6 +428,40 @@ export default function SettingsView({
                 {autoLaunchError}
               </div>
             ) : null}
+            <div style={{ marginTop: 10 }}>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  checked={browserSettings?.keepRunningInBackground !== false}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    void api
+                      .updateBrowserSettings({ keepRunningInBackground: enabled })
+                      .then(onRefresh)
+                      .then(() =>
+                        ui.notify(
+                          enabled
+                            ? t('已开启：关闭窗口时保持在托盘/菜单栏后台运行软件分流', 'Background tray mode enabled')
+                            : t('已关闭：关闭最后一个窗口时将直接退出 PrismX', 'Background tray mode disabled'),
+                          'info',
+                        ),
+                      );
+                  }}
+                />
+                <span>
+                  {t(
+                    '关闭窗口时保持后台运行（常驻系统托盘 / macOS 菜单栏，不中断软件分流 TUN）',
+                    'Keep running in system tray / menu bar when window is closed (keeps TUN routing active)',
+                  )}
+                </span>
+              </label>
+              <p className="card-sub" style={{ marginTop: 4, paddingLeft: 22 }}>
+                {t(
+                  '快捷键：macOS 用 ⌘W（单标签或分流/设置页）或 ⇧⌘W 关闭窗口到后台，⌘Q 彻底退出；Windows/Linux 用 Ctrl+W / Ctrl+Shift+W / Alt+F4 关闭窗口到后台，右键托盘彻底退出。',
+                  'Shortcuts: on macOS press ⌘W (on last tab or non-browser views) or ⇧⌘W to close the window to menu bar and ⌘Q to quit; on Windows/Linux use Ctrl+W / Ctrl+Shift+W / Alt+F4 and quit from tray menu.',
+                )}
+              </p>
+            </div>
           </section>
 
           <section className="card">
