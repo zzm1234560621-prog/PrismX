@@ -34,6 +34,7 @@ import type {
   SkillRunTargetResult,
   Subscription,
   SubscriptionRefreshNotice,
+  SystemProxyStatus,
   TunSettings,
   ViewportBounds,
 } from '../shared/types';
@@ -67,7 +68,9 @@ import {
   computeSubscriptionNodeDiff,
 } from './core/subscriptionRefresher';
 import {
+  clearProxyEnvVars,
   disableSystemProxy,
+  extractLoopbackProxyPorts,
   getSystemProxyStatus,
   restoreSystemProxy,
 } from './core/systemProxy';
@@ -2467,6 +2470,17 @@ function registerIpcHandlers(): void {
     return next;
   });
 
+  async function collectAdoptableProxyPorts(
+    sysProxyBefore?: SystemProxyStatus | null
+  ): Promise<number[]> {
+    const sysProxy = sysProxyBefore ?? (await getSystemProxyStatus().catch(() => null));
+    const ai = store.getAiSettings();
+    return extractLoopbackProxyPorts(
+      [sysProxy?.server, ...(sysProxy?.envProxies ?? []).map((entry) => entry.value)],
+      [ai.apiPort, ai.cdpPort]
+    );
+  }
+
   ipcMain.handle('tun:start', async () => {
     const sysProxyBefore = await getSystemProxyStatus().catch(() => null);
     let pausedSystemProxy = false;
@@ -2486,9 +2500,12 @@ function registerIpcHandlers(): void {
       }
     }
 
+    const adoptCandidatePorts = await collectAdoptableProxyPorts(sysProxyBefore);
     const settings = store.setTunSettings({ enabled: true });
     try {
-      const status = await singbox.startTun(store.getNodes(), store.getAppRules(), settings);
+      const status = await singbox.startTun(store.getNodes(), store.getAppRules(), settings, {
+        adoptCandidatePorts,
+      });
       broadcastState();
       if (healthMonitor) {
         void healthMonitor.checkNow('tun-start').catch(() => {});
@@ -2513,10 +2530,12 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('tun:reload', async () => {
+    const adoptCandidatePorts = await collectAdoptableProxyPorts();
     const status = await singbox.reloadTun(
       store.getNodes(),
       store.getAppRules(),
-      store.getTunSettings()
+      store.getTunSettings(),
+      { adoptCandidatePorts }
     );
     broadcastState();
     return status;
@@ -2525,6 +2544,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('systemProxy:status', () => getSystemProxyStatus());
   ipcMain.handle('systemProxy:disable', () => disableSystemProxy());
   ipcMain.handle('systemProxy:restore', () => restoreSystemProxy());
+  ipcMain.handle('systemProxy:clearEnv', () => clearProxyEnvVars());
   ipcMain.handle('browser:updateSettings', async (_event, patch: Partial<BrowserSettings>) => {
     const prevAutoLaunch = Boolean(store.getBrowserSettings().autoLaunch);
     const next = store.setBrowserSettings(patch);

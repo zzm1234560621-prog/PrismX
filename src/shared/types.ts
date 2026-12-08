@@ -369,6 +369,7 @@ export interface CoreStatus {
   tunElevated: boolean;
   tunError?: string;
   isProcessAdmin: boolean;
+  adoptedProxyPorts?: number[];
 }
 
 export interface ClashApiEndpoint {
@@ -642,6 +643,7 @@ export interface ElectronAPI {
   getSystemProxyStatus: () => Promise<SystemProxyStatus>;
   disableSystemProxy: () => Promise<SystemProxyStatus>;
   restoreSystemProxy: () => Promise<SystemProxyStatus>;
+  clearProxyEnvVars: () => Promise<SystemProxyStatus>;
   getTrafficSnapshot: () => Promise<TrafficSnapshot>;
   closeTrafficConnection: (source: 'browser' | 'tun', connId?: string) => Promise<void>;
 

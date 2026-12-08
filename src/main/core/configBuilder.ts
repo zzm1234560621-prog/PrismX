@@ -690,7 +690,12 @@ export function buildTunConfig(
   rules: AppRouteRule[],
   tunSettings: TunSettings,
   targetPlatform: NodeJS.Platform = process.platform,
-  options?: { clashApi?: SingboxClashApiOptions; cacheFilePath?: string; directDnsServer?: string }
+  options?: {
+    clashApi?: SingboxClashApiOptions;
+    cacheFilePath?: string;
+    directDnsServer?: string;
+    adoptProxyPorts?: number[];
+  }
 ): SingboxConfig {
   const safeNodes = (Array.isArray(nodes) ? nodes : []).filter(
     (node) => validateOutboundNodeForSingbox(node) === null
@@ -804,6 +809,18 @@ export function buildTunConfig(
       stack,
     },
   ];
+  const seenAdoptPorts = new Set<number>();
+  for (const rawPort of options?.adoptProxyPorts ?? []) {
+    const port = Number(rawPort);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535 || seenAdoptPorts.has(port)) continue;
+    seenAdoptPorts.add(port);
+    inbounds.push({
+      type: 'mixed',
+      tag: `in-adopt-${port}`,
+      listen: '127.0.0.1',
+      listen_port: port,
+    });
+  }
 
   // --- endpoints & outbounds -------------------------------------------------
   const { endpoints, outbounds } = splitEndpointsAndOutbounds(referenced);

@@ -579,3 +579,92 @@ export async function restoreSystemProxy(): Promise<SystemProxyStatus> {
   }
   return getSystemProxyStatus();
 }
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+/**
+ * Extract deduplicated local loopback proxy ports (`1024..65535`, capped at 4)
+ * from URLs, `host:port` pairs, or Windows multi-scheme `http=...;https=...` strings.
+ */
+export function extractLoopbackProxyPorts(
+  values: Array<string | undefined | null>,
+  excludePorts?: Iterable<number>,
+): number[] {
+  const excluded = new Set<number>();
+  if (excludePorts) {
+    for (const p of excludePorts) {
+      if (Number.isInteger(p)) excluded.add(p);
+    }
+  }
+
+  const found: number[] = [];
+  const seen = new Set<number>();
+
+  for (const rawValue of values) {
+    if (typeof rawValue !== 'string') continue;
+    for (const segment of rawValue.split(/[;,\s]+/)) {
+      let token = segment.trim();
+      if (!token) continue;
+      // Strip optional scheme= prefix used by WinINet ProxyServer (e.g. "http=127.0.0.1:10808")
+      if (/^[a-zA-Z0-9_-]+=/.test(token)) {
+        token = token.slice(token.indexOf('=') + 1).trim();
+      }
+      if (!token) continue;
+
+      let host = '';
+      let portStr = '';
+      try {
+        const candidate = token.includes('://') ? token : `http://${token}`;
+        const parsed = new URL(candidate);
+        host = parsed.hostname.toLowerCase();
+        portStr = parsed.port;
+      } catch {
+        const match = token.match(/^(\[::1\]|127\.0\.0\.1|localhost|::1):(\d{1,5})(?:\/.*)?$/i);
+        if (!match) continue;
+        host = match[1].toLowerCase();
+        portStr = match[2];
+      }
+
+      if (!LOOPBACK_HOSTS.has(host) || !portStr) continue;
+      const port = Number.parseInt(portStr, 10);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) continue;
+      if (excluded.has(port) || seen.has(port)) continue;
+      seen.add(port);
+      found.push(port);
+      if (found.length >= 4) return found;
+    }
+  }
+
+  return found;
+}
+
+/**
+ * Clear conflicting proxy environment variables across the current process and,
+ * on Windows, User (`HKCU`) and Machine (`HKLM`, elevating via UAC only if needed) scopes.
+ */
+export async function clearProxyEnvVars(): Promise<SystemProxyStatus> {
+  for (const key of PROXY_ENV_KEYS) {
+    delete process.env[key];
+  }
+
+  if (process.platform === 'win32') {
+    const keysLiteral = REG_PROXY_ENV_KEYS.map(psSingleQuote).join(',');
+    await runPowerShell(
+      `foreach ($k in @(${keysLiteral})) { if ([Environment]::GetEnvironmentVariable($k, 'User')) { [Environment]::SetEnvironmentVariable($k, $null, 'User') } }`,
+    );
+
+    const remaining = await readWindowsEnvProxies();
+    const machineKeys = [...new Set(remaining.filter((e) => e.scope === 'machine').map((e) => e.name))];
+    if (machineKeys.length > 0) {
+      const mLiteral = machineKeys.map(psSingleQuote).join(',');
+      const inner = `foreach ($k in @(${mLiteral})) { [Environment]::SetEnvironmentVariable($k, $null, 'Machine') }`;
+      const encoded = Buffer.from(inner, 'utf16le').toString('base64');
+      await runPowerShell(
+        `Start-Process powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','${encoded}' -Verb RunAs -Wait -WindowStyle Hidden`,
+        60000,
+      );
+    }
+  }
+
+  return getSystemProxyStatus();
+}

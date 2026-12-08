@@ -464,6 +464,27 @@ function isPortOpen(port: number, timeoutMs = 400): Promise<boolean> {
   });
 }
 
+/** Check whether a loopback port is completely free and bindable before adopting it in TUN. */
+function canBindLoopbackPort(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const server = net.createServer();
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    server.once('error', () => finish(false));
+    try {
+      server.listen({ host: '127.0.0.1', port, exclusive: true }, () => {
+        server.close(() => finish(true));
+      });
+    } catch {
+      finish(false);
+    }
+  });
+}
+
 /** Terminate a child process, escalating to taskkill on Windows. */
 async function terminateChild(child: ChildProcess, timeoutMs = 4000): Promise<void> {
   if (child.exitCode !== null || child.signalCode) return;
@@ -551,6 +572,7 @@ export class SingboxManager {
   private tunClashApi: ClashApiEndpoint | null = null;
   private suspendedForwarding: Array<{ index: number; alias: string; family: 'ipv4' | 'ipv6' }> = [];
   private macDirectDnsServer?: string;
+  private adoptedProxyPorts: number[] = [];
   private forwardingLoopWarned = false;
   private logTailTimer?: NodeJS.Timeout;
   private logTailOffset = 0;
@@ -582,6 +604,7 @@ export class SingboxManager {
       tunRunning: false,
       tunElevated: false,
       isProcessAdmin: false,
+      adoptedProxyPorts: [],
     };
   }
 
@@ -590,7 +613,10 @@ export class SingboxManager {
   // ---------------------------------------------------------------------------
 
   getStatus(): CoreStatus {
-    return { ...this.status };
+    return {
+      ...this.status,
+      adoptedProxyPorts: [...this.adoptedProxyPorts],
+    };
   }
 
   getLogs(): LogEntry[] {
@@ -866,7 +892,48 @@ export class SingboxManager {
   // TUN core
   // ---------------------------------------------------------------------------
 
-  async startTun(nodes: ProxyNode[], rules: AppRouteRule[], tunSettings: TunSettings): Promise<CoreStatus> {
+  private async resolveAdoptProxyPorts(
+    nodes: ProxyNode[],
+    candidates: number[],
+    alreadyAdopted: number[]
+  ): Promise<number[]> {
+    const safeNodes = Array.isArray(nodes) ? nodes : [];
+    const ownPorts = new Set<number>([
+      ...safeNodes.map((n) => n.localPort),
+      ...computeCountryAutoPorts(safeNodes).values(),
+    ]);
+    const adopted: number[] = [];
+    const seen = new Set<number>();
+
+    for (const raw of alreadyAdopted) {
+      const port = Number(raw);
+      if (Number.isInteger(port) && port >= 1024 && port <= 65535 && !ownPorts.has(port) && !seen.has(port)) {
+        seen.add(port);
+        adopted.push(port);
+      }
+    }
+
+    for (const raw of candidates) {
+      if (adopted.length >= 4) break;
+      const port = Number(raw);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535 || ownPorts.has(port) || seen.has(port)) {
+        continue;
+      }
+      if (await canBindLoopbackPort(port)) {
+        seen.add(port);
+        adopted.push(port);
+      }
+    }
+
+    return adopted;
+  }
+
+  async startTun(
+    nodes: ProxyNode[],
+    rules: AppRouteRule[],
+    tunSettings: TunSettings,
+    options?: { adoptCandidatePorts?: number[] }
+  ): Promise<CoreStatus> {
     this.ensureSingbox();
     await this.stopTun();
 
@@ -875,6 +942,14 @@ export class SingboxManager {
     } else {
       this.macDirectDnsServer = undefined;
     }
+
+    const adoptPorts = await this.resolveAdoptProxyPorts(
+      nodes,
+      options?.adoptCandidatePorts ?? [],
+      []
+    );
+    this.adoptedProxyPorts = adoptPorts;
+    this.status.adoptedProxyPorts = [...adoptPorts];
 
     const clashApi = await this.allocateClashApiEndpoint();
     const config = buildTunConfig(
@@ -886,6 +961,7 @@ export class SingboxManager {
         ...SingboxManager.clashApiOptions(clashApi),
         cacheFilePath: path.join(this.userDataDir, 'tun-cache.db'),
         ...(this.macDirectDnsServer ? { directDnsServer: this.macDirectDnsServer } : {}),
+        ...(adoptPorts.length > 0 ? { adoptProxyPorts: adoptPorts } : {}),
       }
     );
     writeJsonAtomic(this.tunConfigPath, config);
@@ -893,6 +969,8 @@ export class SingboxManager {
       await this.validateConfig(this.tunConfigPath);
     } catch (error) {
       this.tunClashApi = null;
+      this.adoptedProxyPorts = [];
+      this.status.adoptedProxyPorts = [];
       throw error;
     }
 
@@ -910,16 +988,43 @@ export class SingboxManager {
       }
     } catch (error) {
       this.tunClashApi = null;
+      this.adoptedProxyPorts = [];
+      this.status.adoptedProxyPorts = [];
       throw error;
     }
 
+    for (const port of adoptPorts) {
+      this.appendLog(
+        'tun-core',
+        'info',
+        `已自动接管空闲代理端口 127.0.0.1:${port}，走该端口的软件（如 Antigravity）将自动按进程分流转发`
+      );
+    }
     this.appendLog('tun-core', 'info', 'TUN 内核已启动');
     this.emitStatus();
     return this.getStatus();
   }
 
-  async reloadTun(nodes: ProxyNode[], rules: AppRouteRule[], tunSettings: TunSettings): Promise<CoreStatus> {
+  async reloadTun(
+    nodes: ProxyNode[],
+    rules: AppRouteRule[],
+    tunSettings: TunSettings,
+    options?: { adoptCandidatePorts?: number[] }
+  ): Promise<CoreStatus> {
     const clashApi = this.tunClashApi ?? (await this.allocateClashApiEndpoint());
+    const adoptPorts =
+      this.tunMode === 'none'
+        ? []
+        : await this.resolveAdoptProxyPorts(
+            nodes,
+            options?.adoptCandidatePorts ?? [],
+            this.adoptedProxyPorts
+          );
+    if (this.tunMode !== 'none') {
+      this.adoptedProxyPorts = adoptPorts;
+      this.status.adoptedProxyPorts = [...adoptPorts];
+    }
+
     const config = buildTunConfig(
       nodes,
       rules,
@@ -929,6 +1034,7 @@ export class SingboxManager {
         ...SingboxManager.clashApiOptions(clashApi),
         cacheFilePath: path.join(this.userDataDir, 'tun-cache.db'),
         ...(this.macDirectDnsServer ? { directDnsServer: this.macDirectDnsServer } : {}),
+        ...(adoptPorts.length > 0 ? { adoptProxyPorts: adoptPorts } : {}),
       }
     );
     writeFileAtomic(this.tunConfigPath, `${JSON.stringify(config, null, 2)}\n`);
@@ -953,8 +1059,9 @@ export class SingboxManager {
     }
 
     // Direct mode: sing-box has no hot reload, restart the child process.
+    const savedCandidates = [...adoptPorts];
     await this.stopTun();
-    return this.startTun(nodes, rules, tunSettings);
+    return this.startTun(nodes, rules, tunSettings, { adoptCandidatePorts: savedCandidates });
   }
 
   async stopTun(): Promise<CoreStatus> {
@@ -985,6 +1092,8 @@ export class SingboxManager {
 
     this.helperAuth = undefined;
     this.macDirectDnsServer = undefined;
+    this.adoptedProxyPorts = [];
+    this.status.adoptedProxyPorts = [];
     this.stopLogTail();
     this.status.tunRunning = false;
     this.status.tunElevated = false;

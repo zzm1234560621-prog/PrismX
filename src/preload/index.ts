@@ -166,6 +166,7 @@ const api: ElectronAPI = {
   getSystemProxyStatus: () => ipcRenderer.invoke('systemProxy:status'),
   disableSystemProxy: () => ipcRenderer.invoke('systemProxy:disable'),
   restoreSystemProxy: () => ipcRenderer.invoke('systemProxy:restore'),
+  clearProxyEnvVars: () => ipcRenderer.invoke('systemProxy:clearEnv'),
 
   // Window controls
   createNewWindow: (options?: { url?: string; nodeId?: string; incognito?: boolean }) =>

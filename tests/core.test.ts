@@ -61,7 +61,7 @@ import { formatShortcutLabel, matchShortcutInput } from '../src/shared/shortcuts
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildPosixShellLauncherScript, extractFailingOutboundFromSingboxError, parseMacScutilDirectDns } from '../src/main/core/singboxManager.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { collectProcessEnvProxies } from '../src/main/core/systemProxy.ts';
+import { collectProcessEnvProxies, extractLoopbackProxyPorts } from '../src/main/core/systemProxy.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import type { AppRouteRule, ProxyNode, ProxyProtocol, TunSettings } from '../src/shared/types.ts';
 
@@ -4547,5 +4547,50 @@ resolver #1
   nameserver[2] : 0.0.0.0
 `;
     assert.equal(parseMacScutilDirectDns(onlyTunAndLoopback), undefined);
+  });
+
+  test('extractLoopbackProxyPorts parses loopback proxies across formats and buildTunConfig adopts them', () => {
+    assert.deepEqual(
+      extractLoopbackProxyPorts(
+        [
+          'http://127.0.0.1:10808',
+          'socks5://localhost:7890',
+          'http=127.0.0.1:10808;https=127.0.0.1:10808;socks=127.0.0.1:10809',
+          '[::1]:10810',
+          'http://192.168.1.5:8080',
+          'proxy.corp.com:3128',
+          'http://127.0.0.1:19222',
+        ],
+        [19222, 9222]
+      ),
+      [10808, 7890, 10809, 10810]
+    );
+
+    const [nodeA] = parseClean(vlessRealityUri());
+    const adoptedTunCfg = buildTunConfig(
+      [nodeA],
+      [
+        {
+          id: 'rule_agy',
+          enabled: true,
+          label: 'Antigravity',
+          matchType: 'process_name',
+          matchValue: 'Antigravity.exe',
+          targetNodeId: nodeA.id,
+        },
+      ],
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, ipv4OnlyDns: true },
+      'win32',
+      { adoptProxyPorts: [10808] }
+    );
+
+    assert.ok(
+      adoptedTunCfg.inbounds.some(
+        (i) => i.type === 'mixed' && i.tag === 'in-adopt-10808' && i.listen === '127.0.0.1' && i.listen_port === 10808
+      )
+    );
+    if (SINGBOX_AVAILABLE) {
+      assertCheckOk(runSingboxCheck(adoptedTunCfg, 'tun-adopt-10808'), 'TUN config with adopted 127.0.0.1:10808 inbound');
+    }
   });
 });

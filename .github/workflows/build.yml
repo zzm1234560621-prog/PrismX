@@ -229,6 +229,9 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **Auto-Adopt Dead Loopback Proxy Ports & One-Click Env Clear (v1.5.10)**:
+            - **Automatic Dead Proxy Port Takeover**: When TUN starts, automatically detects free loopback ports from system proxy / \`HTTP_PROXY\`/\`HTTPS_PROXY\`/\`ALL_PROXY\`/\`AGY_PROXY_URL\` (e.g. \`127.0.0.1:10808\` left behind after closing \`v2rayN\`) and adopts them as per-app-routed \`mixed\` inbounds inside \`tun-config.json\`, so running apps like \`Antigravity\` never fail with \`actively refused\` and route per process without needing a restart.
+            - **One-Click Proxy Env Cleanup**: Adds a **Clear Env Vars** (\`一键清除环境变量\`) button on Windows to remove conflicting User & Machine proxy environment variables automatically.
           - **macOS Chrome/App TUN DNS Hijacking & APFS Firmlink Fix (v1.5.9)**:
             - **macOS System DNS Binding & Auto-Restore**: Automatically points active macOS network services to \`172.19.0.2\` via \`networksetup\` when TUN starts (flushing \`mDNSResponder\`) so Chrome and external apps actually use TUN FakeIP instead of ISP DNS, backed up safely to \`mac-dns-backup.json\` and guaranteed to restore on stop, exit, or core crash.
             - **Loop-Free Physical Upstream Resolver**: Captures pre-TUN IPv4 DNS from \`scutil --dns\` (fallback \`223.5.5.5\`) and emits \`type: "udp"\` for \`local-dns\` on macOS to avoid \`mDNSResponder\` DNS loops.

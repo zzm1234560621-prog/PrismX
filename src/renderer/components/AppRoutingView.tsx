@@ -93,6 +93,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
   // Windows system proxy conflict detection
   const [sysProxy, setSysProxy] = useState<SystemProxyStatus | null>(null);
   const [proxyBusy, setProxyBusy] = useState(false);
+  const [envBusy, setEnvBusy] = useState(false);
 
   // In-page node & rule speed testing
   const [testingAll, setTestingAll] = useState(false);
@@ -535,6 +536,40 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
           ),
       'success',
     );
+  };
+
+  const handleClearProxyEnvVars = async () => {
+    if (envBusy) return;
+    setEnvBusy(true);
+    try {
+      const next = await api.clearProxyEnvVars();
+      setSysProxy(next);
+      const remaining = next.envProxies ?? [];
+      if (remaining.length === 0) {
+        ui.notify(
+          t(
+            '已清除代理环境变量。请重启 Antigravity / 终端等受影响软件（新开软件将不再读取旧端口）。',
+            'Cleared proxy environment variables. Restart affected apps such as Antigravity so they pick up the clean environment.',
+          ),
+          'success',
+        );
+      } else {
+        ui.notify(
+          t(
+            `已清除用户级设置，仍有 ${remaining.length} 项（${remaining.map((e) => `${formatEnvProxyScope(e.scope)} ${e.name}`).join(' / ')}）需要外部进程重启后消失。`,
+            `Cleared persisted entries; ${remaining.length} item(s) remain until the parent process restarts.`,
+          ),
+          'info',
+        );
+      }
+    } catch (err) {
+      ui.notify(
+        t(`清除代理环境变量失败：${errorMessage(err)}`, `Failed to clear proxy env vars: ${errorMessage(err)}`),
+        'error',
+      );
+    } finally {
+      setEnvBusy(false);
+    }
   };
 
   const handleExportRules = async () => {
@@ -995,32 +1030,73 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
             </div>
           ) : null}
 
-          {sysProxy?.envProxies && sysProxy.envProxies.length > 0 ? (
-            <div className="inline-alert warn" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-              <span style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <AlertIcon size={14} />
-                <span>
-                  {t(
-                    '检测到代理环境变量（会让 Go/命令行/Electron 等软件如 Antigravity 直接连接该本地端口、绕过 PrismX 软件分流；第三方代理关闭后会报 actively refused）：',
-                    'Conflicting proxy environment variables detected (Go/CLI/Electron apps such as Antigravity will dial that local port, bypass PrismX TUN, and fail with "actively refused" when the third-party proxy is stopped):',
-                  )}
-                </span>
-                <span className="mono" style={{ fontSize: 12 }}>
-                  {sysProxy.envProxies
-                    .map((e) => `${formatEnvProxyScope(e.scope)} ${e.name}=${e.value}`)
-                    .join(' · ')}
-                </span>
-              </span>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => void handleCopyClearEnvProxyCommand(sysProxy.envProxies!)}
-              >
-                <CopyIcon size={13} />
-                {t('复制清除命令', 'Copy Clear Command')}
-              </button>
-            </div>
-          ) : null}
+          {sysProxy?.envProxies && sysProxy.envProxies.length > 0
+            ? (() => {
+                const adoptedSet = new Set(coreStatus.adoptedProxyPorts ?? []);
+                const adoptedMatchesEnv =
+                  coreStatus.tunRunning &&
+                  adoptedSet.size > 0 &&
+                  sysProxy.envProxies.some((e) => {
+                    const m = e.value.match(/:(\d{2,5})(?:\/|$)/);
+                    return Boolean(m && adoptedSet.has(Number(m[1])));
+                  });
+                const adoptedLabel = [...adoptedSet].map((p) => `127.0.0.1:${p}`).join(', ');
+                return (
+                  <div
+                    className={`inline-alert${adoptedMatchesEnv ? '' : ' warn'}`}
+                    style={{
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: 10,
+                      ...(adoptedMatchesEnv
+                        ? { background: 'var(--bg-subtle)', border: '1px solid var(--border)' }
+                        : {}),
+                    }}
+                  >
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      {adoptedMatchesEnv ? <ShieldIcon size={14} /> : <AlertIcon size={14} />}
+                      <span>
+                        {adoptedMatchesEnv
+                          ? t(
+                              `PrismX TUN 已自动接管 ${adoptedLabel} → 按进程分流（Antigravity 等已运行的软件无需重启即可直接走分流；如需永久清理环境变量可点右侧清除）：`,
+                              `PrismX TUN has adopted ${adoptedLabel} for per-process routing (running apps such as Antigravity work immediately without restarting; you can also clear the env vars permanently on the right):`,
+                            )
+                          : t(
+                              '检测到代理环境变量（会让 Go/命令行/Electron 等软件如 Antigravity 直接连接该本地端口、绕过 PrismX 软件分流；第三方代理关闭后会报 actively refused）：',
+                              'Conflicting proxy environment variables detected (Go/CLI/Electron apps such as Antigravity will dial that local port, bypass PrismX TUN, and fail with "actively refused" when the third-party proxy is stopped):',
+                            )}
+                      </span>
+                      <span className="mono" style={{ fontSize: 12 }}>
+                        {sysProxy.envProxies
+                          .map((e) => `${formatEnvProxyScope(e.scope)} ${e.name}=${e.value}`)
+                          .join(' · ')}
+                      </span>
+                    </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      {hostPlatform === 'win32' ? (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={envBusy}
+                          onClick={() => void handleClearProxyEnvVars()}
+                        >
+                          {envBusy ? <span className="spinner spinner-xs" /> : <TrashIcon size={13} />}
+                          {t('一键清除环境变量', 'Clear Env Vars')}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void handleCopyClearEnvProxyCommand(sysProxy.envProxies!)}
+                      >
+                        <CopyIcon size={13} />
+                        {t('复制清除命令', 'Copy Clear Command')}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()
+            : null}
 
           {coreStatus.tunError ? (
             <div className="inline-alert error">
