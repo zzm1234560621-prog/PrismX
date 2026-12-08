@@ -229,6 +229,9 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **Download Pause/Resume/Cancel & Built-in Auto-Updater (v1.5.12)**:
+            - **Download Pause, Resume & Cancel**: Added Pause / Resume / Cancel controls, live download speed, and progress bar in the Downloads drawer for in-flight and resumable downloads.
+            - **Cross-Platform Auto-Updater**: Checks GitHub Releases (both on startup/schedule and manually from **Settings → General & Core** or the \`...\` menu), downloads through the fastest healthy proxy node with direct fallback, verifies \`SHA256SUMS.txt\`, and relaunches automatically to apply Windows (\`Setup\` / Portable), macOS (\`DMG\` / \`ZIP\` + \`xattr -cr\`), or Linux (\`.tar.gz\`) updates.
           - **macOS Safari, Mail (Gmail) & Apple Built-in Apps TUN Routing Fix (v1.5.11)**:
             - **Apple App External XPC Daemons & Cryptexes Support**: Automatically includes external macOS networking daemons (\`com.apple.WebKit.Networking\`, \`nsurlsessiond\`, \`maild\`, \`accountsd\`, \`com.apple.internetaccounts\`, \`com.apple.MailServiceAgent\`, \`CalendarAgent\`, \`AddressBookSourceSync\`, \`appstored\`, \`storeaccountd\`) and Safari Cryptexes paths when routing Safari, Mail (including Gmail IMAP/SMTP + OAuth2), Calendar, Contacts, or App Store through TUN.
             - **Common Apple Apps Visible by Default**: Shows user-facing macOS built-in apps like \`Mail.app\`, \`Calendar.app\`, \`Contacts.app\`, and \`App Store.app\` in the default Common Apps (\`常用软件\`) list instead of hiding them under System Apps.

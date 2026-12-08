@@ -15,6 +15,7 @@ import type {
   AgentPageSnapshot,
   AgentServerStatus,
   AiAgentSettings,
+  AppUpdateStatus,
   BookmarkItem,
   BrowserSettings,
   BrowserTabState,
@@ -102,7 +103,9 @@ export interface BrowserWorkspaceProps {
   findQuery: string;
   findResult: FindResultPayload | null;
   findInputRef: RefObject<HTMLInputElement | null>;
+  updateStatus?: AppUpdateStatus | null;
   onSetRightPanel: (mode: RightPanelMode) => void;
+  onCheckUpdates?: () => void;
   onToggleTheme: () => void;
   onTabsRefresh: () => Promise<void>;
   onStateRefresh: () => Promise<void>;
@@ -163,7 +166,9 @@ export default function BrowserWorkspace({
   findQuery,
   findResult,
   findInputRef,
+  updateStatus,
   onSetRightPanel,
+  onCheckUpdates,
   onToggleTheme,
   onTabsRefresh,
   onStateRefresh,
@@ -1690,6 +1695,38 @@ export default function BrowserWorkspace({
 
                   <div className="edge-menu-sep" />
 
+                  <button
+                    type="button"
+                    className="edge-menu-item"
+                    onClick={() => {
+                      onSetRightPanel(null);
+                      if (onCheckUpdates) {
+                        onCheckUpdates();
+                      } else {
+                        onOpenSettings('core');
+                      }
+                    }}
+                  >
+                    <span className="edge-menu-left">
+                      <ReloadIcon size={15} />
+                      <span>
+                        {updateStatus?.stage === 'available' || updateStatus?.stage === 'downloaded'
+                          ? t(
+                              `发现新版本 v${updateStatus.latestVersion ?? ''}`,
+                              `Update available v${updateStatus.latestVersion ?? ''}`,
+                            )
+                          : t('检查软件更新', 'Check for Updates')}
+                      </span>
+                    </span>
+                    <span className="edge-menu-kbd">
+                      {updateStatus?.stage === 'downloaded'
+                        ? t('可安装', 'Ready')
+                        : updateStatus?.currentVersion
+                          ? `v${updateStatus.currentVersion}`
+                          : ''}
+                    </span>
+                  </button>
+
                   <button type="button" className="edge-menu-item" onClick={onToggleTheme}>
                     <span className="edge-menu-left">
                       <span>{theme === 'light' ? '🌙' : '☀️'}</span>
@@ -2457,49 +2494,137 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
                   <div className="empty-inline">{t('暂无下载文件记录。', 'No download history yet.')}</div>
                 ) : (
                   <div className="drawer-list">
-                    {downloads.map((d) => (
-                      <div key={d.id} className="panel-list-item">
-                        <div className="panel-list-main" style={{ cursor: 'default' }}>
-                          <span className="panel-list-title">{truncate(d.filename, 26)}</span>
-                          <span className="panel-list-sub">
-                            {d.state === 'progressing'
-                              ? d.totalBytes > 0
-                                ? t(
-                                    `下载中 ${Math.round((d.receivedBytes / d.totalBytes) * 100)}% (${formatBytes(d.receivedBytes)} / ${formatBytes(d.totalBytes)})`,
-                                    `Downloading ${Math.round((d.receivedBytes / d.totalBytes) * 100)}% (${formatBytes(d.receivedBytes)} / ${formatBytes(d.totalBytes)})`,
-                                  )
-                                : t(
-                                    `下载中 (${formatBytes(d.receivedBytes)})`,
-                                    `Downloading (${formatBytes(d.receivedBytes)})`,
-                                  )
-                              : d.state === 'completed'
-                                ? t(
-                                    `已完成 (${formatBytes(d.totalBytes)})`,
-                                    `Completed (${formatBytes(d.totalBytes)})`,
-                                  )
-                                : t('已取消 / 失败', 'Canceled / failed')}
-                          </span>
+                    {downloads.map((d) => {
+                      const pct =
+                        d.totalBytes > 0
+                          ? Math.min(100, Math.round((d.receivedBytes / d.totalBytes) * 100))
+                          : 0;
+                      const isActive = d.state === 'progressing';
+                      const isPaused = Boolean(d.paused);
+                      const isResumableInterrupted =
+                        d.state === 'interrupted' && Boolean(d.canResume);
+                      const showControls = isActive || isResumableInterrupted;
+                      const speedText =
+                        !isPaused && isActive && (d.speedBps ?? 0) > 0
+                          ? ` · ${formatSpeed(d.speedBps ?? 0)}`
+                          : '';
+
+                      return (
+                        <div key={d.id} className="panel-list-item download-item">
+                          <div className="download-item-top">
+                            <div className="panel-list-main" style={{ cursor: 'default' }}>
+                              <div className="panel-list-title" title={d.filename}>
+                                {truncate(d.filename, 26)}
+                              </div>
+                              <div className="panel-list-sub">
+                                {isActive
+                                  ? isPaused
+                                    ? d.totalBytes > 0
+                                      ? t(
+                                          `已暂停 ${pct}% (${formatBytes(d.receivedBytes)} / ${formatBytes(d.totalBytes)})`,
+                                          `Paused ${pct}% (${formatBytes(d.receivedBytes)} / ${formatBytes(d.totalBytes)})`,
+                                        )
+                                      : t(
+                                          `已暂停 (${formatBytes(d.receivedBytes)})`,
+                                          `Paused (${formatBytes(d.receivedBytes)})`,
+                                        )
+                                    : d.totalBytes > 0
+                                      ? t(
+                                          `下载中 ${pct}% (${formatBytes(d.receivedBytes)} / ${formatBytes(d.totalBytes)})${speedText}`,
+                                          `Downloading ${pct}% (${formatBytes(d.receivedBytes)} / ${formatBytes(d.totalBytes)})${speedText}`,
+                                        )
+                                      : t(
+                                          `下载中 (${formatBytes(d.receivedBytes)})${speedText}`,
+                                          `Downloading (${formatBytes(d.receivedBytes)})${speedText}`,
+                                        )
+                                  : isResumableInterrupted
+                                    ? t(
+                                        `已中断 (${formatBytes(d.receivedBytes)}${d.totalBytes > 0 ? ` / ${formatBytes(d.totalBytes)}` : ''})`,
+                                        `Interrupted (${formatBytes(d.receivedBytes)}${d.totalBytes > 0 ? ` / ${formatBytes(d.totalBytes)}` : ''})`,
+                                      )
+                                    : d.state === 'completed'
+                                      ? t(
+                                          `已完成 (${formatBytes(d.totalBytes)})`,
+                                          `Completed (${formatBytes(d.totalBytes)})`,
+                                        )
+                                      : d.state === 'cancelled'
+                                        ? t('已取消', 'Canceled')
+                                        : t('下载失败 / 已中断', 'Failed / interrupted')}
+                              </div>
+                            </div>
+
+                            <div className="download-actions">
+                              {showControls ? (
+                                <>
+                                  {isPaused || isResumableInterrupted ? (
+                                    <button
+                                      type="button"
+                                      className="btn btn-secondary btn-sm"
+                                      title={t('继续下载', 'Resume download')}
+                                      onClick={() =>
+                                        void api.resumeDownload(d.id).then(onDownloadsRefresh)
+                                      }
+                                    >
+                                      <PlayIcon size={12} />
+                                      {t('继续', 'Resume')}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="btn btn-secondary btn-sm"
+                                      title={t('暂停下载', 'Pause download')}
+                                      onClick={() =>
+                                        void api.pauseDownload(d.id).then(onDownloadsRefresh)
+                                      }
+                                    >
+                                      <PauseIcon size={12} />
+                                      {t('暂停', 'Pause')}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost btn-sm"
+                                    title={t('取消下载', 'Cancel download')}
+                                    onClick={() =>
+                                      void api.cancelDownload(d.id).then(onDownloadsRefresh)
+                                    }
+                                  >
+                                    <CloseIcon size={12} />
+                                    {t('取消', 'Cancel')}
+                                  </button>
+                                </>
+                              ) : d.state === 'completed' ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={() => void api.openDownload(d.id)}
+                                  >
+                                    {t('打开', 'Open')}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost btn-sm"
+                                    onClick={() => void api.showDownloadInFolder(d.id)}
+                                  >
+                                    {t('目录', 'Folder')}
+                                  </button>
+                                </>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          {showControls ? (
+                            <div className="download-progress-track">
+                              <div
+                                className={`download-progress-fill${isPaused || isResumableInterrupted ? ' is-paused' : d.totalBytes <= 0 ? ' is-indeterminate' : ''}`}
+                                style={d.totalBytes > 0 ? { width: `${pct}%` } : undefined}
+                              />
+                            </div>
+                          ) : null}
                         </div>
-                        {d.state === 'completed' ? (
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-secondary btn-sm"
-                              onClick={() => void api.openDownload(d.id)}
-                            >
-                              {t('打开', 'Open')}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              onClick={() => void api.showDownloadInFolder(d.id)}
-                            >
-                              {t('目录', 'Folder')}
-                            </button>
-                          </>
-                        ) : null}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

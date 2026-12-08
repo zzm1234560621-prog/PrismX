@@ -5,6 +5,7 @@ import type {
   AiSkill,
   AppRouteRule,
   AppStateSnapshot,
+  AppUpdateStatus,
   BatchTestProgress,
   BrowserSettings,
   BrowserTabState,
@@ -142,9 +143,21 @@ const api: ElectronAPI = {
   getDownloads: () => ipcRenderer.invoke('downloads:get'),
   openDownload: (id: string) => ipcRenderer.invoke('downloads:open', id),
   showDownloadInFolder: (id: string) => ipcRenderer.invoke('downloads:show', id),
+  pauseDownload: (id: string) => ipcRenderer.invoke('downloads:pause', id),
+  resumeDownload: (id: string) => ipcRenderer.invoke('downloads:resume', id),
+  cancelDownload: (id: string) => ipcRenderer.invoke('downloads:cancel', id),
   clearDownloads: () => ipcRenderer.invoke('downloads:clear'),
   clearBrowserData: (opts: { cache?: boolean; cookies?: boolean; history?: boolean; downloads?: boolean }) =>
     ipcRenderer.invoke('data:clearAll', opts),
+
+  // App Auto-Updater
+  getUpdateStatus: () => ipcRenderer.invoke('updater:getStatus'),
+  checkForUpdates: () => ipcRenderer.invoke('updater:check'),
+  downloadUpdate: () => ipcRenderer.invoke('updater:download'),
+  cancelUpdateDownload: () => ipcRenderer.invoke('updater:cancel'),
+  installUpdate: () => ipcRenderer.invoke('updater:install'),
+  openUpdateReleasePage: () => ipcRenderer.invoke('updater:openReleasePage'),
+  showDownloadedUpdate: () => ipcRenderer.invoke('updater:showDownloaded'),
 
   // App Routing & TUN
   listRunningProcesses: () => ipcRenderer.invoke('apps:listProcesses'),
@@ -198,6 +211,8 @@ const api: ElectronAPI = {
     subscribe('events:subscriptionRefreshed', cb),
   onShortcutAction: (cb: (action: ShortcutAction) => void) =>
     subscribe('events:shortcutAction', cb),
+  onUpdateStatus: (cb: (status: AppUpdateStatus) => void) =>
+    subscribe('events:updateStatus', cb),
 };
 
 contextBridge.exposeInMainWorld('api', api);

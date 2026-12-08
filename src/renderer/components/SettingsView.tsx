@@ -1,9 +1,26 @@
 import { useEffect, useState } from 'react';
-import type { AppStateSnapshot, LogEntry, SearchEngineId, StealthOsProfile, UiLanguage } from '../../shared/types';
+import type {
+  AppStateSnapshot,
+  AppUpdateStatus,
+  LogEntry,
+  SearchEngineId,
+  StealthOsProfile,
+  UiLanguage,
+} from '../../shared/types';
 import { SEARCH_ENGINE_PRESETS } from '../../shared/searchEngines';
 import { api } from '../lib/api';
-import { errorMessage } from '../lib/format';
-import { FolderIcon, ReloadIcon, ServerIcon, TerminalIcon, ZapIcon } from '../lib/Icons';
+import { errorMessage, formatBytes, formatClock, formatSpeed } from '../lib/format';
+import {
+  CheckIcon,
+  CloseIcon,
+  DownloadIcon,
+  ExternalLinkIcon,
+  FolderIcon,
+  ReloadIcon,
+  ServerIcon,
+  TerminalIcon,
+  ZapIcon,
+} from '../lib/Icons';
 import { useI18n } from '../lib/i18n';
 import { useUi } from '../lib/ui';
 import LogsView from './LogsView';
@@ -14,6 +31,7 @@ export type SettingsTab = 'nodes' | 'subs' | 'core';
 export interface SettingsViewProps {
   snapshot: AppStateSnapshot;
   logs: LogEntry[];
+  updateStatus?: AppUpdateStatus | null;
   activeTab: SettingsTab;
   onTabChange: (tab: SettingsTab) => void;
   onRefresh: () => Promise<void>;
@@ -24,6 +42,7 @@ export interface SettingsViewProps {
 export default function SettingsView({
   snapshot,
   logs,
+  updateStatus,
   activeTab,
   onTabChange,
   onRefresh,
@@ -409,6 +428,215 @@ export default function SettingsView({
                 {autoLaunchError}
               </div>
             ) : null}
+          </section>
+
+          <section className="card">
+            <div className="card-head">
+              <div>
+                <h2>{t('软件自动更新', 'App Auto-Update')}</h2>
+                <p className="card-sub">
+                  {t(
+                    '自动检测 GitHub Releases 新版本、优先使用当前高速代理通道下载、校验 SHA-256 并自动重启覆盖安装。',
+                    'Check GitHub Releases, download through the fastest healthy proxy node, verify SHA-256, and relaunch to install.',
+                  )}
+                </p>
+              </div>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {updateStatus?.stage === 'checking' ? (
+                  <button type="button" className="btn btn-sm" disabled>
+                    <span className="spinner spinner-xs" />
+                    {t('正在检查...', 'Checking...')}
+                  </button>
+                ) : updateStatus?.stage === 'available' ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() => void api.downloadUpdate()}
+                    >
+                      <DownloadIcon size={13} />
+                      {t(
+                        `下载更新 v${updateStatus.latestVersion ?? ''}${updateStatus.assetSize ? ` (${formatBytes(updateStatus.assetSize)})` : ''}`,
+                        `Download v${updateStatus.latestVersion ?? ''}${updateStatus.assetSize ? ` (${formatBytes(updateStatus.assetSize)})` : ''}`,
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => void api.openUpdateReleasePage()}
+                    >
+                      <ExternalLinkIcon size={13} />
+                      {t('发布页', 'Release Notes')}
+                    </button>
+                  </>
+                ) : updateStatus?.stage === 'downloading' ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-secondary"
+                    onClick={() => void api.cancelUpdateDownload()}
+                  >
+                    <CloseIcon size={13} />
+                    {t('取消下载', 'Cancel Download')}
+                  </button>
+                ) : updateStatus?.stage === 'verifying' ? (
+                  <button type="button" className="btn btn-sm" disabled>
+                    <span className="spinner spinner-xs" />
+                    {t('校验 SHA-256 中...', 'Verifying SHA-256...')}
+                  </button>
+                ) : updateStatus?.stage === 'downloaded' ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() =>
+                        void api.installUpdate().catch((err) =>
+                          ui.notify(
+                            t(`启动安装失败：${errorMessage(err)}`, `Failed to launch installer: ${errorMessage(err)}`),
+                            'error',
+                          ),
+                        )
+                      }
+                    >
+                      <CheckIcon size={13} />
+                      {updateStatus.canAutoInstall
+                        ? t('立即重启并安装更新', 'Restart & Install Update')
+                        : t('打开安装包目录', 'Open Installer Folder')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => void api.showDownloadedUpdate()}
+                    >
+                      <FolderIcon size={13} />
+                      {t('目录', 'Folder')}
+                    </button>
+                  </>
+                ) : updateStatus?.stage === 'installing' ? (
+                  <button type="button" className="btn btn-sm" disabled>
+                    <span className="spinner spinner-xs" />
+                    {t('正在退出并安装...', 'Quitting to install...')}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void api.checkForUpdates()}
+                  >
+                    <ReloadIcon size={13} />
+                    {t('检查更新', 'Check for Updates')}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="hub-status-strip">
+              <span className="chip">
+                {t('当前版本：', 'Current version: ')}v{updateStatus?.currentVersion ?? '1.5.12'}
+              </span>
+              {updateStatus?.stage === 'up-to-date' ? (
+                <span className="chip chip-ok">
+                  <CheckIcon size={12} />
+                  {t('已是最新版本', 'Up to date')}
+                </span>
+              ) : updateStatus?.stage === 'available' ? (
+                <span className="chip chip-accent">
+                  {t('发现新版本：', 'New version: ')}v{updateStatus.latestVersion}
+                </span>
+              ) : updateStatus?.stage === 'downloaded' ? (
+                <span className="chip chip-ok">
+                  <CheckIcon size={12} />
+                  {t('安装包已就绪：', 'Ready to install: ')}v{updateStatus.latestVersion}
+                </span>
+              ) : null}
+              {updateStatus?.viaProxy ? (
+                <span className="chip">
+                  {t('更新通道：', 'Via proxy: ')}
+                  {updateStatus.viaProxy}
+                </span>
+              ) : null}
+              {updateStatus?.checkedAt ? (
+                <span className="chip">
+                  {t('上次检查：', 'Checked: ')}
+                  {formatClock(new Date(updateStatus.checkedAt).toISOString())}
+                </span>
+              ) : null}
+            </div>
+
+            {updateStatus?.stage === 'downloading' ? (
+              <div style={{ marginTop: 10 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    fontSize: 12,
+                    color: 'var(--text-soft)',
+                    marginBottom: 4,
+                  }}
+                >
+                  <span>{updateStatus.assetName}</span>
+                  <span>
+                    {updateStatus.totalBytes
+                      ? `${Math.min(100, Math.round(((updateStatus.downloadedBytes ?? 0) / updateStatus.totalBytes) * 100))}% (${formatBytes(updateStatus.downloadedBytes ?? 0)} / ${formatBytes(updateStatus.totalBytes)})`
+                      : formatBytes(updateStatus.downloadedBytes ?? 0)}
+                    {(updateStatus.speedBps ?? 0) > 0 ? ` · ${formatSpeed(updateStatus.speedBps ?? 0)}` : ''}
+                  </span>
+                </div>
+                <div className="update-progress-track">
+                  <div
+                    className="update-progress-fill"
+                    style={{
+                      width: `${
+                        updateStatus.totalBytes
+                          ? Math.min(100, Math.round(((updateStatus.downloadedBytes ?? 0) / updateStatus.totalBytes) * 100))
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            ) : null}
+
+            {updateStatus?.stage === 'error' && updateStatus.error ? (
+              <div className="inline-alert error" style={{ marginTop: 10 }}>
+                {t('更新检查 / 下载失败：', 'Update error: ')}
+                {updateStatus.error}
+              </div>
+            ) : null}
+
+            {updateStatus?.releaseNotes &&
+            (updateStatus.stage === 'available' ||
+              updateStatus.stage === 'downloading' ||
+              updateStatus.stage === 'downloaded') ? (
+              <div className="update-notes-box">{updateStatus.releaseNotes.slice(0, 1200)}</div>
+            ) : null}
+
+            <div style={{ marginTop: 12, display: 'flex', flexWrap: 'wrap', gap: 16 }}>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  checked={browserSettings?.autoCheckUpdates !== false}
+                  onChange={(e) =>
+                    void api
+                      .updateBrowserSettings({ autoCheckUpdates: e.target.checked })
+                      .then(onRefresh)
+                  }
+                />
+                <span>{t('启动时及后台定期自动检查新版本', 'Automatically check for updates in background')}</span>
+              </label>
+
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  checked={Boolean(browserSettings?.autoDownloadUpdates)}
+                  onChange={(e) =>
+                    void api
+                      .updateBrowserSettings({ autoDownloadUpdates: e.target.checked })
+                      .then(onRefresh)
+                  }
+                />
+                <span>{t('发现新版本时自动在后台下载并校验安装包', 'Automatically download and verify updates when available')}</span>
+              </label>
+            </div>
           </section>
 
           <section className="card">

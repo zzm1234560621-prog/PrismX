@@ -196,6 +196,10 @@ export class TabManager {
 
   private readonly tabs = new Map<string, ManagedTab>();
   private readonly downloadBoundSessions = new WeakSet<Session>();
+  private readonly activeDownloads = new Map<
+    string,
+    { item: Electron.DownloadItem; emitCurrent: (overrideSpeedBps?: number) => void }
+  >();
   private readonly localeBoundSessions = new WeakSet<Session>();
   private activeTabId: string | null = null;
   private splitTabId: string | null = null;
@@ -1194,6 +1198,7 @@ export class TabManager {
 
     const tabs = [...this.tabs.values()];
     this.tabs.clear();
+    this.activeDownloads.clear();
     this.activeTabId = null;
     this.splitTabId = null;
     this.attachedTabIds.clear();
@@ -1882,6 +1887,45 @@ export class TabManager {
     }
   }
 
+  pauseDownload(id: string): boolean {
+    const entry = this.activeDownloads.get(id);
+    if (!entry) return false;
+    try {
+      if (!entry.item.isPaused()) {
+        entry.item.pause();
+      }
+      entry.emitCurrent(0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  resumeDownload(id: string): boolean {
+    const entry = this.activeDownloads.get(id);
+    if (!entry) return false;
+    try {
+      if (entry.item.canResume()) {
+        entry.item.resume();
+      }
+      entry.emitCurrent(0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  cancelDownload(id: string): boolean {
+    const entry = this.activeDownloads.get(id);
+    if (!entry) return false;
+    try {
+      entry.item.cancel();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private bindDownloadsForSession(ses: Session): void {
     if (this.downloadBoundSessions.has(ses)) return;
     this.downloadBoundSessions.add(ses);
@@ -1906,12 +1950,25 @@ export class TabManager {
         tempPath = item.getSavePath() || finalTargetPath;
       }
 
+      let lastSpeedBytes = 0;
+      let lastSpeedAt = startedAt;
+      let currentSpeedBps = 0;
+
       const emitItem = (
         state: DownloadItem['state'],
         overrides?: Partial<
-          Pick<DownloadItem, 'filename' | 'savePath' | 'receivedBytes' | 'totalBytes'>
+          Pick<
+            DownloadItem,
+            'filename' | 'savePath' | 'receivedBytes' | 'totalBytes' | 'paused' | 'canResume' | 'speedBps'
+          >
         >,
       ) => {
+        let paused = false;
+        let canResume = false;
+        try {
+          paused = item.isPaused();
+          canResume = item.canResume();
+        } catch {}
         this.callbacks.onDownloadUpdate?.({
           id,
           filename: overrides?.filename ?? path.basename(finalTargetPath),
@@ -1921,25 +1978,69 @@ export class TabManager {
           totalBytes: overrides?.totalBytes ?? item.getTotalBytes(),
           state,
           startedAt,
+          paused: overrides?.paused ?? paused,
+          canResume: overrides?.canResume ?? canResume,
+          speedBps: overrides?.speedBps ?? (paused ? 0 : currentSpeedBps),
         });
       };
+
+      this.activeDownloads.set(id, {
+        item,
+        emitCurrent: (overrideSpeed) => {
+          if (overrideSpeed !== undefined) {
+            currentSpeedBps = overrideSpeed;
+            lastSpeedBytes = item.getReceivedBytes();
+            lastSpeedAt = Date.now();
+          }
+          const st = item.getState();
+          emitItem(st === 'interrupted' ? 'interrupted' : 'progressing');
+        },
+      });
 
       emitItem('progressing');
       let lastUpdateEmitAt = startedAt;
       let lastState: string = 'progressing';
+      let lastPaused = false;
+      let lastCanResume = false;
 
       item.on('updated', (_e, dlState) => {
         const mappedState: DownloadItem['state'] =
           dlState === 'interrupted' ? 'interrupted' : 'progressing';
         const now = Date.now();
-        if (mappedState !== lastState || now - lastUpdateEmitAt >= 200) {
+        let paused = false;
+        let canResume = false;
+        try {
+          paused = item.isPaused();
+          canResume = item.canResume();
+        } catch {}
+        const received = item.getReceivedBytes();
+        if (paused) {
+          currentSpeedBps = 0;
+          lastSpeedBytes = received;
+          lastSpeedAt = now;
+        } else if (now - lastSpeedAt >= 250) {
+          const deltaBytes = Math.max(0, received - lastSpeedBytes);
+          const deltaMs = Math.max(1, now - lastSpeedAt);
+          currentSpeedBps = Math.round((deltaBytes * 1000) / deltaMs);
+          lastSpeedBytes = received;
+          lastSpeedAt = now;
+        }
+        if (
+          mappedState !== lastState ||
+          paused !== lastPaused ||
+          canResume !== lastCanResume ||
+          now - lastUpdateEmitAt >= 200
+        ) {
           lastUpdateEmitAt = now;
           lastState = mappedState;
+          lastPaused = paused;
+          lastCanResume = canResume;
           emitItem(mappedState);
         }
       });
 
       item.once('done', (_e, dlState) => {
+        this.activeDownloads.delete(id);
         if (dlState === 'completed') {
           let resolvedFinal = finalTargetPath;
           const actualTempPath = item.getSavePath() || tempPath;
@@ -1976,6 +2077,9 @@ export class TabManager {
             savePath: resolvedFinal,
             receivedBytes: finalBytes,
             totalBytes: Math.max(finalBytes, item.getTotalBytes()),
+            paused: false,
+            canResume: false,
+            speedBps: 0,
           });
           return;
         }
@@ -1988,7 +2092,12 @@ export class TabManager {
             }
           } catch {}
         }
-        emitItem(dlState === 'cancelled' ? 'cancelled' : 'interrupted', { savePath: '' });
+        emitItem(dlState === 'cancelled' ? 'cancelled' : 'interrupted', {
+          savePath: '',
+          paused: false,
+          canResume: false,
+          speedBps: 0,
+        });
       });
     });
   }

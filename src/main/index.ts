@@ -20,6 +20,7 @@ import type {
   AiTaskRecord,
   AppRouteRule,
   AppStateSnapshot,
+  AppUpdateStatus,
   BatchTestProgress,
   BookmarkItem,
   BrowserSettings,
@@ -77,6 +78,7 @@ import {
 import { parseProxyInput } from './parsers/proxyParser';
 import { createDefaultAiSettings, StateStore } from './storage/store';
 import { applyAutoLaunchSetting, isLaunchedMinimized } from './system/autoLaunch';
+import { AppUpdater } from './system/appUpdater';
 import { listRunningProcesses, scanInstalledApps } from './system/processScanner';
 
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
@@ -250,6 +252,9 @@ let cachedInstalledApps: InstalledAppInfo[] | null = null;
 let pendingAppScan: Promise<InstalledAppInfo[]> | null = null;
 const pendingExitLookups = new Map<string, Promise<ProxyNode | null>>();
 let downloadsList: DownloadItem[] = [];
+let appUpdater: AppUpdater | null = null;
+let updateStartupTimer: NodeJS.Timeout | null = null;
+let updatePeriodicTimer: NodeJS.Timeout | null = null;
 
 function getWindowContext(event: Electron.IpcMainInvokeEvent): WindowContext | undefined {
   return windows.get(event.sender.id);
@@ -339,6 +344,82 @@ function broadcastTestProgress(progress: BatchTestProgress): void {
 
 function broadcastDownloads(): void {
   sendToAllWindows('events:downloadsUpdated', downloadsList);
+}
+
+function broadcastUpdateStatus(status: AppUpdateStatus): void {
+  sendToAllWindows('events:updateStatus', status);
+}
+
+function defaultIdleUpdateStatus(): AppUpdateStatus {
+  return {
+    stage: 'idle',
+    currentVersion: app.getVersion(),
+    canAutoInstall: false,
+  };
+}
+
+function pickBestUpdateProxyNode(): ProxyNode | null {
+  if (!store || !singbox || !singbox.getStatus().browserCoreRunning) return null;
+  const healthy = store
+    .getNodes()
+    .filter((n) => !n.testError && typeof n.latencyMs === 'number' && n.latencyMs > 0 && n.localPort > 0)
+    .sort((a, b) => (a.latencyMs ?? 999999) - (b.latencyMs ?? 999999));
+  return healthy[0] ?? null;
+}
+
+async function fetchWithBestProxy(
+  url: string,
+  init: { headers?: Record<string, string>; signal?: AbortSignal },
+): Promise<{ response: Response; viaProxy?: string }> {
+  const ses = session.fromPartition('prismx-updater', { cache: false });
+  const node = pickBestUpdateProxyNode();
+  if (node) {
+    try {
+      await ses.setProxy({
+        proxyRules: `http=127.0.0.1:${node.localPort};https=127.0.0.1:${node.localPort}`,
+      });
+      const response = await ses.fetch(url, init);
+      return { response, viaProxy: node.name };
+    } catch (err) {
+      if (init.signal?.aborted) throw err;
+    }
+  }
+  await ses.setProxy({ mode: 'direct' });
+  const response = await ses.fetch(url, init);
+  return { response };
+}
+
+function initAppUpdater(userDataDir: string): void {
+  appUpdater = new AppUpdater({
+    currentVersion: app.getVersion(),
+    userDataDir,
+    isPackaged: app.isPackaged,
+    execPath: process.execPath,
+    platform: process.platform,
+    arch: process.arch,
+    fetchUrl: fetchWithBestProxy,
+    onStatusChange: (status) => {
+      broadcastUpdateStatus(status);
+    },
+    onLog: (level, message) => {
+      appendAppLog(level, message);
+    },
+    onPrepareInstall: async () => {
+      healthMonitor?.stop();
+      subAutoRefresher?.stop();
+      await agentServer?.stop().catch(() => {});
+      await singbox?.shutdown().catch(() => {});
+      await restoreSystemProxy().catch(() => {});
+    },
+    onRevealFile: (filePath) => {
+      if (filePath && fs.existsSync(filePath)) {
+        shell.showItemInFolder(filePath);
+      }
+    },
+    onQuitApp: () => {
+      app.quit();
+    },
+  });
 }
 
 function resolveMcpServerScriptPath(): string {
@@ -2246,9 +2327,50 @@ function registerIpcHandlers(): void {
       shell.showItemInFolder(found.savePath);
     }
   });
+  ipcMain.handle('downloads:pause', (_event, id: string) => {
+    for (const ctx of windows.values()) {
+      if (ctx.tabManager.pauseDownload(id)) break;
+    }
+  });
+  ipcMain.handle('downloads:resume', (_event, id: string) => {
+    for (const ctx of windows.values()) {
+      if (ctx.tabManager.resumeDownload(id)) break;
+    }
+  });
+  ipcMain.handle('downloads:cancel', (_event, id: string) => {
+    for (const ctx of windows.values()) {
+      if (ctx.tabManager.cancelDownload(id)) break;
+    }
+  });
   ipcMain.handle('downloads:clear', () => {
-    downloadsList = [];
+    downloadsList = downloadsList.filter((d) => d.state === 'progressing');
     broadcastDownloads();
+  });
+  ipcMain.handle('updater:getStatus', () => appUpdater?.getStatus() ?? defaultIdleUpdateStatus());
+  ipcMain.handle('updater:check', async () => {
+    if (!appUpdater) return defaultIdleUpdateStatus();
+    return appUpdater.checkForUpdates({ silent: false });
+  });
+  ipcMain.handle('updater:download', async () => {
+    if (!appUpdater) return defaultIdleUpdateStatus();
+    return appUpdater.downloadUpdate();
+  });
+  ipcMain.handle('updater:cancel', () => appUpdater?.cancelDownload() ?? defaultIdleUpdateStatus());
+  ipcMain.handle('updater:install', async () => {
+    if (!appUpdater) throw new Error('更新服务尚未初始化');
+    return appUpdater.installUpdate();
+  });
+  ipcMain.handle('updater:openReleasePage', async () => {
+    const targetUrl =
+      appUpdater?.getStatus().releaseUrl || 'https://github.com/zzm1234560621-prog/PrismX/releases/latest';
+    if (!/^https:\/\/github\.com\//i.test(targetUrl)) return;
+    await shell.openExternal(targetUrl);
+  });
+  ipcMain.handle('updater:showDownloaded', () => {
+    const filePath = appUpdater?.getStatus().downloadedPath;
+    if (filePath && fs.existsSync(filePath)) {
+      shell.showItemInFolder(filePath);
+    }
   });
   ipcMain.handle(
     'data:clearAll',
@@ -3390,6 +3512,22 @@ async function initApp(): Promise<void> {
 
   initHealthMonitor();
   initSubscriptionAutoRefresher();
+  initAppUpdater(userDataDir);
+  if (!isSmokeTest && !capturePreviewDir) {
+    const runScheduledCheck = () => {
+      if (isShuttingDown || !appUpdater) return;
+      const settings = store.getBrowserSettings();
+      if (settings.autoCheckUpdates === false) return;
+      void appUpdater.checkForUpdates({
+        silent: true,
+        autoDownload: Boolean(settings.autoDownloadUpdates),
+      });
+    };
+    updateStartupTimer = setTimeout(runScheduledCheck, 12_000);
+    updateStartupTimer.unref();
+    updatePeriodicTimer = setInterval(runScheduledCheck, 6 * 60 * 60 * 1000);
+    updatePeriodicTimer.unref();
+  }
   void getInstalledApps(false).catch(() => {});
   broadcastState();
 }
@@ -3589,6 +3727,15 @@ app.on('before-quit', (event) => {
         clearTimeout(startupHealthTimer);
         startupHealthTimer = null;
       }
+      if (updateStartupTimer) {
+        clearTimeout(updateStartupTimer);
+        updateStartupTimer = null;
+      }
+      if (updatePeriodicTimer) {
+        clearInterval(updatePeriodicTimer);
+        updatePeriodicTimer = null;
+      }
+      appUpdater?.dispose();
       healthMonitor?.stop();
       subAutoRefresher?.stop();
       store?.flush();

@@ -114,6 +114,39 @@ export interface DownloadItem {
   totalBytes: number;
   state: 'progressing' | 'completed' | 'cancelled' | 'interrupted';
   startedAt: number;
+  paused?: boolean;
+  canResume?: boolean;
+  speedBps?: number;
+}
+
+export type AppUpdateStage =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'verifying'
+  | 'downloaded'
+  | 'installing'
+  | 'error';
+
+export interface AppUpdateStatus {
+  stage: AppUpdateStage;
+  currentVersion: string;
+  latestVersion?: string;
+  releaseUrl?: string;
+  releaseNotes?: string;
+  publishedAt?: string;
+  assetName?: string;
+  assetSize?: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  speedBps?: number;
+  downloadedPath?: string;
+  checkedAt?: number;
+  error?: string;
+  canAutoInstall: boolean;
+  viaProxy?: string;
 }
 
 export interface InstalledExtension {
@@ -500,6 +533,8 @@ export interface BrowserSettings {
   uiLanguage?: UiLanguage;
   autoLaunch?: boolean;
   autoLaunchMinimized?: boolean;
+  autoCheckUpdates?: boolean;
+  autoDownloadUpdates?: boolean;
 }
 
 export interface AppStateSnapshot {
@@ -623,8 +658,20 @@ export interface ElectronAPI {
   getDownloads: () => Promise<DownloadItem[]>;
   openDownload: (id: string) => Promise<void>;
   showDownloadInFolder: (id: string) => Promise<void>;
+  pauseDownload: (id: string) => Promise<void>;
+  resumeDownload: (id: string) => Promise<void>;
+  cancelDownload: (id: string) => Promise<void>;
   clearDownloads: () => Promise<void>;
   clearBrowserData: (opts: { cache?: boolean; cookies?: boolean; history?: boolean; downloads?: boolean }) => Promise<void>;
+
+  // App Auto-Updater
+  getUpdateStatus: () => Promise<AppUpdateStatus>;
+  checkForUpdates: () => Promise<AppUpdateStatus>;
+  downloadUpdate: () => Promise<AppUpdateStatus>;
+  cancelUpdateDownload: () => Promise<AppUpdateStatus>;
+  installUpdate: () => Promise<{ launchedInstaller: boolean; revealedInFolder?: boolean }>;
+  openUpdateReleasePage: () => Promise<void>;
+  showDownloadedUpdate: () => Promise<void>;
 
   // App Routing & TUN
   listRunningProcesses: () => Promise<RunningProcessInfo[]>;
@@ -670,4 +717,5 @@ export interface ElectronAPI {
   onTabDropHighlight: (cb: (highlighted: boolean) => void) => () => void;
   onSubscriptionRefreshed: (cb: (notice: SubscriptionRefreshNotice) => void) => () => void;
   onShortcutAction: (cb: (action: ShortcutAction) => void) => () => void;
+  onUpdateStatus: (cb: (status: AppUpdateStatus) => void) => () => void;
 }

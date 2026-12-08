@@ -12,6 +12,7 @@ import { getSearchEngineDisplay } from '../shared/searchEngines';
 import type {
   AgentActionLogEntry,
   AppStateSnapshot,
+  AppUpdateStatus,
   BrowserTabState,
   DownloadItem,
   FindResultPayload,
@@ -102,6 +103,8 @@ export default function App() {
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [splitTabId, setSplitTabId] = useState<string | null>(null);
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
+  const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
+  const prevUpdateStageRef = useRef<string>('idle');
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [agentLogs, setAgentLogs] = useState<AgentActionLogEntry[]>([]);
   const [dropHighlight, setDropHighlight] = useState(false);
@@ -247,12 +250,13 @@ export default function App() {
       return;
     }
     try {
-      const [state, tabsPayload, initialLogs, initialAgentLogs, initialDownloads, maxState, fsState] = await Promise.all([
+      const [state, tabsPayload, initialLogs, initialAgentLogs, initialDownloads, initialUpdate, maxState, fsState] = await Promise.all([
         api.getState(),
         api.getTabs(),
         api.getLogs(),
         api.getAgentLogs().catch(() => []),
         api.getDownloads().catch(() => []),
+        api.getUpdateStatus?.().catch(() => null) ?? Promise.resolve(null),
         api.windowIsMaximized().catch(() => false),
         api.windowIsFullscreen?.().catch(() => false) ?? Promise.resolve(false),
       ]);
@@ -266,6 +270,10 @@ export default function App() {
       setLogs(initialLogs.slice(-MAX_LOGS));
       setAgentLogs(initialAgentLogs.slice(0, 200));
       setDownloads(initialDownloads);
+      if (initialUpdate) {
+        prevUpdateStageRef.current = initialUpdate.stage;
+        setUpdateStatus(initialUpdate);
+      }
       setIsMaximized(maxState);
       setIsFullscreen(Boolean(fsState));
       setLoadError(null);
@@ -335,10 +343,41 @@ export default function App() {
             t(`下载中断：${truncate(item.filename, 28)}`, `Download interrupted: ${truncate(item.filename, 28)}`),
             'error',
           );
+        } else if (prev === 'progressing' && item.state === 'cancelled') {
+          notify(
+            t(`已取消下载：${truncate(item.filename, 28)}`, `Download canceled: ${truncate(item.filename, 28)}`),
+            'info',
+          );
         }
         prevMap.set(item.id, item.state);
       }
       setDownloads(items);
+    });
+    const offUpdateStatus = api.onUpdateStatus?.((nextUpdate) => {
+      const prevStage = prevUpdateStageRef.current;
+      prevUpdateStageRef.current = nextUpdate.stage;
+      setUpdateStatus(nextUpdate);
+      if (
+        (prevStage === 'idle' || prevStage === 'checking' || prevStage === 'up-to-date') &&
+        nextUpdate.stage === 'available' &&
+        nextUpdate.latestVersion
+      ) {
+        notify(
+          t(
+            `发现新版本 v${nextUpdate.latestVersion}，可在「设置 → 通用与内核」下载更新`,
+            `New version v${nextUpdate.latestVersion} available in Settings → General & Core`,
+          ),
+          'info',
+        );
+      } else if (prevStage !== 'downloaded' && nextUpdate.stage === 'downloaded' && nextUpdate.latestVersion) {
+        notify(
+          t(
+            `PrismX v${nextUpdate.latestVersion} 已下载并校验完成，可点击右上角安装更新`,
+            `PrismX v${nextUpdate.latestVersion} downloaded and ready to install`,
+          ),
+          'success',
+        );
+      }
     });
     const offFind = api.onFindResult((res) => setFindResult(res));
     const offMax = api.onWindowMaximized((max) => setIsMaximized(max));
@@ -373,6 +412,7 @@ export default function App() {
       offAgentLogs();
       offDropHighlight();
       offDownloads();
+      offUpdateStatus?.();
       offFind();
       offMax();
       offFullscreen?.();
@@ -1399,10 +1439,44 @@ export default function App() {
                   <DownloadIcon size={14} />
                   <span>
                     {activeDownloads.length > 0
-                      ? activeDownloads[0].totalBytes > 0
-                        ? `${Math.min(99, Math.round((activeDownloads[0].receivedBytes / activeDownloads[0].totalBytes) * 100))}%`
-                        : formatBytes(activeDownloads[0].receivedBytes)
+                      ? activeDownloads.every((d) => d.paused)
+                        ? t('已暂停', 'Paused')
+                        : activeDownloads[0].totalBytes > 0
+                          ? `${Math.min(99, Math.round((activeDownloads[0].receivedBytes / activeDownloads[0].totalBytes) * 100))}%`
+                          : formatBytes(activeDownloads[0].receivedBytes)
                       : t('下载', 'Downloads')}
+                  </span>
+                </button>
+              ) : null}
+
+              {updateStatus &&
+              (updateStatus.stage === 'available' ||
+                updateStatus.stage === 'downloading' ||
+                updateStatus.stage === 'verifying' ||
+                updateStatus.stage === 'downloaded') ? (
+                <button
+                  type="button"
+                  className="tool-pill-btn update-pill"
+                  title={t(
+                    `PrismX v${updateStatus.latestVersion ?? ''} 更新`,
+                    `PrismX v${updateStatus.latestVersion ?? ''} update`,
+                  )}
+                  onClick={() => {
+                    setSettingsTab('core');
+                    setView('settings');
+                  }}
+                >
+                  <ReloadIcon size={13} />
+                  <span>
+                    {updateStatus.stage === 'downloaded'
+                      ? t(`安装 v${updateStatus.latestVersion ?? ''}`, `Install v${updateStatus.latestVersion ?? ''}`)
+                      : updateStatus.stage === 'downloading'
+                        ? updateStatus.totalBytes
+                          ? `${Math.min(99, Math.round(((updateStatus.downloadedBytes ?? 0) / updateStatus.totalBytes) * 100))}%`
+                          : t('更新中', 'Updating')
+                        : updateStatus.stage === 'verifying'
+                          ? t('校验中', 'Verifying')
+                          : `v${updateStatus.latestVersion ?? ''}`}
                   </span>
                 </button>
               ) : null}
@@ -1476,7 +1550,15 @@ export default function App() {
               findQuery={findQuery}
               findResult={findResult}
               findInputRef={findInputRef}
+              updateStatus={updateStatus}
               onSetRightPanel={setRightPanel}
+              onCheckUpdates={() => {
+                setSettingsTab('core');
+                setView('settings');
+                if (!updateStatus || updateStatus.stage === 'idle' || updateStatus.stage === 'up-to-date' || updateStatus.stage === 'error') {
+                  void api.checkForUpdates?.();
+                }
+              }}
               onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
               onTabsRefresh={refreshTabs}
               onStateRefresh={refreshState}
@@ -1517,6 +1599,7 @@ export default function App() {
             <SettingsView
               snapshot={snapshot}
               logs={logs}
+              updateStatus={updateStatus}
               activeTab={settingsTab}
               onTabChange={setSettingsTab}
               onRefresh={refreshState}

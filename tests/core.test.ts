@@ -12,6 +12,7 @@
  *   3. Real two-node routing through `bin/sing-box.exe run` (Node-A vs Node-B headers)
  */
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
@@ -60,6 +61,8 @@ import { allocateUniqueFilePath, sanitizeDownloadFilename } from '../src/shared/
 import { formatShortcutLabel, matchShortcutInput } from '../src/shared/shortcuts.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { isMacSystemAppBundle } from '../src/main/system/processScanner.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { AppUpdater, buildLinuxUpdateScript, buildMacUpdateScript, buildWindowsUpdateScript, compareSemver, parseSha256Sums, resolveMacAppBundlePath, selectReleaseAsset } from '../src/main/system/appUpdater.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildPosixShellLauncherScript, extractFailingOutboundFromSingboxError, parseMacScutilDirectDns } from '../src/main/core/singboxManager.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -4715,3 +4718,227 @@ resolver #1
     }
   });
 });
+
+describe('Built-in cross-platform auto-updater & download controls (v1.5.12)', () => {
+  test('compareSemver, parseSha256Sums, selectReleaseAsset and resolveMacAppBundlePath handle release metadata cleanly', () => {
+    assert.equal(compareSemver('v1.5.12', '1.5.11'), 1);
+    assert.equal(compareSemver('1.10.0', '1.9.9'), 1);
+    assert.equal(compareSemver('v1.5.11', '1.5.11'), 0);
+    assert.equal(compareSemver('1.5.12-beta.1', '1.5.12'), -1);
+
+    const sha = 'a'.repeat(64);
+    const sums = parseSha256Sums(`# comment\n${sha}  PrismX-Setup-1.5.12-x64.exe\n${'b'.repeat(64)} *PrismX-1.5.12-darwin-arm64.dmg\n`);
+    assert.equal(sums.get('prismx-setup-1.5.12-x64.exe'), sha);
+    assert.equal(sums.get('prismx-1.5.12-darwin-arm64.dmg'), 'b'.repeat(64));
+
+    const sampleAssets = [
+      { name: 'PrismX-Setup-1.5.12-x64.exe', size: 100, browser_download_url: 'https://example.com/setup.exe' },
+      { name: 'PrismX-1.5.12-win-x64-portable.zip', size: 110, browser_download_url: 'https://example.com/win.zip' },
+      { name: 'PrismX-1.5.12-darwin-arm64.dmg', size: 120, browser_download_url: 'https://example.com/mac.dmg' },
+      { name: 'PrismX-1.5.12-linux-x64.tar.gz', size: 130, browser_download_url: 'https://example.com/linux.tar.gz' },
+    ];
+    assert.equal(
+      selectReleaseAsset(sampleAssets, { platform: 'win32', arch: 'x64', isWindowsInstalled: true })?.name,
+      'PrismX-Setup-1.5.12-x64.exe',
+    );
+    assert.equal(
+      selectReleaseAsset(sampleAssets, { platform: 'win32', arch: 'x64', isWindowsInstalled: false })?.name,
+      'PrismX-1.5.12-win-x64-portable.zip',
+    );
+    assert.equal(
+      selectReleaseAsset(sampleAssets, { platform: 'darwin', arch: 'arm64' })?.name,
+      'PrismX-1.5.12-darwin-arm64.dmg',
+    );
+    assert.equal(
+      selectReleaseAsset(
+        [{ name: 'PrismX-1.5.12-darwin-arm64.zip', size: 90, browser_download_url: 'https://example.com/mac.zip' }],
+        { platform: 'darwin', arch: 'arm64' },
+      )?.name,
+      'PrismX-1.5.12-darwin-arm64.zip',
+    );
+    assert.equal(
+      selectReleaseAsset(sampleAssets, { platform: 'linux', arch: 'x64' })?.name,
+      'PrismX-1.5.12-linux-x64.tar.gz',
+    );
+
+    assert.equal(resolveMacAppBundlePath('/Applications/PrismX.app/Contents/MacOS/PrismX'), '/Applications/PrismX.app');
+    assert.equal(resolveMacAppBundlePath('/Volumes/PrismX/PrismX.app/Contents/MacOS/PrismX'), '/Applications/PrismX.app');
+    assert.equal(
+      resolveMacAppBundlePath('/private/var/folders/xx/AppTranslocation/ABC/d/PrismX.app/Contents/MacOS/PrismX'),
+      '/Applications/PrismX.app',
+    );
+  });
+
+  test('buildWindowsUpdateScript, buildMacUpdateScript, and buildLinuxUpdateScript generate valid install commands', () => {
+    const winSetupScript = buildWindowsUpdateScript({
+      pid: 1234,
+      assetPath: 'C:\\Temp\\PrismX-Setup-1.5.12-x64.exe',
+      isPortableZip: false,
+      installDir: 'C:\\Program Files\\PrismX',
+      exePath: 'C:\\Program Files\\PrismX\\PrismX.exe',
+      logPath: 'C:\\Temp\\install.log',
+    });
+    assert.ok(winSetupScript.includes('/SILENT'));
+    assert.ok(winSetupScript.includes('/CLOSEAPPLICATIONS'));
+    assert.ok(winSetupScript.includes('Start-Process -FilePath $exePath'));
+
+    const winZipScript = buildWindowsUpdateScript({
+      pid: 1234,
+      assetPath: 'C:\\Temp\\PrismX-1.5.12-win-x64-portable.zip',
+      isPortableZip: true,
+      installDir: 'D:\\Portable\\PrismX',
+      exePath: 'D:\\Portable\\PrismX\\PrismX.exe',
+      logPath: 'D:\\Temp\\install.log',
+    });
+    assert.ok(winZipScript.includes('Expand-Archive'));
+    assert.ok(winZipScript.includes('robocopy'));
+
+    const macDmgScript = buildMacUpdateScript({
+      pid: 4321,
+      assetPath: '/tmp/PrismX-1.5.12-darwin-arm64.dmg',
+      targetAppPath: '/Applications/PrismX.app',
+      logPath: '/tmp/install.log',
+    });
+    assert.ok(macDmgScript.includes('hdiutil attach'));
+    assert.ok(macDmgScript.includes('ditto'));
+    assert.ok(macDmgScript.includes('xattr -cr'));
+    assert.ok(macDmgScript.includes('open -n'));
+
+    const linuxScript = buildLinuxUpdateScript({
+      pid: 5555,
+      assetPath: '/tmp/PrismX-1.5.12-linux-x64.tar.gz',
+      installDir: '/opt/PrismX',
+      exePath: '/opt/PrismX/prismx',
+      logPath: '/tmp/install.log',
+    });
+    assert.ok(linuxScript.includes('tar -xzf'));
+    assert.ok(linuxScript.includes('nohup "$EXE_PATH"'));
+  });
+
+  test('AppUpdater verifies SHA-256 checksums, rejects corrupt downloads, and persists auto-update settings', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-updater-test-'));
+    try {
+      const payloadBytes = Buffer.from('PrismX synthetic installer binary payload v1.5.12');
+      const goodSha = cryptoHashSha256(payloadBytes);
+      assert.equal(goodSha.length, 64);
+
+      const releaseJson = {
+        tag_name: 'v1.5.12',
+        html_url: 'https://github.com/zzm1234560621-prog/PrismX/releases/tag/v1.5.12',
+        body: 'Release notes for 1.5.12',
+        published_at: '2026-12-08T12:00:00Z',
+        assets: [
+          {
+            name: 'PrismX-Setup-1.5.12-x64.exe',
+            size: payloadBytes.length,
+            browser_download_url: 'https://downloads.example.test/PrismX-Setup-1.5.12-x64.exe',
+          },
+          {
+            name: 'SHA256SUMS.txt',
+            size: 120,
+            browser_download_url: 'https://downloads.example.test/SHA256SUMS.txt',
+          },
+        ],
+      };
+
+      let serveBadChecksum = false;
+      const updater = new AppUpdater({
+        currentVersion: '1.5.11',
+        userDataDir: tmpDir,
+        isPackaged: true,
+        execPath: path.join(tmpDir, 'PrismX.exe'),
+        platform: 'win32',
+        arch: 'x64',
+        fetchUrl: async (url) => {
+          if (url.includes('releases/latest')) {
+            return {
+              response: new Response(JSON.stringify(releaseJson), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              }),
+              viaProxy: 'Mock Proxy',
+            };
+          }
+          if (url.endsWith('SHA256SUMS.txt')) {
+            const digest = serveBadChecksum ? '0'.repeat(64) : goodSha;
+            return {
+              response: new Response(`${digest}  PrismX-Setup-1.5.12-x64.exe\n`, { status: 200 }),
+              viaProxy: 'Mock Proxy',
+            };
+          }
+          return {
+            response: new Response(payloadBytes, {
+              status: 200,
+              headers: { 'content-length': String(payloadBytes.length) },
+            }),
+            viaProxy: 'Mock Proxy',
+          };
+        },
+      });
+
+      const checked = await updater.checkForUpdates();
+      assert.equal(checked.stage, 'available');
+      assert.equal(checked.latestVersion, '1.5.12');
+      assert.equal(checked.viaProxy, 'Mock Proxy');
+
+      serveBadChecksum = true;
+      const badDownload = await updater.downloadUpdate();
+      assert.equal(badDownload.stage, 'error');
+      assert.ok(badDownload.error?.includes('SHA-256'));
+
+      serveBadChecksum = false;
+      const goodDownload = await updater.downloadUpdate();
+      assert.equal(goodDownload.stage, 'downloaded');
+      assert.ok(goodDownload.downloadedPath && fs.existsSync(goodDownload.downloadedPath));
+
+      // Verify cancelDownload mid-flight returns safely to 'available'.
+      const cancellableUpdater = new AppUpdater({
+        currentVersion: '1.5.11',
+        userDataDir: tmpDir,
+        isPackaged: true,
+        execPath: path.join(tmpDir, 'PrismX.exe'),
+        platform: 'win32',
+        arch: 'x64',
+        fetchUrl: async (url, init) => {
+          if (url.includes('releases/latest')) {
+            return {
+              response: new Response(JSON.stringify(releaseJson), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              }),
+            };
+          }
+          await new Promise<void>((_, reject) => {
+            init.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+          });
+          throw new Error('unreachable');
+        },
+      });
+      await cancellableUpdater.checkForUpdates();
+      const pendingDl = cancellableUpdater.downloadUpdate();
+      await new Promise((r) => setTimeout(r, 20));
+      cancellableUpdater.cancelDownload();
+      const afterCancel = await pendingDl;
+      assert.equal(afterCancel.stage, 'available');
+
+      const { StateStore } = await import('../src/main/storage/store');
+      const storeDir = path.join(tmpDir, 'store');
+      fs.mkdirSync(storeDir, { recursive: true });
+      const st = new StateStore(storeDir);
+      st.load();
+      assert.equal(st.getBrowserSettings().autoCheckUpdates, true);
+      assert.equal(st.getBrowserSettings().autoDownloadUpdates, false);
+      st.setBrowserSettings({ ...st.getBrowserSettings(), autoCheckUpdates: false, autoDownloadUpdates: true });
+      st.save();
+      const reloaded = new StateStore(storeDir).load();
+      assert.equal(reloaded.browserSettings.autoCheckUpdates, false);
+      assert.equal(reloaded.browserSettings.autoDownloadUpdates, true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+function cryptoHashSha256(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
+}
