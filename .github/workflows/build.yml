@@ -229,6 +229,9 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **macOS Safari, Mail (Gmail) & Apple Built-in Apps TUN Routing Fix (v1.5.11)**:
+            - **Apple App External XPC Daemons & Cryptexes Support**: Automatically includes external macOS networking daemons (\`com.apple.WebKit.Networking\`, \`nsurlsessiond\`, \`maild\`, \`accountsd\`, \`com.apple.internetaccounts\`, \`com.apple.MailServiceAgent\`, \`CalendarAgent\`, \`AddressBookSourceSync\`, \`appstored\`, \`storeaccountd\`) and Safari Cryptexes paths when routing Safari, Mail (including Gmail IMAP/SMTP + OAuth2), Calendar, Contacts, or App Store through TUN.
+            - **Common Apple Apps Visible by Default**: Shows user-facing macOS built-in apps like \`Mail.app\`, \`Calendar.app\`, \`Contacts.app\`, and \`App Store.app\` in the default Common Apps (\`常用软件\`) list instead of hiding them under System Apps.
           - **Auto-Adopt Dead Loopback Proxy Ports & One-Click Env Clear (v1.5.10)**:
             - **Automatic Dead Proxy Port Takeover**: When TUN starts, automatically detects free loopback ports from system proxy / \`HTTP_PROXY\`/\`HTTPS_PROXY\`/\`ALL_PROXY\`/\`AGY_PROXY_URL\` (e.g. \`127.0.0.1:10808\` left behind after closing \`v2rayN\`) and adopts them as per-app-routed \`mixed\` inbounds inside \`tun-config.json\`, so running apps like \`Antigravity\` never fail with \`actively refused\` and route per process without needing a restart.
             - **One-Click Proxy Env Cleanup**: Adds a **Clear Env Vars** (\`一键清除环境变量\`) button on Windows to remove conflicting User & Machine proxy environment variables automatically.

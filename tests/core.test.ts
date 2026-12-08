@@ -37,7 +37,7 @@ import { getNodeSecurityWarnings } from '../src/shared/nodeSecurity.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { lookupExitInfo, measureNodeDownloadSpeed } from '../src/main/core/nodeTester.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { CN_BYPASS_DOMAIN_SUFFIXES, COUNTRY_AUTO_PORT_START, FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, MAC_DEFAULT_DIRECT_DNS, TUN_DNS_ADDRESS, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, computeCountryAutoPorts, stringifySingboxConfig, validateOutboundNodeForSingbox } from '../src/main/core/configBuilder.ts';
+import { CN_BYPASS_DOMAIN_SUFFIXES, COUNTRY_AUTO_PORT_START, FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, MAC_DEFAULT_DIRECT_DNS, TUN_DNS_ADDRESS, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, computeCountryAutoPorts, matchRuleToProcess, stringifySingboxConfig, validateOutboundNodeForSingbox } from '../src/main/core/configBuilder.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { allocateLocalPort, decodeBase64Flexible, isValidRealityPublicKey, parseProxyInput } from '../src/main/parsers/proxyParser.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -58,6 +58,8 @@ import { AUTOSTART_MINIMIZED_FLAG, applyLinuxAutostart, buildLinuxAutostartDeskt
 import { allocateUniqueFilePath, sanitizeDownloadFilename } from '../src/shared/downloadFilename.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { formatShortcutLabel, matchShortcutInput } from '../src/shared/shortcuts.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { isMacSystemAppBundle } from '../src/main/system/processScanner.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildPosixShellLauncherScript, extractFailingOutboundFromSingboxError, parseMacScutilDirectDns } from '../src/main/core/singboxManager.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -4591,6 +4593,125 @@ resolver #1
     );
     if (SINGBOX_AVAILABLE) {
       assertCheckOk(runSingboxCheck(adoptedTunCfg, 'tun-adopt-10808'), 'TUN config with adopted 127.0.0.1:10808 inbound');
+    }
+  });
+
+  test('routes macOS Safari com.apple.WebKit.Networking XPC process and Cryptexes bundle paths', () => {
+    const [nodeA] = parseClean(vlessRealityUri());
+    const safariRule: AppRouteRule = {
+      id: 'rule_safari',
+      enabled: true,
+      label: 'Safari',
+      matchType: 'process_path',
+      matchValue: '/Applications/Safari.app/Contents/MacOS/Safari',
+      targetNodeId: nodeA.id,
+    };
+
+    assert.deepEqual(
+      matchRuleToProcess(
+        safariRule,
+        '/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking',
+        'com.apple.WebKit.Networking'
+      ),
+      { tier: 2, prefixLen: 0 }
+    );
+
+    const safariTunCfg = buildTunConfig(
+      [nodeA],
+      [safariRule],
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, ipv4OnlyDns: true },
+      'darwin'
+    );
+
+    const regexRule = safariTunCfg.route.rules.find(
+      (r) =>
+        Array.isArray((r as Record<string, unknown>).process_path_regex) &&
+        r.outbound === `out-${nodeA.id}`
+    ) as Record<string, unknown> | undefined;
+    assert.ok(regexRule);
+    const regexes = regexRule.process_path_regex as string[];
+    assert.ok(regexes.includes('^/Applications/Safari\\.app/'));
+    assert.ok(regexes.includes('^/System/Volumes/Data/Applications/Safari\\.app/'));
+    assert.ok(regexes.includes('^/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari\\.app/'));
+
+    const hasWebKitRoute = safariTunCfg.route.rules.some(
+      (r) =>
+        Array.isArray(r.process_name) &&
+        (r.process_name as string[]).includes('com.apple.WebKit.Networking') &&
+        (r.process_name as string[]).includes('nsurlsessiond') &&
+        r.outbound === `out-${nodeA.id}`
+    );
+    assert.ok(hasWebKitRoute, 'Safari TUN route rules must include com.apple.WebKit.Networking and nsurlsessiond');
+
+    const hasWebKitFakeip = safariTunCfg.dns.rules?.some(
+      (r) =>
+        Array.isArray(r['process_name']) &&
+        (r['process_name'] as string[]).includes('com.apple.WebKit.Networking') &&
+        (r['process_name'] as string[]).includes('nsurlsessiond')
+    );
+    assert.ok(hasWebKitFakeip, 'Safari TUN DNS rules must include com.apple.WebKit.Networking and nsurlsessiond');
+
+    if (SINGBOX_AVAILABLE) {
+      assertCheckOk(runSingboxCheck(safariTunCfg, 'darwin-safari-tun'), 'macOS Safari TUN config');
+    }
+  });
+
+  test('routes macOS Apple Mail (+ Gmail OAuth2) XPC daemons and exposes common Apple apps by default', () => {
+    const [nodeA] = parseClean(vlessRealityUri());
+    const mailRule: AppRouteRule = {
+      id: 'rule_mail',
+      enabled: true,
+      label: 'Mail',
+      matchType: 'process_path',
+      matchValue: '/System/Applications/Mail.app/Contents/MacOS/Mail',
+      targetNodeId: nodeA.id,
+    };
+
+    for (const daemon of ['maild', 'accountsd', 'com.apple.WebKit.Networking', 'nsurlsessiond', 'com.apple.internetaccounts']) {
+      assert.deepEqual(
+        matchRuleToProcess(mailRule, `/System/Library/PrivateFrameworks/${daemon}`, daemon),
+        { tier: 2, prefixLen: 0 },
+        `Mail rule should match external daemon ${daemon}`
+      );
+    }
+
+    const mailTunCfg = buildTunConfig(
+      [nodeA],
+      [mailRule],
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, ipv4OnlyDns: true },
+      'darwin'
+    );
+
+    const hasMailRegex = mailTunCfg.route.rules.some(
+      (r) =>
+        Array.isArray((r as Record<string, unknown>).process_path_regex) &&
+        ((r as Record<string, unknown>).process_path_regex as string[]).includes('^/System/Applications/Mail\\.app/') &&
+        r.outbound === `out-${nodeA.id}`
+    );
+    assert.ok(hasMailRegex, 'Mail TUN route rules must include /System/Applications/Mail.app/ regex');
+
+    for (const daemon of ['maild', 'accountsd', 'com.apple.WebKit.Networking', 'nsurlsessiond', 'com.apple.internetaccounts']) {
+      assert.ok(
+        mailTunCfg.route.rules.some(
+          (r) => Array.isArray(r.process_name) && (r.process_name as string[]).includes(daemon) && r.outbound === `out-${nodeA.id}`
+        ),
+        `Mail TUN route rules must include ${daemon}`
+      );
+      assert.ok(
+        mailTunCfg.dns.rules?.some(
+          (r) => Array.isArray(r['process_name']) && (r['process_name'] as string[]).includes(daemon)
+        ),
+        `Mail TUN DNS rules must include ${daemon}`
+      );
+    }
+
+    assert.equal(isMacSystemAppBundle('/System/Applications/Mail.app'), false);
+    assert.equal(isMacSystemAppBundle('/System/Applications/App Store.app'), false);
+    assert.equal(isMacSystemAppBundle('/System/Applications/Utilities/Activity Monitor.app'), true);
+    assert.equal(isMacSystemAppBundle('/Applications/Google Chrome.app'), false);
+
+    if (SINGBOX_AVAILABLE) {
+      assertCheckOk(runSingboxCheck(mailTunCfg, 'darwin-mail-tun'), 'macOS Mail TUN config');
     }
   });
 });

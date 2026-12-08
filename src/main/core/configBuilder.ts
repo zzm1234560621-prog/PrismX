@@ -362,6 +362,47 @@ const COMPANION_PROCESS_NAMES: Record<string, string[]> = {
   'wechat.exe': ['WeChatAppEx.exe', 'wechatappex.exe'],
   'steam.exe': ['steamwebhelper.exe'],
   'steam': ['steamwebhelper'],
+  'safari': [
+    'com.apple.WebKit.Networking',
+    'com.apple.WebKit.WebContent',
+    'com.apple.Safari.SafeBrowsing.Service',
+    'nsurlsessiond',
+  ],
+  'mail': [
+    'maild',
+    'accountsd',
+    'com.apple.WebKit.Networking',
+    'nsurlsessiond',
+    'com.apple.internetaccounts',
+    'com.apple.MailServiceAgent',
+  ],
+  'calendar': ['CalendarAgent', 'accountsd', 'nsurlsessiond', 'com.apple.internetaccounts'],
+  'contacts': ['AddressBookSourceSync', 'accountsd', 'nsurlsessiond', 'com.apple.internetaccounts'],
+  'app store': ['appstored', 'storeaccountd', 'nsurlsessiond', 'com.apple.WebKit.Networking'],
+};
+
+/**
+ * OS-level external daemon helpers that live outside an app's own bundle folder
+ * (e.g. macOS Safari/Mail/Calendar/Contacts/App Store delegate HTTP/OAuth/sync sockets to XPC services).
+ */
+const EXTERNAL_COMPANION_PROCESS_NAMES: Record<string, string[]> = {
+  'safari': [
+    'com.apple.WebKit.Networking',
+    'com.apple.WebKit.WebContent',
+    'com.apple.Safari.SafeBrowsing.Service',
+    'nsurlsessiond',
+  ],
+  'mail': [
+    'maild',
+    'accountsd',
+    'com.apple.WebKit.Networking',
+    'nsurlsessiond',
+    'com.apple.internetaccounts',
+    'com.apple.MailServiceAgent',
+  ],
+  'calendar': ['CalendarAgent', 'accountsd', 'nsurlsessiond', 'com.apple.internetaccounts'],
+  'contacts': ['AddressBookSourceSync', 'accountsd', 'nsurlsessiond', 'com.apple.internetaccounts'],
+  'app store': ['appstored', 'storeaccountd', 'nsurlsessiond', 'com.apple.WebKit.Networking'],
 };
 
 const GENERIC_SHARED_DIRS_RE =
@@ -501,6 +542,15 @@ export function matchRuleToProcess(
     if (candidate.startsWith(prefix)) return { tier: 1, prefixLen: dir.prefixLen };
   }
 
+  // Tier 2: external OS daemon helpers mapped by executable basename (e.g. Safari -> WebKit Networking XPC).
+  const externalCompanions = EXTERNAL_COMPANION_PROCESS_NAMES[processBasename(raw).toLowerCase()];
+  if (externalCompanions && externalCompanions.length > 0) {
+    const candidate = processBasename(name).toLowerCase();
+    if (candidate && externalCompanions.some((c) => c.toLowerCase() === candidate)) {
+      return { tier: 2, prefixLen: 0 };
+    }
+  }
+
   return null;
 }
 
@@ -529,13 +579,31 @@ function buildRuleMatches(rule: AppRouteRule): EmittedRuleMatch[] {
   const matches: EmittedRuleMatch[] = [{ tier: 0, prefixLen: raw.length, match: { [rule.matchType]: pathValues } }];
   const dirInfo = extractDedicatedAppDirRegex(raw);
   if (dirInfo) {
-    const regexes = dirInfo.regex.startsWith('^/Applications/')
-      ? [dirInfo.regex, `^/System/Volumes/Data${dirInfo.regex.slice(1)}`]
-      : [dirInfo.regex];
+    const regexes =
+      dirInfo.regex.startsWith('^/Applications/') || dirInfo.regex.startsWith('^/System/Applications/')
+        ? [dirInfo.regex, `^/System/Volumes/Data${dirInfo.regex.slice(1)}`]
+        : [dirInfo.regex];
+    if (
+      dirInfo.regex === '^/Applications/Safari\\.app/' ||
+      dirInfo.regex === '^/System/Applications/Safari\\.app/'
+    ) {
+      regexes.push(
+        '^/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari\\.app/',
+        '^/System/Cryptexes/App/System/Applications/Safari\\.app/'
+      );
+    }
     matches.push({
       tier: 1,
       prefixLen: dirInfo.prefixLen,
       match: { process_path_regex: regexes },
+    });
+  }
+  const externalCompanions = EXTERNAL_COMPANION_PROCESS_NAMES[processBasename(raw).toLowerCase()] ?? [];
+  if (externalCompanions.length > 0) {
+    matches.push({
+      tier: 2,
+      prefixLen: 0,
+      match: { process_name: externalCompanions },
     });
   }
   return matches;

@@ -322,6 +322,38 @@ async function readMacBundleMetadata(appDir: string): Promise<MacBundleMetadata 
   return { label: label || fallbackLabel, bundleExecutable };
 }
 
+const MAC_COMMON_SYSTEM_APPS = new Set([
+  'safari.app',
+  'mail.app',
+  'app store.app',
+  'calendar.app',
+  'contacts.app',
+  'notes.app',
+  'messages.app',
+  'maps.app',
+  'music.app',
+  'podcasts.app',
+  'tv.app',
+  'books.app',
+  'facetime.app',
+  'news.app',
+  'reminders.app',
+  'weather.app',
+]);
+
+/**
+ * Returns `true` for internal/utility macOS system bundles under `/System/` that
+ * belong under the "System Apps" filter, while keeping everyday user-facing
+ * built-in apps (Safari, Mail, Calendar, App Store, etc.) visible in Common Apps.
+ */
+export function isMacSystemAppBundle(appDir: string): boolean {
+  const normalized = appDir.replace(/\\/g, '/');
+  if (!normalized.startsWith('/System/')) return false;
+  if (normalized.includes('/Utilities/')) return true;
+  const bundleName = path.posix.basename(normalized).toLowerCase();
+  return !MAC_COMMON_SYSTEM_APPS.has(bundleName);
+}
+
 async function scanMacInstalledApps(): Promise<InstalledAppInfo[]> {
   const runningPaths = new Set((await listRunningProcesses()).map((item) => item.path));
   const apps = new Map<string, InstalledAppInfo>();
@@ -344,7 +376,7 @@ async function scanMacInstalledApps(): Promise<InstalledAppInfo[]> {
         name: metadata.bundleExecutable,
         path: execPath,
         running: runningPaths.has(execPath),
-        isSystem: appDir.startsWith('/System/'),
+        isSystem: isMacSystemAppBundle(appDir),
       });
     }
   }
