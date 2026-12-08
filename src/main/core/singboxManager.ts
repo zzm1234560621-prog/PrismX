@@ -15,7 +15,14 @@ import type {
   ProxyNode,
   TunSettings,
 } from '../../shared/types';
-import { buildBrowserConfig, buildTunConfig, computeCountryAutoPorts, stringifySingboxConfig } from './configBuilder';
+import {
+  buildBrowserConfig,
+  buildTunConfig,
+  computeCountryAutoPorts,
+  stringifySingboxConfig,
+  validateOutboundNodeForSingbox,
+  type SingboxConfig,
+} from './configBuilder';
 
 /**
  * sing-box process supervisor.
@@ -88,6 +95,26 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
+}
+
+/**
+ * Identify which node (`out-<id>`) caused a `sing-box check` failure such as
+ * `initialize outbound[60]: decode public_key: ...` or `initialize endpoint[0]: ...`.
+ */
+export function extractFailingOutboundFromSingboxError(
+  errorText: string,
+  config: SingboxConfig
+): { tag: string; nodeId: string } | null {
+  const match = errorText.match(/initialize\s+(outbound|endpoint)\[(\d+)\]/i);
+  if (!match) return null;
+  const kind = match[1].toLowerCase();
+  const idx = Number.parseInt(match[2], 10);
+  if (!Number.isInteger(idx) || idx < 0) return null;
+  const list = kind === 'endpoint' ? (config.endpoints ?? []) : config.outbounds;
+  const entry = list?.[idx];
+  const tag = typeof entry?.tag === 'string' ? entry.tag : '';
+  if (!tag.startsWith('out-')) return null;
+  return { tag, nodeId: tag.slice('out-'.length) };
 }
 
 function shQuote(value: string): string {
@@ -691,17 +718,55 @@ export class SingboxManager {
     this.ensureSingbox();
     await this.stopBrowserCore();
 
+    const rawNodes = Array.isArray(nodes) ? nodes : [];
+    const candidateNodes: ProxyNode[] = [];
+    for (const node of rawNodes) {
+      const invalidReason = validateOutboundNodeForSingbox(node);
+      if (invalidReason) {
+        this.appendLog('browser-core', 'warn', `已跳过配置异常节点「${node.name}」: ${invalidReason}`);
+      } else {
+        candidateNodes.push(node);
+      }
+    }
+    if (rawNodes.length > 0 && candidateNodes.length === 0) {
+      throw new Error('没有可用的有效节点可启动浏览器内核');
+    }
+
     const clashApi = await this.allocateClashApiEndpoint();
-    const config = buildBrowserConfig(nodes, {
-      ...SingboxManager.clashApiOptions(clashApi),
-      enableCountryUrltest: true,
-    });
-    writeJsonAtomic(this.browserConfigPath, config);
-    try {
-      await this.validateConfig(this.browserConfigPath);
-    } catch (error) {
+    let validatedConfig = false;
+    const maxQuarantineAttempts = 20;
+    for (let attempt = 0; attempt <= maxQuarantineAttempts; attempt += 1) {
+      const config = buildBrowserConfig(candidateNodes, {
+        ...SingboxManager.clashApiOptions(clashApi),
+        enableCountryUrltest: true,
+      });
+      writeJsonAtomic(this.browserConfigPath, config);
+      try {
+        await this.validateConfig(this.browserConfigPath);
+        validatedConfig = true;
+        break;
+      } catch (error) {
+        const msg = errorMessage(error);
+        const failing = extractFailingOutboundFromSingboxError(msg, config);
+        if (failing && candidateNodes.length > 1 && attempt < maxQuarantineAttempts) {
+          const badIdx = candidateNodes.findIndex((n) => n.id === failing.nodeId);
+          if (badIdx >= 0) {
+            const [badNode] = candidateNodes.splice(badIdx, 1);
+            this.appendLog(
+              'browser-core',
+              'warn',
+              `已自动隔离异常节点「${badNode.name}」并重新校验: ${msg}`
+            );
+            continue;
+          }
+        }
+        this.browserClashApi = null;
+        throw error;
+      }
+    }
+    if (!validatedConfig) {
       this.browserClashApi = null;
-      throw error;
+      throw new Error('浏览器内核配置校验失败：异常节点过多');
     }
 
     let child: ChildProcess;
@@ -740,10 +805,9 @@ export class SingboxManager {
       this.emitStatus();
     });
 
-    const safeNodes = Array.isArray(nodes) ? nodes : [];
     const ports = [
-      ...safeNodes.map((node) => node.localPort),
-      ...computeCountryAutoPorts(safeNodes).values(),
+      ...candidateNodes.map((node) => node.localPort),
+      ...computeCountryAutoPorts(candidateNodes).values(),
     ].filter((port) => Number.isInteger(port) && port > 0);
 
     try {

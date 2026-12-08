@@ -5,7 +5,12 @@ import {
   rankNodesByQuality,
   resolveTargetNode,
 } from '../../shared/countryGroups';
-import { normalizeWsPathAndEarlyData } from '../parsers/proxyParser';
+import {
+  isValidBase64Key32,
+  isValidRealityPublicKey,
+  normalizeRealityPublicKey,
+  normalizeWsPathAndEarlyData,
+} from '../parsers/proxyParser';
 
 /**
  * sing-box v1.14 configuration builder.
@@ -237,7 +242,84 @@ function toOutbound(node: ProxyNode): OutboundConfig {
       }
     }
   }
+  const rawTls = outbound.tls;
+  if (rawTls && typeof rawTls === 'object' && !Array.isArray(rawTls)) {
+    const tlsObj = rawTls as Record<string, unknown>;
+    const rawReality = tlsObj.reality;
+    if (rawReality && typeof rawReality === 'object' && !Array.isArray(rawReality)) {
+      const realityObj = rawReality as Record<string, unknown>;
+      if (realityObj.enabled && typeof realityObj.public_key === 'string') {
+        const nextReality: Record<string, unknown> = {
+          ...realityObj,
+          public_key: normalizeRealityPublicKey(realityObj.public_key),
+        };
+        if (
+          typeof nextReality.short_id === 'string' &&
+          nextReality.short_id.trim().length > 0 &&
+          !/^[0-9a-fA-F]{1,16}$/.test(nextReality.short_id.trim())
+        ) {
+          delete nextReality.short_id;
+        }
+        base.tls = { ...tlsObj, reality: nextReality };
+      }
+    }
+  }
   return base as unknown as OutboundConfig;
+}
+
+/**
+ * Validate critical cryptographic and endpoint fields before emitting a saved
+ * ProxyNode into sing-box config so one corrupt subscription node cannot fail
+ * `sing-box check` for every other node. Returns `null` when valid.
+ */
+export function validateOutboundNodeForSingbox(node: ProxyNode): string | null {
+  if (!node || !node.singboxOutbound || typeof node.singboxOutbound !== 'object') {
+    return '缺少 singboxOutbound 配置';
+  }
+  const outbound = node.singboxOutbound as Record<string, unknown>;
+  const type = typeof outbound.type === 'string' ? outbound.type.trim().toLowerCase() : '';
+  if (!type) return '缺少 outbound type';
+
+  const tls = outbound.tls;
+  if (tls && typeof tls === 'object' && !Array.isArray(tls)) {
+    const reality = (tls as Record<string, unknown>).reality;
+    if (reality && typeof reality === 'object' && !Array.isArray(reality)) {
+      const realityObj = reality as Record<string, unknown>;
+      if (realityObj.enabled) {
+        const pub = typeof realityObj.public_key === 'string' ? realityObj.public_key : '';
+        if (!pub || !isValidRealityPublicKey(pub)) {
+          return '无效的 Reality public_key（非合法 32 字节 Base64URL）';
+        }
+      }
+    }
+  }
+
+  if (type === 'wireguard') {
+    if (typeof outbound.private_key === 'string' && !isValidBase64Key32(outbound.private_key)) {
+      return '无效的 WireGuard 密钥（非合法 32 字节 Base64）';
+    }
+    const peers = Array.isArray(outbound.peers) ? outbound.peers : [];
+    for (const peer of peers) {
+      if (peer && typeof peer === 'object') {
+        const pk = (peer as Record<string, unknown>).public_key;
+        if (typeof pk === 'string' && !isValidBase64Key32(pk)) {
+          return '无效的 WireGuard 密钥（非合法 32 字节 Base64）';
+        }
+      }
+    }
+    return null;
+  }
+
+  if (outbound.server_port !== undefined) {
+    const server = typeof outbound.server === 'string' ? outbound.server.trim() : '';
+    const port = Number(outbound.server_port);
+    if (!server) return '缺少服务器地址';
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return '无效的服务器端口';
+    }
+  }
+
+  return null;
 }
 
 function splitEndpointsAndOutbounds(nodes: ProxyNode[]): {
@@ -518,7 +600,9 @@ export function buildBrowserConfig(
   nodes: ProxyNode[],
   options?: { clashApi?: SingboxClashApiOptions; enableCountryUrltest?: boolean }
 ): SingboxConfig {
-  const safeNodes = Array.isArray(nodes) ? nodes : [];
+  const safeNodes = (Array.isArray(nodes) ? nodes : []).filter(
+    (node) => validateOutboundNodeForSingbox(node) === null
+  );
 
   const inbounds: InboundConfig[] = safeNodes.map((node) => ({
     type: 'mixed',
@@ -603,7 +687,9 @@ export function buildTunConfig(
   targetPlatform: NodeJS.Platform = process.platform,
   options?: { clashApi?: SingboxClashApiOptions; cacheFilePath?: string }
 ): SingboxConfig {
-  const safeNodes = Array.isArray(nodes) ? nodes : [];
+  const safeNodes = (Array.isArray(nodes) ? nodes : []).filter(
+    (node) => validateOutboundNodeForSingbox(node) === null
+  );
   const safeRules = Array.isArray(rules) ? rules : [];
   // Sort user rules cleanly first, then expand into strict 3-tier precedence:
   //   tier 0: exact `process_path` matches

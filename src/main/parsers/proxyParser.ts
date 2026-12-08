@@ -51,16 +51,39 @@ function splitAlpn(alpnRaw?: string | string[] | null): string[] | undefined {
 
 /**
  * `sing-box check` (1.14.7) accepts Reality public keys only as URL-safe,
- * unpadded base64 (`base64.RawURLEncoding`). Providers occasionally hand out
- * standard base64 (`+`, `/`, `=` padding), which fails the whole config, so
- * normalize the encoding (the underlying 32 bytes are preserved).
+ * unpadded base64 (`base64.RawURLEncoding`) decoding to exactly 32 bytes.
+ * Providers occasionally hand out URL-encoded strings (`%3D`), whitespace, or
+ * standard base64 (`+`, `/`, `=` padding), so normalize first before validating.
  */
-function normalizeRealityPublicKey(value: string): string {
-  const trimmed = value.trim();
+export function normalizeRealityPublicKey(value: string): string {
+  let trimmed = value.trim();
   if (!trimmed) return '';
-  if (/^[A-Za-z0-9_-]+$/.test(trimmed)) return trimmed;
-  const converted = trimmed.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-  return /^[A-Za-z0-9_-]+$/.test(converted) ? converted : trimmed;
+  if (trimmed.includes('%')) {
+    try {
+      trimmed = decodeURIComponent(trimmed).trim();
+    } catch {
+      // Keep raw string so strict validation below can flag invalid input cleanly.
+    }
+  }
+  const stripped = trimmed.replace(/\s+/g, '');
+  if (/^[A-Za-z0-9_-]+$/.test(stripped)) return stripped;
+  const converted = stripped.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  return /^[A-Za-z0-9_-]+$/.test(converted) ? converted : stripped;
+}
+
+export function isValidRealityPublicKey(value: string): boolean {
+  const norm = normalizeRealityPublicKey(value);
+  if (!/^[A-Za-z0-9_-]{43}$/.test(norm)) return false;
+  const buf = Buffer.from(norm, 'base64url');
+  return buf.length === 32 && buf.toString('base64url') === norm;
+}
+
+export function isValidBase64Key32(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || !/^[A-Za-z0-9+/_-]{42,44}={0,2}$/.test(trimmed)) return false;
+  const normalized = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+  return Buffer.from(padded, 'base64').length === 32;
 }
 
 function parsePositiveInt(value: unknown): number | undefined {
@@ -223,10 +246,15 @@ function buildTlsConfig(opts: {
     };
   }
   if (opts.realityPublicKey) {
+    const normKey = normalizeRealityPublicKey(opts.realityPublicKey);
+    if (!isValidRealityPublicKey(normKey)) {
+      throw new Error('无效的 Reality public_key（非合法 32 字节 Base64URL）');
+    }
+    const cleanShortId = opts.realityShortId?.trim();
     tls.reality = {
       enabled: true,
-      public_key: normalizeRealityPublicKey(opts.realityPublicKey),
-      ...(opts.realityShortId ? { short_id: opts.realityShortId } : {}),
+      public_key: normKey,
+      ...(cleanShortId && /^[0-9a-fA-F]{1,16}$/.test(cleanShortId) ? { short_id: cleanShortId } : {}),
     };
     if (!tls.utls) {
       tls.utls = {

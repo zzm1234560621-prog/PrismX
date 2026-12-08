@@ -37,9 +37,9 @@ import { getNodeSecurityWarnings } from '../src/shared/nodeSecurity.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { lookupExitInfo, measureNodeDownloadSpeed } from '../src/main/core/nodeTester.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { CN_BYPASS_DOMAIN_SUFFIXES, COUNTRY_AUTO_PORT_START, FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, computeCountryAutoPorts, stringifySingboxConfig } from '../src/main/core/configBuilder.ts';
+import { CN_BYPASS_DOMAIN_SUFFIXES, COUNTRY_AUTO_PORT_START, FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, computeCountryAutoPorts, stringifySingboxConfig, validateOutboundNodeForSingbox } from '../src/main/core/configBuilder.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { allocateLocalPort, decodeBase64Flexible, parseProxyInput } from '../src/main/parsers/proxyParser.ts';
+import { allocateLocalPort, decodeBase64Flexible, isValidRealityPublicKey, parseProxyInput } from '../src/main/parsers/proxyParser.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { parseAndMergeAppRules, serializeAppRules } from '../src/shared/appRulesCodec.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -59,7 +59,7 @@ import { allocateUniqueFilePath, sanitizeDownloadFilename } from '../src/shared/
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { formatShortcutLabel, matchShortcutInput } from '../src/shared/shortcuts.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { buildPosixShellLauncherScript } from '../src/main/core/singboxManager.ts';
+import { buildPosixShellLauncherScript, extractFailingOutboundFromSingboxError } from '../src/main/core/singboxManager.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { collectProcessEnvProxies } from '../src/main/core/systemProxy.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -4395,5 +4395,111 @@ describe('macOS/POSIX TUN launcher detachment & proxy env conflict detection', (
       { name: 'https_proxy', value: 'http://127.0.0.1:7890', scope: 'process' },
       { name: 'AGY_PROXY_URL', value: 'http://127.0.0.1:10808', scope: 'process' },
     ]);
+  });
+});
+
+describe('Malformed Reality/WireGuard node quarantine & sing-box protection', () => {
+  test('rejects broken Reality public_key into errors[] while keeping healthy sibling nodes', () => {
+    assert.equal(isValidRealityPublicKey(REALITY_PUBLIC_KEY), true);
+    assert.equal(isValidRealityPublicKey('abc%3D'), false);
+    assert.equal(isValidRealityPublicKey('bad!key'), false);
+
+    const broken1 = `vless://${VLESS_UUID}@bad1.example.com:443?security=reality&sni=www.microsoft.com&pbk=abc%3D#Broken1`;
+    const broken2 = `vless://${VLESS_UUID}@bad2.example.com:443?security=reality&sni=www.microsoft.com&pbk=bad!key#Broken2`;
+    const parsed = parseProxyInput([vmessUri(), broken1, broken2, vlessRealityUri()].join('\n'));
+
+    assert.equal(parsed.nodes.length, 2);
+    assert.equal(parsed.errors.length, 2);
+    assert.match(parsed.errors[0], /public_key/);
+  });
+
+  test('filters saved nodes with corrupt Reality public_key from browser & TUN configs so sing-box check succeeds', () => {
+    const healthyNodes = parseClean([vmessUri(), vlessRealityUri()].join('\n'));
+    const corruptSaved = parseClean(vlessRealityUri())[0];
+    corruptSaved.id = 'node_corrupt_reality';
+    corruptSaved.name = 'Broken Saved Reality';
+    const corruptTls = corruptSaved.singboxOutbound.tls as { reality: { public_key: string } };
+    corruptTls.reality.public_key = 'abc=broken!key';
+
+    assert.ok(validateOutboundNodeForSingbox(corruptSaved));
+    assert.equal(validateOutboundNodeForSingbox(healthyNodes[0]), null);
+
+    const allNodes = [...healthyNodes, corruptSaved];
+    const browserCfg = buildBrowserConfig(allNodes, { enableCountryUrltest: true });
+    assert.equal(
+      browserCfg.outbounds.some((o) => o.tag === `out-${corruptSaved.id}`),
+      false,
+      'corrupt saved node must not appear in browser-config outbounds'
+    );
+    assert.equal(
+      browserCfg.inbounds.some((i) => i.tag === `in-${corruptSaved.id}`),
+      false,
+      'corrupt saved node must not appear in browser-config inbounds'
+    );
+
+    const tunCfg = buildTunConfig(allNodes, [
+      {
+        id: 'rule_corrupt_test',
+        enabled: true,
+        label: 'App',
+        matchType: 'process_name',
+        matchValue: 'app.exe',
+        targetNodeId: healthyNodes[0].id,
+      },
+    ], {
+      enabled: true,
+      defaultOutbound: healthyNodes[0].id,
+      strictRoute: false,
+      ipv4OnlyDns: true,
+    });
+    assert.equal(
+      tunCfg.outbounds.some((o) => o.tag === `out-${corruptSaved.id}`),
+      false,
+      'corrupt saved node must not appear in tun-config outbounds'
+    );
+
+    if (SINGBOX_AVAILABLE) {
+      assertCheckOk(runSingboxCheck(browserCfg, 'quarantined-browser'), 'Browser config after quarantine');
+      assertCheckOk(runSingboxCheck(tunCfg, 'quarantined-tun'), 'TUN config after quarantine');
+    }
+  });
+
+  test('extractFailingOutboundFromSingboxError locates exact failing node from sing-box outbound/endpoint index', () => {
+    const sampleConfig = {
+      log: { level: 'info' as const, timestamp: true },
+      dns: { servers: [], final: 'local-dns' },
+      inbounds: [],
+      outbounds: [
+        { type: 'direct', tag: 'direct' },
+        { type: 'vless', tag: 'out-node_good_1' },
+        { type: 'vless', tag: 'out-node_bad_60' },
+      ],
+      endpoints: [
+        { type: 'wireguard', tag: 'out-node_bad_wg' },
+      ],
+      route: { final: 'direct', rules: [] },
+    };
+
+    assert.deepEqual(
+      extractFailingOutboundFromSingboxError(
+        'FATAL[0000] initialize outbound[2]: decode public_key: illegal base64 data at input byte 3',
+        sampleConfig
+      ),
+      { tag: 'out-node_bad_60', nodeId: 'node_bad_60' }
+    );
+    assert.deepEqual(
+      extractFailingOutboundFromSingboxError(
+        'FATAL[0000] initialize endpoint[0]: decode public_key: illegal base64 data at input byte 3',
+        sampleConfig
+      ),
+      { tag: 'out-node_bad_wg', nodeId: 'node_bad_wg' }
+    );
+    assert.equal(
+      extractFailingOutboundFromSingboxError(
+        'FATAL[0000] initialize outbound[0]: direct error',
+        sampleConfig
+      ),
+      null
+    );
   });
 });

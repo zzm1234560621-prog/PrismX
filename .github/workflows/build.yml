@@ -229,6 +229,9 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **Bad Node Quarantine & Strict Reality/WireGuard Key Validation (v1.5.8)**:
+            - **Strict Reality & WireGuard Validation**: Normalizes and validates Reality \`public_key\` (32-byte Base64URL) and WireGuard keys in \`proxyParser\`, routing corrupt nodes cleanly into subscription parse errors without rejecting valid sibling nodes.
+            - **Automatic Per-Node Quarantine**: \`buildBrowserConfig\`, \`buildTunConfig\`, and \`SingboxManager.startBrowserCore()\` automatically filter/quarantine malformed outbounds/endpoints from saved state so a single broken subscription node never crashes \`sing-box check\` or blocks \`Test All\` (\`全部测速\`).
           - **macOS/POSIX Elevated TUN Fix, Boot TUN Reliability, Proxy Env Detection & Cross-Platform Shortcuts (v1.5.7)**:
             - **macOS/POSIX Elevated TUN Detachment**: Double-forks the elevated helper via \`POSIX::setsid\` (ignoring \`SIGHUP\`), enforces \`0644\` status/log permissions against restrictive root \`umask\`, preserves \`tun-core.log\` startup diagnostics with fail-fast errors and DMG/AppTranslocation guidance, and verifies \`ELECTRON_RUN_AS_NODE=1\` + \`tun-helper.cjs\` in CI.
             - **Boot-Time TUN Reliability**: Adds a post-adapter DNS cache flush after \`PrismXTUN\` creation, suppresses \`HTTPS\`/\`SVCB\` DNS lookups under FakeIP, protects cached healthy nodes against boot-offline probe poisoning (with automatic retry), and triggers an immediate health check on \`tun:start\`.
