@@ -101,6 +101,7 @@ let server = null;
 let logStream = null;
 const suspendedForwarding = [];
 let cleanedUpTunState = false;
+let delayedDnsFlushTimer = null;
 
 /* -------------------------------------------------------------------------- */
 /* logging                                                                    */
@@ -371,6 +372,24 @@ function flushSystemDnsCacheSync() {
   }
 }
 
+function clearPostStartDnsFlush() {
+  if (delayedDnsFlushTimer) {
+    clearTimeout(delayedDnsFlushTimer);
+    delayedDnsFlushTimer = null;
+  }
+}
+
+function schedulePostStartDnsFlush() {
+  clearPostStartDnsFlush();
+  delayedDnsFlushTimer = setTimeout(() => {
+    delayedDnsFlushTimer = null;
+    flushSystemDnsCache();
+  }, 1500);
+  if (typeof delayedDnsFlushTimer.unref === 'function') {
+    delayedDnsFlushTimer.unref();
+  }
+}
+
 /**
  * Windows ignores socket interface binding (`IP_UNICAST_IF`) whenever IPv4/IPv6
  * forwarding is enabled on the egress adapter (e.g. Mobile Hotspot / ICS /
@@ -530,6 +549,7 @@ function spawnSingbox() {
   child = record;
   logLine(`[helper] spawned sing-box pid ${proc.pid}`);
   flushSystemDnsCache();
+  schedulePostStartDnsFlush();
   return record;
 }
 
@@ -541,6 +561,7 @@ function shutdown(code) {
   if (exiting) return;
   exiting = true;
   logLine(`[helper] shutting down (code ${code})`);
+  clearPostStartDnsFlush();
 
   if (watchdogTimer) {
     clearInterval(watchdogTimer);
@@ -635,6 +656,7 @@ function sendJson(res, statusCode, payload, done) {
 async function handleReload(res) {
   reloading = true;
   logLine('[helper] reload requested');
+  clearPostStartDnsFlush();
   try {
     const previous = child;
     // Detach first: the old process's exit handler must not clobber the new

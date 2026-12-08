@@ -144,6 +144,22 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     });
   }, [loadScannedApps, refreshSystemProxy]);
 
+  // Poll system proxy status while TUN is running so conflicts (e.g. third-party VPNs) surface immediately.
+  useEffect(() => {
+    if (!coreStatus.tunRunning) return;
+    const onFocus = () => {
+      void refreshSystemProxy();
+    };
+    window.addEventListener('focus', onFocus);
+    const timer = window.setInterval(() => {
+      void refreshSystemProxy();
+    }, 5000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(timer);
+    };
+  }, [coreStatus.tunRunning, refreshSystemProxy]);
+
   // Poll the Clash API every 1.5s while at least one core is running.
   useEffect(() => {
     if (trafficPaused || (!coreStatus.tunRunning && !coreStatus.browserCoreRunning)) return;

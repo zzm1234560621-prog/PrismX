@@ -880,6 +880,7 @@ describe(
         config.dns.rules.map((rule) => rule.server),
         [
           LOCAL_DNS_TAG,
+          undefined,
           LOCAL_DNS_TAG,
           FAKEIP_DNS_TAG,
           `dns-${vless.id}`,
@@ -893,6 +894,13 @@ describe(
           FAKEIP_DNS_TAG,
         ]
       );
+      const httpsSvcbRule = config.dns.rules.find(
+        (rule) => Array.isArray(rule['query_type']) && (rule['query_type'] as string[]).includes('HTTPS')
+      );
+      assert.ok(httpsSvcbRule);
+      assert.deepEqual(httpsSvcbRule['query_type'], ['HTTPS', 'SVCB']);
+      assert.equal(httpsSvcbRule.action, 'predefined');
+      assert.equal(httpsSvcbRule['rcode'], 'NOERROR');
       assert.ok(
         config.route.rules.some(
           (rule) =>
@@ -2084,6 +2092,60 @@ describe('CountryHealthMonitor (auto-refresh & failover)', () => {
     assert.deepEqual(res2.switchedCountries, []);
     assert.equal(reloadSignals, 1);
   });
+
+  test('preserves previously healthy node cache when startup check fails completely offline and retries', async () => {
+    let nodes: ProxyNode[] = [
+      makeNode('us-1', 'US-01', 120),
+      makeNode('jp-1', 'JP-01', 90),
+    ];
+    const rules: AppRouteRule[] = [
+      { id: 'r-us', enabled: true, label: 'AppUS', matchType: 'process_name', matchValue: 'a.exe', targetNodeId: 'country:US' },
+      { id: 'r-jp', enabled: true, label: 'AppJP', matchType: 'process_name', matchValue: 'b.exe', targetNodeId: 'country:JP' },
+    ];
+
+    let offline = true;
+    let mergeCalls = 0;
+    const monitor = new CountryHealthMonitor({
+      getNodes: () => nodes,
+      mergeNodes: (updatedById) => {
+        mergeCalls += 1;
+        nodes = nodes.map((n) => updatedById.get(n.id) ?? n);
+        return nodes;
+      },
+      getActiveTargets: () => ({
+        tabNodeIds: [],
+        appRules: rules,
+        defaultOutbound: 'direct',
+      }),
+      isBrowserCoreRunning: () => true,
+      isManualTestRunning: () => false,
+      startupRetryDelayMs: 60,
+      probeNode: async (node) => {
+        if (offline) {
+          return { ...node, latencyMs: null, testError: '请求超时 (4500ms)', lastTestedAt: Date.now() };
+        }
+        return { ...node, latencyMs: node.id === 'us-1' ? 110 : 85, testError: undefined, lastTestedAt: Date.now() };
+      },
+      onNodesUpdated: async () => {},
+    });
+
+    try {
+      const res1 = await monitor.checkNow('startup');
+      assert.equal(res1.probed, 0);
+      assert.equal(mergeCalls, 0);
+      assert.equal(nodes[0]?.testError, undefined);
+      assert.equal(nodes[0]?.latencyMs, 120);
+
+      // Network recovers before the scheduled startup retry fires.
+      offline = false;
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      assert.equal(mergeCalls, 1);
+      assert.equal(nodes.find((n) => n.id === 'us-1')?.latencyMs, 110);
+      assert.equal(nodes.find((n) => n.id === 'jp-1')?.latencyMs, 85);
+    } finally {
+      monitor.stop();
+    }
+  });
 });
 
 describe('StateStore AI defaults, task session aggregation & debounced flush', () => {
@@ -2675,6 +2737,13 @@ describe('Cross-platform TUN rule ordering, macOS/Linux builders & process parse
       directOnlyTun.dns.servers.some((s) => s.tag === FAKEIP_DNS_TAG),
       false,
       'FakeIP must not be emitted when no proxy nodes are referenced'
+    );
+    assert.equal(
+      directOnlyTun.dns.rules?.some(
+        (r) => Array.isArray(r['query_type']) && (r['query_type'] as string[]).includes('HTTPS')
+      ),
+      false,
+      'HTTPS/SVCB suppression must not be emitted when no proxy nodes are referenced'
     );
     if (SINGBOX_AVAILABLE) {
       assertCheckOk(runSingboxCheck(directOnlyTun, 'direct-only-tun'), 'direct-only TUN config');

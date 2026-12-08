@@ -8,7 +8,7 @@ import {
 } from '../../shared/countryGroups';
 import type { AppRouteRule, ProxyNode } from '../../shared/types';
 
-export type HealthCheckReason = 'scheduled' | 'startup' | 'stale-select';
+export type HealthCheckReason = 'scheduled' | 'startup' | 'stale-select' | 'tun-start';
 
 export interface ActiveTargetsSnapshot {
   tabNodeIds: string[];
@@ -26,6 +26,7 @@ export interface CountryHealthMonitorOptions {
   lookupExitIp?: (nodeId: string) => Promise<ProxyNode | null>;
   onNodesUpdated: (info: { tunTargetChanged: boolean; switchedCountries: string[] }) => Promise<void>;
   onLog?: (message: string) => void;
+  startupRetryDelayMs?: number;
 }
 
 export interface HealthCheckResult {
@@ -168,6 +169,8 @@ export class CountryHealthMonitor {
   private timer?: NodeJS.Timeout;
   private intervalMinutes = 5;
   private inFlight: Promise<HealthCheckResult> | null = null;
+  private startupRetryTimer?: NodeJS.Timeout;
+  private startupRetryCount = 0;
 
   constructor(options: CountryHealthMonitorOptions) {
     this.options = options;
@@ -198,6 +201,11 @@ export class CountryHealthMonitor {
       clearInterval(this.timer);
       this.timer = undefined;
     }
+    if (this.startupRetryTimer) {
+      clearTimeout(this.startupRetryTimer);
+      this.startupRetryTimer = undefined;
+    }
+    this.startupRetryCount = 0;
   }
 
   async checkNow(
@@ -316,6 +324,40 @@ export class CountryHealthMonitor {
     }
 
     if (updatedById.size === 0) {
+      return empty;
+    }
+
+    const succeeded = [...updatedById.values()].filter(
+      (n) => !n.testError && typeof n.latencyMs === 'number' && n.latencyMs > 0,
+    ).length;
+
+    if (succeeded > 0) {
+      this.startupRetryCount = 0;
+      if (this.startupRetryTimer) {
+        clearTimeout(this.startupRetryTimer);
+        this.startupRetryTimer = undefined;
+      }
+    }
+
+    const previouslyHealthy = [...updatedById.keys()].some((id) => {
+      const orig = initialNodes.find((n) => n.id === id);
+      return Boolean(orig && !orig.testError && typeof orig.latencyMs === 'number' && orig.latencyMs > 0);
+    });
+
+    if (reason === 'startup' && succeeded === 0 && updatedById.size >= 2 && previouslyHealthy) {
+      this.options.onLog?.('开机节点巡检全部超时（可能网络尚未就绪），已保留上次节点状态并稍后重试');
+      if (this.startupRetryCount < 2) {
+        this.startupRetryCount += 1;
+        if (this.startupRetryTimer) {
+          clearTimeout(this.startupRetryTimer);
+        }
+        const delayMs = this.options.startupRetryDelayMs ?? 15_000;
+        this.startupRetryTimer = setTimeout(() => {
+          this.startupRetryTimer = undefined;
+          void this.checkNow('startup').catch(() => {});
+        }, delayMs);
+        this.startupRetryTimer.unref?.();
+      }
       return empty;
     }
 

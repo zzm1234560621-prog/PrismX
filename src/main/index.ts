@@ -2490,6 +2490,9 @@ function registerIpcHandlers(): void {
     try {
       const status = await singbox.startTun(store.getNodes(), store.getAppRules(), settings);
       broadcastState();
+      if (healthMonitor) {
+        void healthMonitor.checkNow('tun-start').catch(() => {});
+      }
       return status;
     } catch (err) {
       store.setTunSettings({ enabled: false });

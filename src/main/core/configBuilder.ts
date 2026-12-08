@@ -794,6 +794,11 @@ export function buildTunConfig(
     dnsRules.push({ query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' });
   }
   if (referenced.length > 0) {
+    // Suppress HTTPS/SVCB (type 65/64) records under FakeIP so browsers do not
+    // stall on ISP DNS via svchost.exe or bypass FakeIP via real ipv4hint/ipv6hint.
+    dnsRules.push({ query_type: ['HTTPS', 'SVCB'], action: 'predefined', rcode: 'NOERROR' });
+  }
+  if (referenced.length > 0) {
     // Keep LAN / local suffixes on local DNS before FakeIP rules apply.
     dnsRules.push({
       domain_suffix: ['.local', '.lan', '.home.arpa', '.internal', '.localhost', '.ts.net'],

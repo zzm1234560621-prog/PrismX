@@ -774,6 +774,7 @@ export class SingboxManager {
       const auth = this.helperAuth;
       if (!auth) throw new Error('TUN 助手连接信息丢失，请重新启动 TUN');
       await this.requestTunHelper<{ ok?: boolean }>(auth, 'POST', '/reload', {});
+      await this.flushSystemDnsCache();
       this.appendLog('tun-core', 'info', 'TUN 配置已热重载');
       this.emitStatus();
       return this.getStatus();
@@ -1112,6 +1113,7 @@ export class SingboxManager {
     this.status.tunError = undefined;
     this.appendLog('tun-core', 'info', `TUN 助手已接管 (pid=${payload.pid ?? 'unknown'}, port=${port})`);
     this.startLogTail();
+    await this.flushSystemDnsCache();
     this.emitStatus();
   }
 
