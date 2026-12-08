@@ -229,6 +229,11 @@ jobs:
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
 
           ### Highlights / 更新亮点
+          - **macOS/POSIX Elevated TUN Fix, Boot TUN Reliability, Proxy Env Detection & Cross-Platform Shortcuts (v1.5.7)**:
+            - **macOS/POSIX Elevated TUN Detachment**: Double-forks the elevated helper via \`POSIX::setsid\` (ignoring \`SIGHUP\`), enforces \`0644\` status/log permissions against restrictive root \`umask\`, preserves \`tun-core.log\` startup diagnostics with fail-fast errors and DMG/AppTranslocation guidance, and verifies \`ELECTRON_RUN_AS_NODE=1\` + \`tun-helper.cjs\` in CI.
+            - **Boot-Time TUN Reliability**: Adds a post-adapter DNS cache flush after \`PrismXTUN\` creation, suppresses \`HTTPS\`/\`SVCB\` DNS lookups under FakeIP, protects cached healthy nodes against boot-offline probe poisoning (with automatic retry), and triggers an immediate health check on \`tun:start\`.
+            - **Proxy Env Conflict Detection & Live Polling**: Detects conflicting \`HTTP_PROXY\`/\`HTTPS_PROXY\`/\`ALL_PROXY\`/\`AGY_PROXY_URL\` variables (Machine/User/Process) with one-click copyable clear commands and polls system proxy conflicts while TUN is active.
+            - **Cross-Platform Browser Shortcuts**: Adds unified Windows/Linux/macOS keyboard shortcuts, native macOS application menu, and main-process \`before-input-event\` handling so shortcuts work even when embedded \`WebContentsView\` pages hold focus.
           - **macOS Apple Silicon Packaging & Launch Fix (v1.5.6)**: Preserved relative framework symlinks via \`ditto\` / \`verbatimSymlinks\` (fixing \`DYLD Library not loaded: @rpath/Electron Framework\`), added ad-hoc deep \`codesign\` + strict verification, packaged a proper drag-to-\`Applications\` DMG layout, and added CI DMG + symlink + signature checks.
           - **Clean Fullscreen Exit Recovery (v1.5.5)**:
             - Made `TabManager` fullscreen state self-healing via `this.win.isFullScreen()`, clears `htmlFullscreenTabId` cleanly on `leave-full-screen` / `leave-html-full-screen`, preserves normal `viewportBounds` (`y > 0`) while fullscreen is active, and forces `BrowserWorkspace` to re-measure `#browser-viewport` on `isFullscreen` transitions so the tab strip and toolbar always reappear uncovered.
