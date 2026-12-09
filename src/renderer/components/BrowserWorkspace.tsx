@@ -136,6 +136,7 @@ export interface BrowserWorkspaceProps {
   onFindQuery: (q: string, opts?: { forward?: boolean; findNext?: boolean }) => void;
   onOpenClearData: () => void;
   onOpenSettings: (tab?: 'nodes' | 'subs' | 'core') => void;
+  onOpenAiMode?: () => void;
 }
 
 interface HoverCardState {
@@ -235,6 +236,7 @@ export default function BrowserWorkspace({
   onFindQuery,
   onOpenClearData,
   onOpenSettings,
+  onOpenAiMode,
 }: BrowserWorkspaceProps) {
   const ui = useUi();
   const { t, lang, countryName } = useI18n();
@@ -1708,6 +1710,30 @@ export default function BrowserWorkspace({
                       <span>{t(`下载内容 (${downloads.length})`, `Downloads (${downloads.length})`)}</span>
                     </span>
                     <span className="edge-menu-kbd">{formatShortcutLabel('toggle-downloads', hostPlatform)}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-nav="ai"
+                    className="edge-menu-item"
+                    title={t('AI 多 IP 工作台 · 技能 / 已连接 Agent / 历史 / MCP', 'AI Multi-IP Hub · Skills / Agents / History / MCP')}
+                    onClick={() => {
+                      onSetRightPanel(null);
+                      onOpenAiMode?.();
+                    }}
+                  >
+                    <span className="edge-menu-left">
+                      <BotIcon size={15} />
+                      <span>{t('AI 模式', 'AI Mode')}</span>
+                    </span>
+                    <span className="edge-menu-kbd" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <span
+                        className={`ai-dot${
+                          !agentStatus?.running ? ' is-off' : agentStatus.paused ? ' is-paused' : ''
+                        }`}
+                      />
+                      {t('工作台', 'Hub')}
+                    </span>
                   </button>
 
                   <button

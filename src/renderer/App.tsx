@@ -34,7 +34,6 @@ import {
   AlertIcon,
   ArrowLeftIcon,
   ArrowRightIcon,
-  BotIcon,
   CloseIcon,
   CodeIcon,
   DownloadIcon,
@@ -1458,22 +1457,6 @@ export default function App() {
 
               <button
                 type="button"
-                data-nav="ai"
-                className={`tool-pill-btn${view === 'ai' ? ' is-active' : ''}`}
-                title={t('AI 多 IP 工作台 · 技能 / 已连接 Agent / 历史 / MCP', 'AI Multi-IP Hub · Skills / Agents / History / MCP')}
-                onClick={() => setView((v) => (v === 'ai' ? 'browser' : 'ai'))}
-              >
-                <BotIcon size={15} />
-                <span>{t('AI 模式', 'AI Mode')}</span>
-                <span
-                  className={`ai-dot${
-                    !agentStatus?.running ? ' is-off' : agentStatus.paused ? ' is-paused' : ''
-                  }`}
-                />
-              </button>
-
-              <button
-                type="button"
                 data-nav="routing"
                 className={`tool-pill-btn${view === 'routing' ? ' is-active' : ''}`}
                 title={t('其他软件分流设置 (TUN 虚拟网卡)', 'App Traffic Routing (TUN)')}
@@ -1565,6 +1548,7 @@ export default function App() {
                 data-edge-menu="true"
                 className={`icon-btn${
                   view === 'settings' ||
+                  view === 'ai' ||
                   (view === 'browser' && (rightPanel === 'menu' || rightPanel === 'extensions'))
                     ? ' is-active'
                     : ''
@@ -1641,6 +1625,7 @@ export default function App() {
                 setSettingsTab(tab);
                 setView('settings');
               }}
+              onOpenAiMode={() => setView('ai')}
             />
           ) : view === 'ai' ? (
             <AiHubView
