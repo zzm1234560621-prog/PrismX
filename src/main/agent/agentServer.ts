@@ -391,36 +391,46 @@ export class AgentControlServer {
   private writeEndpointFile(): void {
     const file = this.endpointFilePath;
     if (!file) return;
+    const payload = JSON.stringify(
+      {
+        url: `http://127.0.0.1:${this.actualPort}`,
+        port: this.actualPort,
+        requireAuth: this.settings.requireAuth,
+        token: this.settings.requireAuth ? this.settings.authToken : undefined,
+        cdpPort: this.settings.cdpPort,
+        pid: process.pid,
+        updatedAt: Date.now(),
+      },
+      null,
+      2
+    );
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(
-        file,
-        JSON.stringify(
-          {
-            url: `http://127.0.0.1:${this.actualPort}`,
-            port: this.actualPort,
-            requireAuth: this.settings.requireAuth,
-            token: this.settings.requireAuth ? this.settings.authToken : undefined,
-            cdpPort: this.settings.cdpPort,
-            pid: process.pid,
-            updatedAt: Date.now(),
-          },
-          null,
-          2
-        ),
-        // The file carries the API token: keep it owner-only. `mode` only applies when the
-        // file is created, so re-apply it for installations that predate this fix.
-        { encoding: 'utf8', mode: 0o600 }
-      );
-      if (process.platform !== 'win32') {
-        try {
-          fs.chmodSync(file, 0o600);
-        // TODO(lint): swallowed error needs review — a failed chmod leaves the
-        // API-token endpoint file readable by other local users on POSIX.
-        // eslint-disable-next-line no-empty -- suspected bug, see report
-        } catch {}
+      // The file carries the API token, so it must never be group/other
+      // readable. `mode` is only honoured when a file is *created*, so a
+      // leftover endpoint file from an older install keeps whatever permissions
+      // it already had -- deleting it first is what actually fixes upgrades
+      // (a plain chmod could fail silently, leaving the token exposed).
+      fs.rmSync(file, { force: true });
+      fs.writeFileSync(file, payload, { encoding: 'utf8', mode: 0o600 });
+      if (process.platform !== 'win32' && (fs.statSync(file).mode & 0o777) !== 0o600) {
+        // An unusual umask or filesystem can still widen the mode. Fail closed:
+        // a discovered-endpoint convenience file is not worth a readable bearer
+        // token, and the UI's "Copy MCP JSON" still hands the exact config over.
+        fs.rmSync(file, { force: true });
+        console.warn(
+          '[agent] agent-endpoint.json could not be restricted to 0600; removed it. Use "Copy MCP JSON" for the MCP configuration.'
+        );
       }
-    } catch { /* endpoint file is a convenience; the server runs without it */ }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[agent] could not write agent-endpoint.json (${reason}); MCP clients must use the config from "Copy MCP JSON".`
+      );
+      try {
+        fs.rmSync(file, { force: true });
+      } catch { /* the file may not exist, or the directory is not writable */ }
+    }
   }
 
   private removeEndpointFile(): void {
