@@ -102,6 +102,22 @@ try {
     fs.copyFileSync(icoSrc, path.join(stagingDir, 'resources', 'prismx.ico'));
   }
 
+  // License texts must travel with every redistributed build: MIT for PrismX
+  // itself, GPL-3.0 for the bundled sing-box core. They land under
+  // `resources/licenses` rather than the bundle root so they never overwrite
+  // the `LICENSE` / `LICENSES.chromium.html` that the Electron dist ships.
+  const licenseOutDir = path.join(stagingDir, 'resources', 'licenses');
+  fs.mkdirSync(licenseOutDir, { recursive: true });
+  fs.copyFileSync(path.join(root, 'LICENSE'), path.join(licenseOutDir, 'PrismX-MIT.txt'));
+  fs.copyFileSync(
+    path.join(root, 'THIRD_PARTY_NOTICES.md'),
+    path.join(licenseOutDir, 'THIRD_PARTY_NOTICES.md')
+  );
+  fs.copyFileSync(
+    path.join(root, 'licenses', 'sing-box-GPL-3.0.txt'),
+    path.join(licenseOutDir, 'sing-box-GPL-3.0.txt')
+  )
+
   let movedOldToBackup = false;
   if (fs.existsSync(outDir)) {
     try {

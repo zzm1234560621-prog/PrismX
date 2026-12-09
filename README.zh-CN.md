@@ -305,6 +305,20 @@ PrismX/
 
 ---
 
+## 📄 许可证
+
+PrismX 自身源码采用 **[MIT 许可证](LICENSE)** 发布。
+
+编译后的安装包还会一并分发若干第三方程序，各自带有独立许可 —— 其中最关键的是 **sing-box 网络核心，采用 GPL-3.0**。PrismX 不链接、不修改 sing-box，而是把上游 v1.14.7 的官方二进制作为独立子进程运行。每个打包产物都会在 `resources/licenses/` 下附带：
+
+- `PrismX-MIT.txt` —— 本项目自身的 MIT 许可证
+- `THIRD_PARTY_NOTICES.md` —— 组件清单、锁定版本与 GPL 义务说明
+- `sing-box-GPL-3.0.txt` —— GPL-3.0 全文
+
+如果你要再分发 PrismX 的构建产物，请把这些文件一并带走。完整的合规清单（对应源码地址、打包规则、不可附加的限制）见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
 ## 🩹 v1.5.19 — 修复 Windows 内置更新"更新了但还是旧版本"
 
 **更新跑了，版本却没变**

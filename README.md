@@ -162,6 +162,9 @@ npm.cmd start
 | `npm.cmd run typecheck` | Run TypeScript type check across main, preload, MCP, renderer, and shared modules (`tsc --noEmit`). |
 | `npm.cmd run build` | Bundle `dist/main/index.cjs`, `dist/preload/index.cjs`, `dist/mcp/server.cjs`, and `dist/renderer/`. |
 | `npm.cmd test` | Run all **20+ test suites (80+ checks)** covering proxy parsing (`?ed=`, Hysteria2 bw), security warnings, `safeStorage` encryption, `urltest`/`bypassCn`/QUIC config generation, real `sing-box check/run`, extensions, MCP/HTTP, failover, autostart, bookmark import/export & speed probing. |
+| `npm run lint` | ESLint 9 flat config across `src/`, `tests/` and `scripts/` (typescript-eslint recommended + `no-empty`, `no-explicit-any`, `ban-ts-comment`, `no-console`). See `eslint-baseline.md` for the current rule census. |
+| `npm run test:e2e` | Playwright end-to-end smoke: boots the real Electron app, drives a real tab over CDP, asserts page load / error-page recovery / tab lifecycle. |
+| `npm run test:e2e:creepjs` | Fingerprint-honesty check against the external [CreepJS](https://github.com/abrahamjuliot/creepjs) detector (auto-skips when the network is unavailable). |
 | `electron . --smoke-test` | Boot Electron headlessly to verify IPC registration, `TabManager`, `ExtensionManager`, and `sing-box` lifecycle (`SMOKE_TEST_OK`). |
 | `npm.cmd run package:win` | Package standalone portable Windows build into `release/PrismX-win-x64/PrismX.exe`. |
 | `npm.cmd run package:installer` | Package Windows build and compile `release/PrismX-Setup-<version>-x64.exe` + portable `.zip` + `SHA256SUMS.txt` via Inno Setup 6. |
@@ -302,6 +305,20 @@ PrismX/
 ## ⚠️ Disclaimer
 
 PrismX is built strictly for legitimate network engineering, multi-region QA testing, localization verification, isolated browser workspaces, and AI agent research. Users are solely responsible for complying with applicable local laws, network policies, and target service terms of use.
+
+---
+
+## 📄 License
+
+PrismX's own source code is released under the **[MIT License](LICENSE)**.
+
+The compiled desktop builds also redistribute third-party programs that carry their own terms — most importantly the **sing-box** network core, which is **GPL-3.0**. PrismX does not link against or modify sing-box; it runs the upstream v1.14.7 binary as a separate child process. Every packaged build ships `resources/licenses/` containing:
+
+- `PrismX-MIT.txt` — this project's MIT license
+- `THIRD_PARTY_NOTICES.md` — component list, pinned versions and GPL obligations
+- `sing-box-GPL-3.0.txt` — verbatim GPL-3.0 text
+
+If you redistribute a PrismX build, carry those files with it. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the full compliance checklist (corresponding-source URLs, bundling rules, what not to restrict).
 
 ---
 

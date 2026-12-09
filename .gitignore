@@ -5,3 +5,11 @@ bin/
 *.log
 .DS_Store
 Thumbs.db
+
+# Test / tooling scratch output
+_tmptest/
+_e2etmp/
+test-results/
+playwright-report/
+eslint-raw.json
+
