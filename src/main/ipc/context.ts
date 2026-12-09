@@ -51,6 +51,9 @@ export interface MainCtx {
   readonly singbox: SingboxManager;
   readonly extensionManager: ExtensionManager;
   readonly agentServer: AgentControlServer | null;
+  readonly isSmokeTest: boolean;
+  readonly capturePreviewDir: string | null;
+  bootCoreTask: Promise<void> | null;
 
   healthMonitor: CountryHealthMonitor | null;
   subAutoRefresher: SubscriptionAutoRefresher | null;

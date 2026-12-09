@@ -5,21 +5,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  app,
-  BrowserWindow,
-  dialog,
-  Menu,
-  nativeImage,
-  safeStorage,
-  screen,
-  session,
-  Tray,
-} from 'electron';
+import { app, BrowserWindow, dialog, safeStorage, session } from 'electron';
 
 import { extractCountryCode, resolveTargetNode } from '../shared/countryGroups';
 import { sanitizeChromeUserAgent } from '../shared/fingerprintProfile';
-import { matchShortcutInput, type ShortcutAction } from '../shared/shortcuts';
 import type {
   AgentActionLogEntry,
   AgentServerStatus,
@@ -33,8 +22,6 @@ import type {
   LogEntry,
   PermissionRequestPayload,
   SecretStorageInfo,
-  SessionSnapshot,
-  SessionTabRecord,
 } from '../shared/types';
 import { AgentControlServer } from './agent/agentServer';
 import type { AgentTabInfo } from './agent/agentServer';
@@ -46,28 +33,20 @@ import {
 } from './agent/pageBridge';
 import { ExtensionManager } from './browser/extensionManager';
 import { HOME_URL, TabManager } from './browser/tabManager';
-import type { DetachedTab } from './browser/tabManager';
 import { CountryHealthMonitor } from './core/countryHealthMonitor';
 import { SingboxManager } from './core/singboxManager';
 import { SubscriptionAutoRefresher } from './core/subscriptionRefresher';
 import { restoreSystemProxy } from './core/systemProxy';
 import { parseProxyInput } from './parsers/proxyParser';
 import { createDefaultAiSettings, StateStore } from './storage/store';
-import { collectKeepPartitions, planPartitionGc } from './storage/partitionGc';
 import { buildAgentHostAdapter, buildHomeSnapshot, registerAgentIpc } from './ipc/agent';
 import type { MainCtx, WindowContext } from './ipc/context';
 import { applyAutoLaunchSetting, isLaunchedMinimized } from './system/autoLaunch';
-import {
-  createTrayIconRgba,
-  decideCloseShortcutBehavior,
-  shouldHideLastWindowToBackground,
-  type WindowViewId,
-} from './system/backgroundMode';
 import { describeSecretStorage } from './system/secretStorage';
 import { getInstalledApps, registerAppsIpc } from './ipc/apps';
 import { disposeAppUpdater, initAppUpdater, registerSystemIpc, startUpdateScheduler, syncAllSessionsExtensions } from './ipc/system';
-import { assertAssetConcurrency, clearStartupHealthTimer, expireAssets, findAssetByRuntimeId, getRuntimeNodes, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, registerRouterIpc, startAssetAutoRotation, startBrowserCoreSafely, startTunRouting, stopAssetAutoRotation, stopTunRouting } from './ipc/router';
-import { closeTabInContext, detachTabToStandaloneWindow, registerBrowserIpc } from './ipc/browser';
+import { assertAssetConcurrency, clearStartupHealthTimer, expireAssets, findAssetByRuntimeId, getRuntimeNodes, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, registerRouterIpc, startAssetAutoRotation, startBrowserCoreSafely, stopAssetAutoRotation } from './ipc/router';
+import { registerBrowserIpc } from './ipc/browser';
 import { createBrowserWindow, destroyTray, hasTray, initSystemTray, persistSessionSnapshot, pruneStalePartitions, refreshSystemTray, resolveRendererHtml, restoreOrCreateMainWindow, setupApplicationMenu } from './system/appShell';
 
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
@@ -210,15 +189,12 @@ if (!isSmokeTest && !capturePreviewDir && bootAiSettings.cdpEnabled) {
 }
 
 const windows = new Map<number, WindowContext>();
-let windowSeq = 0;
 let store: StateStore;
 let singbox: SingboxManager;
 let extensionManager: ExtensionManager;
 let agentServer: AgentControlServer | null = null;
 let isShuttingDown = false;
 let isForceQuitting = false;
-let appTray: Tray | null = null;
-let hasLoggedBackgroundHide = false;
 let healthMonitor: CountryHealthMonitor | null = null;
 let subAutoRefresher: SubscriptionAutoRefresher | null = null;
 let downloadsList: DownloadItem[] = [];
@@ -240,6 +216,14 @@ const mainCtx: MainCtx = {
   },
   get agentServer() {
     return agentServer;
+  },
+  isSmokeTest,
+  capturePreviewDir,
+  get bootCoreTask() {
+    return bootCoreTask;
+  },
+  set bootCoreTask(value) {
+    bootCoreTask = value;
   },
   get healthMonitor() {
     return healthMonitor;
@@ -292,7 +276,7 @@ const mainCtx: MainCtx = {
   assertAssetConcurrency: (nodeId) => assertAssetConcurrency(mainCtx, nodeId),
   recordAssetAudit: (asset, action, extra) => recordAssetAudit(mainCtx, asset, action, extra),
   syncAllSessionsExtensions: () => syncAllSessionsExtensions(mainCtx),
-  createBrowserWindow,
+  createBrowserWindow: (options) => createBrowserWindow(mainCtx, options),
 };
 
 
@@ -377,9 +361,7 @@ function sendToAllWindows(channel: string, payload: unknown): void {
 
 function broadcastState(): void {
   sendToAllWindows('events:stateUpdated', buildSnapshot());
-  if (appTray) {
-    refreshSystemTray(mainCtx);
-  }
+  refreshSystemTray(mainCtx);
 }
 
 function broadcastLog(entry: LogEntry): void {
@@ -484,7 +466,6 @@ function appendAppLog(level: LogEntry['level'], message: string): void {
 // Session restore, partitions & permissions (post-review feature work)
 // ---------------------------------------------------------------------------
 
-let sessionPersistTimer: NodeJS.Timeout | null = null;
 
 function firstWindowContext(): WindowContext | undefined {
   for (const ctx of windows.values()) {
@@ -514,6 +495,11 @@ function registerIpcHandlers(): void {
 
 async function runSmokeTest(): Promise<void> {
   const tempUserData = fs.mkdtempSync(path.join(os.tmpdir(), 'multiroute-smoke-'));
+  // Redirect Chromium's own profile too, not just the StateStore: without this
+  // the smoke run writes cache/Partitions into the *real* userData directory,
+  // which corrupts or locks a PrismX instance the user has open on the same
+  // machine (and makes the "headless" CI run depend on a writable live profile).
+  app.setPath('userData', tempUserData);
   try {
     store = new StateStore(tempUserData);
     store.load();
@@ -748,11 +734,14 @@ async function runSmokeTest(): Promise<void> {
     await singbox?.shutdown().catch(() => {});
     app.exit(1);
   } finally {
-    fs.rmSync(tempUserData, { recursive: true, force: true });
+    // Chromium can still hold handles inside the redirected profile while the app
+    // is shutting down, so this is best-effort: never let cleanup failures mask
+    // the actual smoke/preview result.
+    try {
+      fs.rmSync(tempUserData, { recursive: true, force: true });
+    } catch { /* OS temp directories are reaped eventually */ }
   }
 }
-
-const lastShortcutByWindow = new Map<number, { action: ShortcutAction; at: number }>();
 
 async function initApp(): Promise<void> {
   const userDataDir = app.getPath('userData');
@@ -905,6 +894,9 @@ async function initApp(): Promise<void> {
 
 async function runPreviewCapture(outDir: string): Promise<void> {
   const tempUserData = fs.mkdtempSync(path.join(os.tmpdir(), 'multiroute-preview-'));
+  // Same reason as runSmokeTest: keep Chromium's cache and partitions out of the
+  // user's real profile while the preview build drives a throwaway window.
+  app.setPath('userData', tempUserData);
   try {
     fs.mkdirSync(outDir, { recursive: true });
     store = new StateStore(tempUserData);
@@ -1046,7 +1038,12 @@ async function runPreviewCapture(outDir: string): Promise<void> {
     await singbox?.shutdown().catch(() => {});
     app.exit(1);
   } finally {
-    fs.rmSync(tempUserData, { recursive: true, force: true });
+    // Chromium can still hold handles inside the redirected profile while the app
+    // is shutting down, so this is best-effort: never let cleanup failures mask
+    // the actual smoke/preview result.
+    try {
+      fs.rmSync(tempUserData, { recursive: true, force: true });
+    } catch { /* OS temp directories are reaped eventually */ }
   }
 }
 
@@ -1095,12 +1092,7 @@ app.on('before-quit', (event) => {
   event.preventDefault();
   void (async () => {
     try {
-      if (appTray) {
-        try {
-          appTray.destroy();
-        } catch { /* tray may already be gone (macOS menu bar teardown); shutdown must continue regardless */ }
-        appTray = null;
-      }
+      destroyTray();
       clearStartupHealthTimer();
       disposeAppUpdater();
       healthMonitor?.stop();
@@ -1129,7 +1121,7 @@ app.on('window-all-closed', () => {
     return;
   }
   const keepBg = store ? store.getBrowserSettings().keepRunningInBackground !== false : false;
-  if (process.platform === 'darwin' || (keepBg && Boolean(appTray))) {
+  if (process.platform === 'darwin' || (keepBg && hasTray())) {
     return;
   }
   app.quit();
