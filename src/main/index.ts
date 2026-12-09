@@ -127,6 +127,7 @@ import {
 } from './system/backgroundMode';
 import { listRunningProcesses, scanInstalledApps } from './system/processScanner';
 import { describeSecretStorage } from './system/secretStorage';
+import { getInstalledApps, registerAppsIpc } from './ipc/apps';
 
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
@@ -283,8 +284,6 @@ let healthMonitor: CountryHealthMonitor | null = null;
 let startupHealthTimer: NodeJS.Timeout | null = null;
 let clashApiClient: ClashApiClient | null = null;
 let subAutoRefresher: SubscriptionAutoRefresher | null = null;
-let cachedInstalledApps: InstalledAppInfo[] | null = null;
-let pendingAppScan: Promise<InstalledAppInfo[]> | null = null;
 const pendingExitLookups = new Map<string, Promise<ProxyNode | null>>();
 let downloadsList: DownloadItem[] = [];
 let appUpdater: AppUpdater | null = null;
@@ -830,24 +829,6 @@ function initSubscriptionAutoRefresher(): void {
     },
   });
   subAutoRefresher.start();
-}
-
-async function getInstalledApps(forceRefresh = false): Promise<InstalledAppInfo[]> {
-  if (!forceRefresh && cachedInstalledApps) {
-    return cachedInstalledApps;
-  }
-  if (pendingAppScan) {
-    return pendingAppScan;
-  }
-  pendingAppScan = scanInstalledApps()
-    .then((apps) => {
-      cachedInstalledApps = apps;
-      return apps;
-    })
-    .finally(() => {
-      pendingAppScan = null;
-    });
-  return pendingAppScan;
 }
 
 function appendAppLog(level: LogEntry['level'], message: string): void {
@@ -2290,6 +2271,8 @@ function registerExtendedIpcHandlers(): void {
 }
 
 function registerIpcHandlers(): void {
+  registerAppsIpc(mainCtx);
+
   registerAgentIpc(mainCtx);
 
   ipcMain.handle('app:getState', () => buildSnapshot());
@@ -3296,156 +3279,6 @@ function registerIpcHandlers(): void {
     }
   );
 
-  // App Routing & TUN
-  ipcMain.handle('apps:listProcesses', () => listRunningProcesses());
-  ipcMain.handle('apps:scanInstalled', (_event, forceRefresh?: boolean) =>
-    getInstalledApps(Boolean(forceRefresh))
-  );
-  ipcMain.handle('apps:pickExe', async (event) => {
-    const parentWin = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
-    const dialogOpts: Electron.OpenDialogOptions =
-      process.platform === 'win32'
-        ? {
-            title: '选择要分流的应用程序 (.exe)',
-            properties: ['openFile'],
-            filters: [
-              { name: 'Windows 可执行程序', extensions: ['exe'] },
-              { name: '所有文件', extensions: ['*'] },
-            ],
-          }
-        : process.platform === 'darwin'
-          ? {
-              title: '选择要分流的应用程序 (.app 或可执行文件)',
-              properties: ['openFile'],
-              filters: [{ name: 'macOS 应用 / 可执行文件', extensions: ['app', '*'] }],
-            }
-          : {
-              title: '选择要分流的可执行程序',
-              properties: ['openFile'],
-              filters: [{ name: '所有文件', extensions: ['*'] }],
-            };
-
-    const res = parentWin
-      ? await dialog.showOpenDialog(parentWin, dialogOpts)
-      : await dialog.showOpenDialog(dialogOpts);
-    if (res.canceled || res.filePaths.length === 0) return null;
-    let exePath = res.filePaths[0];
-    let displayName = path.basename(exePath);
-
-    if (process.platform === 'darwin' && exePath.toLowerCase().endsWith('.app')) {
-      try {
-        if (fs.statSync(exePath).isDirectory()) {
-          const macOsDir = path.join(exePath, 'Contents', 'MacOS');
-          const plistPath = path.join(exePath, 'Contents', 'Info.plist');
-          let execName = '';
-          if (fs.existsSync(plistPath)) {
-            const plistRaw = fs.readFileSync(plistPath, 'utf8');
-            const m = /<key>\s*CFBundleExecutable\s*<\/key>\s*<string>\s*([^<]+?)\s*<\/string>/i.exec(plistRaw);
-            if (m?.[1]) execName = m[1].trim();
-          }
-          if (!execName && fs.existsSync(macOsDir)) {
-            execName = fs.readdirSync(macOsDir)[0] ?? '';
-          }
-          const candidate = execName ? path.join(macOsDir, execName) : '';
-          if (candidate && fs.existsSync(candidate)) {
-            displayName = path.basename(exePath, '.app');
-            exePath = candidate;
-          }
-        }
-      } catch {
-        // Keep selected path if .app inspection fails
-      }
-    }
-
-    return {
-      name: displayName,
-      path: exePath,
-    };
-  });
-
-  ipcMain.handle('apps:addRule', async (_event, rule: Omit<AppRouteRule, 'id'>) => {
-    const newRule: AppRouteRule = {
-      ...rule,
-      id: `rule_${crypto.randomBytes(5).toString('hex')}`,
-    };
-    store.setAppRules([...store.getAppRules(), newRule]);
-    if (singbox.getStatus().tunRunning) {
-      await singbox.reloadTun(getRuntimeNodes(), store.getAppRules(), store.getTunSettings());
-    }
-    ensureTargetFreshInBackground(newRule.targetNodeId);
-    broadcastState();
-    return newRule;
-  });
-
-  ipcMain.handle('apps:updateRule', async (_event, rule: AppRouteRule) => {
-    store.setAppRules(store.getAppRules().map((r) => (r.id === rule.id ? rule : r)));
-    if (singbox.getStatus().tunRunning) {
-      await singbox.reloadTun(getRuntimeNodes(), store.getAppRules(), store.getTunSettings());
-    }
-    ensureTargetFreshInBackground(rule.targetNodeId);
-    broadcastState();
-  });
-
-  ipcMain.handle('apps:deleteRule', async (_event, ruleId: string) => {
-    store.setAppRules(store.getAppRules().filter((r) => r.id !== ruleId));
-    if (singbox.getStatus().tunRunning) {
-      await singbox.reloadTun(getRuntimeNodes(), store.getAppRules(), store.getTunSettings());
-    }
-    broadcastState();
-  });
-
-  ipcMain.handle('apps:exportRules', async (event) => {
-    const win = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
-    const rules = store.getAppRules();
-    const nodes = getRuntimeNodes();
-    const dialogOpts: Electron.SaveDialogOptions = {
-      title: '导出软件分流规则',
-      defaultPath: `prismx-app-rules-${new Date().toISOString().slice(0, 10)}.json`,
-      filters: [{ name: 'JSON 规则文件', extensions: ['json'] }],
-    };
-    const res = win
-      ? await dialog.showSaveDialog(win, dialogOpts)
-      : await dialog.showSaveDialog(dialogOpts);
-    if (res.canceled || !res.filePath) {
-      return { canceled: true, count: 0 };
-    }
-    fs.writeFileSync(res.filePath, serializeAppRules(rules, nodes), 'utf8');
-    appendAppLog('info', `已导出 ${rules.length} 条软件分流规则至 ${res.filePath}`);
-    return { savedPath: res.filePath, count: rules.length };
-  });
-
-  ipcMain.handle('apps:importRules', async (event, mode: 'merge' | 'replace' = 'merge') => {
-    const win = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
-    const dialogOpts: Electron.OpenDialogOptions = {
-      title: '导入软件分流规则',
-      properties: ['openFile'],
-      filters: [{ name: 'JSON 规则文件', extensions: ['json'] }],
-    };
-    const res = win
-      ? await dialog.showOpenDialog(win, dialogOpts)
-      : await dialog.showOpenDialog(dialogOpts);
-    if (res.canceled || !res.filePaths[0]) {
-      return { canceled: true, added: 0, updated: 0, skipped: 0, warnings: [] };
-    }
-    const rawJson = fs.readFileSync(res.filePaths[0], 'utf8');
-    const merged = parseAndMergeAppRules(rawJson, store.getAppRules(), getRuntimeNodes(), mode);
-    store.setAppRules(merged.rules);
-    if (singbox.getStatus().tunRunning) {
-      await singbox.reloadTun(getRuntimeNodes(), store.getAppRules(), store.getTunSettings());
-    }
-    broadcastState();
-    appendAppLog(
-      'info',
-      `导入软件规则：新增 ${merged.added}，更新 ${merged.updated}，跳过 ${merged.skipped}`
-    );
-    return {
-      added: merged.added,
-      updated: merged.updated,
-      skipped: merged.skipped,
-      warnings: merged.warnings,
-    };
-  });
-
   ipcMain.handle('traffic:getSnapshot', async () => {
     if (!clashApiClient) {
       clashApiClient = new ClashApiClient();
@@ -3548,52 +3381,6 @@ function registerIpcHandlers(): void {
     return next;
   });
 
-  // Frameless Edge/Chrome window controls (scoped per window + new window)
-  ipcMain.handle(
-    'window:createNew',
-    async (_event, options?: { url?: string; nodeId?: string; incognito?: boolean }) => {
-      await createBrowserWindow({ initialTab: options });
-    }
-  );
-  ipcMain.handle('window:minimize', (event) => {
-    getWindowContext(event)?.win.minimize();
-  });
-  ipcMain.handle('window:toggleMaximize', (event) => {
-    const win = getWindowContext(event)?.win;
-    if (!win) return false;
-    if (win.isMaximized()) {
-      win.unmaximize();
-      return false;
-    }
-    win.maximize();
-    return true;
-  });
-  ipcMain.handle('window:toggleFullscreen', (event) => {
-    const win = getWindowContext(event)?.win;
-    if (!win) return false;
-    const next = !win.isFullScreen();
-    win.setFullScreen(next);
-    return next;
-  });
-  ipcMain.handle('window:close', (event) => {
-    getWindowContext(event)?.win.close();
-  });
-  ipcMain.handle('window:isMaximized', (event) =>
-    Boolean(getWindowContext(event)?.win.isMaximized())
-  );
-  ipcMain.handle('window:isFullscreen', (event) =>
-    Boolean(getWindowContext(event)?.win.isFullScreen())
-  );
-  ipcMain.handle('window:setTheme', (event, theme: 'light' | 'dark') => {
-    getWindowContext(event)?.tabManager.setThemeBackground(theme === 'dark' ? 'dark' : 'light');
-  });
-  ipcMain.handle('window:setActiveView', (event, view: string) => {
-    const ctx = getWindowContext(event);
-    if (!ctx) return;
-    if (view === 'browser' || view === 'ai' || view === 'routing' || view === 'settings') {
-      ctx.activeView = view;
-    }
-  });
   ipcMain.handle('app:quit', () => {
     isForceQuitting = true;
     app.quit();
