@@ -102,7 +102,6 @@ export interface MainCtx {
 
   syncAllSessionsExtensions(): Promise<void>;
   createBrowserWindow(options?: CreateBrowserWindowOptions): Promise<WindowContext>;
-  respondToPermissionPrompt(id: string, allow: boolean, remember?: boolean): void;
 
   /** Pending permission prompts are registered by BrowserWindow callbacks. */
   pendingPermissionPrompts: Map<
