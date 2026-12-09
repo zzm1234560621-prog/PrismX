@@ -275,6 +275,10 @@ jobs:
           - **自动更新**：内置更新器按架构严格匹配安装包，请下载与你的机器架构一致的版本，否则更新会被跳过并提示无可用安装包。
 
           ### Highlights / 更新亮点
+          - **Windows In-App Update Actually Installs (v1.5.19)**:
+            - **Detached PowerShell Never Ran**: the updater spawned \`powershell.exe\` with \`detached: true\`, which Windows turns into a detached console process that exits before executing the script — the \`.ps1\` stayed in \`%TEMP%\`, no \`install.log\` was written, and the app came back on the old version. It is now launched through \`cmd.exe\`, which survives the app quitting.
+            - **Hardened Install Script**: retries \`robocopy\` while Electron's child processes release file handles, fails loudly on \`robocopy\` exit code ≥ 8 instead of logging success, aborts when PrismX did not actually exit, logs the version that landed in \`resources/app/package.json\`, and always restarts the app.
+            - **One Manual Step for 1.5.17 / 1.5.18**: those builds carry the broken updater, so install this release once by hand; from 1.5.19 on in-app updates work.
           - **TUN Correctness, Real Speed Test & Platform Defaults (v1.5.18)**:
             - **IPv6 Can No Longer Bypass the Tunnel**: the TUN device always binds an IPv6 gateway so \`auto_route\` installs an IPv6 route; apps that resolve AAAA on their own (built-in DoH, hardcoded addresses) no longer escape through the physical NIC when IPv4-only DNS is enabled.
             - **Platform-Aware TUN Stack**: Windows keeps gVisor (Win11 TCP stall workaround) while macOS/Linux default to the faster kernel \`system\` stack; existing installs are re-defaulted once, explicit picks are remembered and never overridden, and the picker labels "recommended" per platform.

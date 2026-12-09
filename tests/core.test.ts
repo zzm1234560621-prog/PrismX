@@ -62,7 +62,7 @@ import { formatShortcutLabel, matchShortcutInput } from '../src/shared/shortcuts
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { isMacSystemAppBundle, parseLinuxDesktopEntry } from '../src/main/system/processScanner.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { AppUpdater, buildLinuxUpdateScript, buildMacUpdateScript, buildWindowsUpdateScript, compareSemver, parseSha256Sums, resolveMacAppBundlePath, selectReleaseAsset } from '../src/main/system/appUpdater.ts';
+import { AppUpdater, buildLinuxUpdateScript, buildMacUpdateScript, buildWindowsUpdateScript, buildWindowsUpdaterSpawn, compareSemver, parseSha256Sums, resolveMacAppBundlePath, selectReleaseAsset } from '../src/main/system/appUpdater.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { describeSecretStorage } from '../src/main/system/secretStorage.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -4980,6 +4980,35 @@ describe('Built-in cross-platform auto-updater & download controls (v1.5.12)', (
     });
     assert.ok(winZipScript.includes('Expand-Archive'));
     assert.ok(winZipScript.includes('robocopy'));
+    // Locked files right after the app exits must be retried, not silently ignored.
+    assert.ok(winZipScript.includes('$LASTEXITCODE'), 'portable update must check robocopy exit code');
+    assert.ok(winZipScript.includes('robocopy retry'), 'portable update must retry while files are locked');
+    assert.ok(winZipScript.includes('$copied'), 'portable update must fail loudly when the copy fails');
+    assert.ok(
+      winZipScript.includes('did not exit; update aborted'),
+      'a still-running app must abort the update instead of copying over locked files',
+    );
+    // The log has to record the version that actually landed on disk.
+    assert.ok(winZipScript.includes('resources\\app\\package.json'));
+    assert.ok(winZipScript.includes('Installed version'));
+    // The app is restarted whether the copy succeeded or not, so the user is never stranded.
+    assert.equal(
+      winZipScript.indexOf('Start-Process -FilePath $exePath') > winZipScript.indexOf('} catch {'),
+      true,
+      'restart must happen after the try/catch, not inside the try',
+    );
+
+    // Regression: a detached powershell.exe child never executes its script on Windows, so
+    // the updater must be launched through cmd.exe.
+    const spawnSpec = buildWindowsUpdaterSpawn('C:\\Users\\me\\AppData\\Local\\Temp\\prismx-update-1.ps1');
+    assert.equal(spawnSpec.command, 'cmd.exe');
+    assert.ok(spawnSpec.args.includes('powershell.exe'));
+    assert.ok(spawnSpec.args.includes('-File'));
+    assert.ok(spawnSpec.args.includes('C:\\Users\\me\\AppData\\Local\\Temp\\prismx-update-1.ps1'));
+    assert.equal(
+      spawnSpec.args[spawnSpec.args.length - 1],
+      'C:\\Users\\me\\AppData\\Local\\Temp\\prismx-update-1.ps1',
+    );
 
     const macDmgScript = buildMacUpdateScript({
       pid: 4321,

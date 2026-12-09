@@ -197,6 +197,34 @@ function escapePosixSingleQuoted(value: string): string {
   return `'${String(value || '').replace(/'/g, "'\"'\"'")}'`;
 }
 
+/**
+ * Builds the Windows command that runs the update script after the app exits.
+ *
+ * `powershell.exe` must **not** be spawned directly with `detached: true`: on Windows such a
+ * child is created as a detached console process and never executes its script (verified on
+ * Windows 11 with both Node 22 and Node 24 — the process is created and dies immediately,
+ * leaving the script in %TEMP% and no install log). Launching it through `cmd.exe` gives
+ * PowerShell a console to attach to, and the detached `cmd.exe` survives the app quitting.
+ */
+export function buildWindowsUpdaterSpawn(scriptPath: string): { command: string; args: string[] } {
+  return {
+    command: 'cmd.exe',
+    args: [
+      '/d',
+      '/s',
+      '/c',
+      'powershell.exe',
+      '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-WindowStyle',
+      'Hidden',
+      '-File',
+      scriptPath,
+    ],
+  };
+}
+
 export function buildWindowsUpdateScript(opts: {
   pid: number;
   assetPath: string;
@@ -220,7 +248,18 @@ export function buildWindowsUpdateScript(opts: {
         `$srcExe = Get-ChildItem -Path $extractDir -Recurse -Filter 'PrismX.exe' | Select-Object -First 1`,
         `if (-not $srcExe) { throw 'PrismX.exe not found inside update zip' }`,
         `$srcDir = $srcExe.DirectoryName`,
-        `& robocopy $srcDir $installDir /E /R:4 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null`,
+        // Electron's renderer/GPU/utility children can still hold file handles for a moment
+        // after the main process exits, so retry until every locked file is replaceable.
+        `$copied = $false`,
+        `$code = 0`,
+        `for ($try = 0; $try -lt 10; $try++) {`,
+        `  & robocopy $srcDir $installDir /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null`,
+        `  $code = $LASTEXITCODE`,
+        `  if ($code -lt 8) { $copied = $true; break }`,
+        `  Add-Content -Path $logPath -Value ("robocopy retry " + ($try + 1) + " exit " + $code)`,
+        `  Start-Sleep -Milliseconds 800`,
+        `}`,
+        `if (-not $copied) { throw ("robocopy failed with exit code " + $code) }`,
         `Remove-Item -Path $extractDir -Recurse -Force -ErrorAction SilentlyContinue`,
       ].join('\r\n')
     : [
@@ -244,16 +283,24 @@ export function buildWindowsUpdateScript(opts: {
     `  Start-Sleep -Milliseconds 500`,
     `}`,
     `Start-Sleep -Milliseconds 400`,
+    // If the app is still alive (tray/background mode, or a stuck quit) copying over it can
+    // only produce a half-updated install, so abort instead of fighting locked files.
+    `if (Get-Process -Id $parentPid -ErrorAction SilentlyContinue) {`,
+    `  Add-Content -Path $logPath -Value 'ERROR: PrismX did not exit; update aborted. Quit PrismX from the tray menu and retry.'`,
+    `  Remove-Item -Path $PSCommandPath -Force -ErrorAction SilentlyContinue`,
+    `  exit 1`,
+    `}`,
     `try {`,
     applyBlock,
-    `  if (Test-Path $exePath) {`,
-    `    Start-Process -FilePath $exePath`,
-    `  }`,
+    // Log the version that actually landed on disk so a silent "still on the old build" is visible.
+    `  $pkg = Join-Path $installDir 'resources\\app\\package.json'`,
+    `  if (Test-Path $pkg) { Add-Content -Path $logPath -Value ("Installed version: " + ((Get-Content $pkg -Raw | ConvertFrom-Json).version)) }`,
     `  Add-Content -Path $logPath -Value 'Update completed successfully.'`,
     `} catch {`,
     `  Add-Content -Path $logPath -Value ("ERROR: " + $_.Exception.Message)`,
-    `  exit 1`,
     `}`,
+    // Always bring the app back, even when the copy failed, so the user is not stranded.
+    `if (Test-Path $exePath) { Start-Process -FilePath $exePath }`,
     `Remove-Item -Path $PSCommandPath -Force -ErrorAction SilentlyContinue`,
     ``,
   ].join('\r\n');
@@ -852,11 +899,13 @@ export class AppUpdater {
         logPath,
       });
       fs.writeFileSync(scriptPath, script, 'utf8');
-      const child = spawn(
-        'powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
-        { detached: true, stdio: 'ignore', windowsHide: true },
-      );
+      // Launch through cmd.exe: a detached powershell.exe child never runs on Windows.
+      const spawnSpec = buildWindowsUpdaterSpawn(scriptPath);
+      const child = spawn(spawnSpec.command, spawnSpec.args, {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
       child.unref();
       this.opts.onQuitApp?.();
       return { launchedInstaller: true };

@@ -305,6 +305,17 @@ PrismX is built strictly for legitimate network engineering, multi-region QA tes
 
 ---
 
+## 🩹 v1.5.19 — Windows in-app update actually installs
+
+**The update ran but the app stayed on the old version**
+- The updater launched `powershell.exe` with `detached: true`, which on Windows creates a detached console process that **never executes the script**: the `.ps1` stayed in `%TEMP%`, no `install.log` was written, and after the restart the old build came back. It is now launched through `cmd.exe`, which survives the app quitting and runs the script.
+- The generated script no longer trusts a blind copy: it retries `robocopy` while Electron's child processes release their file handles, fails loudly when `robocopy` exits with an error (exit code ≥ 8) instead of logging "success", aborts when PrismX did not actually exit, and records the version that landed in `resources/app/package.json`.
+- The app is restarted whether the copy succeeded or failed, so a failed update never leaves you without a browser.
+
+> ⚠️ **Installs of 1.5.17 / 1.5.18 must install this build once manually** — their updater is the broken one. From 1.5.19 on, in-app updates work again.
+
+---
+
 ## 🩹 v1.5.18 — TUN correctness, real speed measurement & platform defaults
 
 **No more IPv6 bypass**
