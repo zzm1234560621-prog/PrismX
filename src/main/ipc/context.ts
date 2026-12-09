@@ -80,15 +80,12 @@ export interface MainCtx {
 
   getRuntimeNodes(): ProxyNode[];
   startBrowserCoreSafely(): Promise<void>;
-  syncBrowserCoreAndTabs(): Promise<void>;
   ensureTargetExitIpInBackground(targetId: string | undefined): void;
   ensureTargetFreshInBackground(targetId: string | undefined | null): void;
-  lookupNodeExitIpDeduped(nodeId: string): Promise<ProxyNode | null>;
 
   resolveProfileForTab(profileId: string | undefined): BrowserProfile | undefined;
   findAssetByRuntimeId(nodeId: string | undefined | null): ProxyAsset | undefined;
   assertAssetConcurrency(nodeId: string | undefined): void;
-  touchAsset(assetId: string, patch: Partial<ProxyAsset>): ProxyAsset | undefined;
   recordAssetAudit(
     asset: Pick<ProxyAsset, 'id' | 'name'>,
     action: AssetAuditAction,
@@ -102,8 +99,6 @@ export interface MainCtx {
     },
   ): void;
 
-  startTunRouting(): Promise<ReturnType<SingboxManager['getStatus']>>;
-  stopTunRouting(): Promise<ReturnType<SingboxManager['getStatus']>>;
 
   syncAllSessionsExtensions(): Promise<void>;
   createBrowserWindow(options?: CreateBrowserWindowOptions): Promise<WindowContext>;

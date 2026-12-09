@@ -129,6 +129,7 @@ import { listRunningProcesses, scanInstalledApps } from './system/processScanner
 import { describeSecretStorage } from './system/secretStorage';
 import { getInstalledApps, registerAppsIpc } from './ipc/apps';
 import { disposeAppUpdater, initAppUpdater, registerSystemIpc, startUpdateScheduler, syncAllSessionsExtensions } from './ipc/system';
+import { assertAssetConcurrency, clearStartupHealthTimer, expireAssets, findAssetByRuntimeId, getRuntimeNodes, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, registerRouterIpc, startAssetAutoRotation, startBrowserCoreSafely, startTunRouting, stopAssetAutoRotation, stopTunRouting, touchAsset } from './ipc/router';
 
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
@@ -279,12 +280,8 @@ let isShuttingDown = false;
 let isForceQuitting = false;
 let appTray: Tray | null = null;
 let hasLoggedBackgroundHide = false;
-let activeTestAbort: AbortController | null = null;
 let healthMonitor: CountryHealthMonitor | null = null;
-let startupHealthTimer: NodeJS.Timeout | null = null;
-let clashApiClient: ClashApiClient | null = null;
 let subAutoRefresher: SubscriptionAutoRefresher | null = null;
-const pendingExitLookups = new Map<string, Promise<ProxyNode | null>>();
 let downloadsList: DownloadItem[] = [];
 /** Boot-time browser-core startup, awaited before restoring tabs. */
 let bootCoreTask: Promise<void> | null = null;
@@ -347,19 +344,14 @@ const mainCtx: MainCtx = {
   broadcastTestProgress,
   broadcastDownloads,
   appendAppLog,
-  getRuntimeNodes,
-  startBrowserCoreSafely,
-  syncBrowserCoreAndTabs,
+  getRuntimeNodes: () => getRuntimeNodes(mainCtx),
+  startBrowserCoreSafely: () => startBrowserCoreSafely(mainCtx),
   ensureTargetExitIpInBackground,
   ensureTargetFreshInBackground,
-  lookupNodeExitIpDeduped,
   resolveProfileForTab,
-  findAssetByRuntimeId,
-  assertAssetConcurrency,
-  touchAsset,
-  recordAssetAudit,
-  startTunRouting,
-  stopTunRouting,
+  findAssetByRuntimeId: (nodeId) => findAssetByRuntimeId(mainCtx, nodeId),
+  assertAssetConcurrency: (nodeId) => assertAssetConcurrency(mainCtx, nodeId),
+  recordAssetAudit: (asset, action, extra) => recordAssetAudit(mainCtx, asset, action, extra),
   syncAllSessionsExtensions: () => syncAllSessionsExtensions(mainCtx),
   createBrowserWindow,
   respondToPermissionPrompt,
@@ -425,7 +417,7 @@ function buildSnapshot(): AppStateSnapshot {
   return {
     ...persisted,
     // Routing layer sees subscription nodes *and* materialized proxy assets.
-    nodes: getRuntimeNodes(),
+    nodes: getRuntimeNodes(mainCtx),
     connectedAgents: buildConnectedAgents(),
     agentStatus: agentServer ? agentServer.getStatus() : buildDefaultAgentStatus(),
     coreStatus: singbox.getStatus(),
@@ -522,57 +514,18 @@ function requireTabWebContents(tabId: string): { ctx: WindowContext; wc: Electro
   return { ctx: located.ctx, wc, isHome: located.tab.url === HOME_URL };
 }
 
-async function lookupNodeExitIpDeduped(nodeId: string): Promise<ProxyNode | null> {
-  const existingTask = pendingExitLookups.get(nodeId);
-  if (existingTask) return existingTask;
-
-  const task = (async () => {
-    const nodes = getRuntimeNodes();
-    const target = nodes.find((n) => n.id === nodeId);
-    if (!target) return null;
-    if (!singbox.getStatus().browserCoreRunning && nodes.length > 0) {
-      await singbox.startBrowserCore(nodes).catch(() => {});
-    }
-    const updated = await lookupNodeExitIp(target, 3500);
-    if (updated.exitIp) {
-      const prevTimezone = target.exitTimezone;
-      const asset = findAssetByRuntimeId(nodeId);
-      if (asset) {
-        touchAsset(asset.id, { health: applyNodeHealthToAsset(asset, updated).health });
-      } else {
-        const merged = store.getNodes().map((n) => (n.id === nodeId ? { ...n, ...updated } : n));
-        store.setNodes(merged, true);
-      }
-      broadcastState();
-      if (updated.exitTimezone && updated.exitTimezone !== prevTimezone) {
-        for (const ctx of windows.values()) {
-          if (!ctx.win.isDestroyed()) {
-            void ctx.tabManager.refreshLocaleAlignment().catch(() => {});
-          }
-        }
-      }
-    }
-    return updated;
-  })().finally(() => {
-    pendingExitLookups.delete(nodeId);
-  });
-
-  pendingExitLookups.set(nodeId, task);
-  return task;
-}
-
 function ensureTargetExitIpInBackground(targetId: string | undefined): void {
   if (!targetId || targetId === 'direct' || targetId === 'block') return;
-  const resolved = resolveTargetNode(getRuntimeNodes(), targetId);
+  const resolved = resolveTargetNode(getRuntimeNodes(mainCtx), targetId);
   if (resolved && !resolved.exitIp) {
-    void lookupNodeExitIpDeduped(resolved.id).catch(() => {});
+    void lookupNodeExitIpDeduped(mainCtx, resolved.id).catch(() => {});
   }
 }
 
 function ensureTargetFreshInBackground(targetId: string | undefined | null): void {
   const code = extractCountryCode(targetId);
   if (!code || !healthMonitor) return;
-  const resolved = resolveTargetNode(getRuntimeNodes(), targetId);
+  const resolved = resolveTargetNode(getRuntimeNodes(mainCtx), targetId);
   const staleMs = 5 * 60 * 1000;
   if (
     !resolved ||
@@ -582,157 +535,6 @@ function ensureTargetFreshInBackground(targetId: string | undefined | null): voi
   ) {
     void healthMonitor.checkNow('stale-select', code).catch(() => {});
   }
-}
-
-function initHealthMonitor(): void {
-  healthMonitor?.stop();
-  if (startupHealthTimer) {
-    clearTimeout(startupHealthTimer);
-    startupHealthTimer = null;
-  }
-
-  healthMonitor = new CountryHealthMonitor({
-    getNodes: () => getRuntimeNodes(),
-    mergeNodes: (updatedById) => {
-      updateAssetsFromNodeMap(updatedById);
-      const merged = store.getNodes().map((n) => updatedById.get(n.id) ?? n);
-      store.setNodes(merged, true);
-      return getRuntimeNodes();
-    },
-    getActiveTargets: () => {
-      const tabNodeIds: string[] = [];
-      for (const ctx of windows.values()) {
-        for (const tab of ctx.tabManager.getTabsState().tabs) {
-          tabNodeIds.push(tab.nodeId);
-        }
-      }
-      return {
-        tabNodeIds,
-        appRules: store.getAppRules(),
-        defaultOutbound: store.getTunSettings().defaultOutbound,
-      };
-    },
-    isBrowserCoreRunning: () => singbox.getStatus().browserCoreRunning,
-    isManualTestRunning: () => activeTestAbort !== null,
-    probeNode: (node) => testProxyNode(node, { timeoutMs: 4500, lookupExitIp: false }),
-    lookupExitIp: (nodeId) => lookupNodeExitIpDeduped(nodeId),
-    onNodesUpdated: async ({ tunTargetChanged }) => {
-      for (const ctx of windows.values()) {
-        await ctx.tabManager.refreshProxiesForNodes();
-      }
-      if (tunTargetChanged && singbox.getStatus().tunRunning) {
-        await singbox
-          .reloadTun(getRuntimeNodes(), store.getAppRules(), store.getTunSettings())
-          .catch(() => {});
-      }
-      broadcastState();
-    },
-    onLog: (message) => appendAppLog('info', message),
-  });
-
-  const intervalMinutes = store.getTunSettings().autoHealthCheckMinutes ?? 5;
-  healthMonitor.start(intervalMinutes);
-  startupHealthTimer = setTimeout(() => {
-    startupHealthTimer = null;
-    void healthMonitor?.checkNow('startup').catch(() => {});
-  }, 3000);
-  startupHealthTimer.unref?.();
-}
-
-async function refreshSingleSubscription(
-  subId: string,
-  auto: boolean
-): Promise<{
-  subscription: Subscription;
-  added: number;
-  errors: string[];
-  notice: SubscriptionRefreshNotice;
-}> {
-  const subs = store.getSubscriptions();
-  const sub = subs.find((s) => s.id === subId);
-  if (!sub) {
-    throw new Error('订阅不存在');
-  }
-
-  const allNodes = store.getNodes();
-  const prevSubNodes = allNodes.filter((n) => n.subscriptionId === subId);
-  const keptNodes = allNodes.filter((n) => n.subscriptionId !== subId);
-
-  try {
-    const payload = await fetchSubscriptionPayload(sub.url);
-    const usedPorts = new Set(keptNodes.map((n) => n.localPort));
-    const parsed = parseProxyInput(payload, usedPorts, subId);
-    const now = Date.now();
-    const diff = computeSubscriptionNodeDiff(prevSubNodes, parsed.nodes);
-
-    const updatedSub: Subscription = {
-      ...sub,
-      updatedAt: now,
-      nodeCount: parsed.nodes.length,
-      lastError: parsed.nodes.length === 0 && parsed.errors.length > 0 ? parsed.errors[0] : undefined,
-      lastDiff: { ...diff, at: now },
-    };
-
-    store.setSubscriptions(store.getSubscriptions().map((s) => (s.id === subId ? updatedSub : s)));
-    store.setNodes([...keptNodes, ...parsed.nodes]);
-    await syncBrowserCoreAndTabs();
-
-    const notice: SubscriptionRefreshNotice = {
-      subId: updatedSub.id,
-      subName: updatedSub.name,
-      total: parsed.nodes.length,
-      added: diff.added,
-      removed: diff.removed,
-      unchanged: diff.unchanged,
-      error: updatedSub.lastError,
-      auto,
-      timestamp: now,
-    };
-    appendAppLog(
-      'info',
-      `${auto ? '[自动刷新]' : '[订阅刷新]'} ${updatedSub.name}：共 ${parsed.nodes.length} 个节点（新增 +${diff.added}，移除 -${diff.removed}）`
-    );
-    sendToAllWindows('events:subscriptionRefreshed', notice);
-
-    return { subscription: updatedSub, added: parsed.nodes.length, errors: parsed.errors, notice };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const now = Date.now();
-    const updatedSub: Subscription = { ...sub, lastError: msg };
-    store.setSubscriptions(store.getSubscriptions().map((s) => (s.id === subId ? updatedSub : s)));
-    broadcastState();
-
-    const notice: SubscriptionRefreshNotice = {
-      subId: updatedSub.id,
-      subName: updatedSub.name,
-      total: prevSubNodes.length,
-      added: 0,
-      removed: 0,
-      unchanged: prevSubNodes.length,
-      error: msg,
-      auto,
-      timestamp: now,
-    };
-    appendAppLog('warn', `${auto ? '[自动刷新失败]' : '[订阅刷新失败]'} ${updatedSub.name}: ${msg}`);
-    sendToAllWindows('events:subscriptionRefreshed', notice);
-
-    return { subscription: updatedSub, added: 0, errors: [msg], notice };
-  }
-}
-
-function initSubscriptionAutoRefresher(): void {
-  subAutoRefresher?.stop();
-  subAutoRefresher = new SubscriptionAutoRefresher({
-    getIntervalMinutes: () => store.getBrowserSettings().subscriptionAutoRefreshMinutes ?? 0,
-    getSubscriptions: () => store.getSubscriptions(),
-    refreshOne: async (subId, auto) => {
-      await refreshSingleSubscription(subId, auto);
-    },
-    onError: (err) => {
-      appendAppLog('warn', `订阅定时刷新异常: ${err instanceof Error ? err.message : String(err)}`);
-    },
-  });
-  subAutoRefresher.start();
 }
 
 function appendAppLog(level: LogEntry['level'], message: string): void {
@@ -758,72 +560,6 @@ function resolveRendererHtml(): string {
   return candidates[0];
 }
 
-function fetchViaCurl(url: string): Promise<string> {
-  const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
-  return new Promise((resolve, reject) => {
-    execFile(
-      curlBin,
-      ['-fsSL', '--max-time', '20', '-A', 'clash-verge/v1.7.7', url],
-      { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, windowsHide: true },
-      (err, stdout, stderr) => {
-        if (err) {
-          reject(new Error(stderr?.trim() || err.message));
-          return;
-        }
-        resolve(stdout);
-      }
-    );
-  });
-}
-
-async function fetchSubscriptionPayload(url: string): Promise<string> {
-  try {
-    const res = await net.fetch(url, {
-      headers: {
-        'User-Agent': 'clash-verge/v1.7.7 sing-box PrismX/1.0',
-        Accept: '*/*',
-      },
-      signal: AbortSignal.timeout(20000),
-    });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} ${res.statusText}`);
-    }
-    return await res.text();
-  } catch (netErr) {
-    try {
-      return await fetchViaCurl(url);
-    } catch {
-      throw netErr;
-    }
-  }
-}
-
-function isLikelySubscriptionUrl(line: string): boolean {
-  if (!/^https?:\/\//i.test(line)) return false;
-  try {
-    const u = new URL(line);
-    if (u.username || u.password) return false;
-    if (u.port && u.pathname === '/' && !u.search) return false;
-    if (u.search.length > 1) return true;
-    if (u.pathname.length > 1) return true;
-    return /sub|subscribe|subscription|clash|v2ray|api/i.test(line);
-  } catch {
-    return false;
-  }
-}
-
-async function syncBrowserCoreAndTabs(): Promise<void> {
-  const nodes = getRuntimeNodes();
-  await startBrowserCoreSafely();
-  for (const ctx of windows.values()) {
-    await ctx.tabManager.refreshProxiesForNodes();
-  }
-  if (singbox.getStatus().tunRunning) {
-    await singbox.reloadTun(nodes, store.getAppRules(), store.getTunSettings());
-  }
-  broadcastState();
-}
-
 // ---------------------------------------------------------------------------
 // Session restore, partitions & permissions (post-review feature work)
 // ---------------------------------------------------------------------------
@@ -841,332 +577,7 @@ function firstWindowContext(): WindowContext | undefined {
 // Proxy assets: user-owned proxies materialized as extra runtime nodes
 // ---------------------------------------------------------------------------
 
-let runtimeNodesMemo: { signature: string; assetNodes: ProxyNode[] } | null = null;
 
-/**
- * Nodes visible to the routing layer: subscription nodes plus every *usable*
- * proxy asset, materialized as `asset_<id>` runtime nodes.
- */
-function getRuntimeNodes(): ProxyNode[] {
-  if (!store) return [];
-  const storeNodes = store.getNodes();
-  const assets = store.getProxyAssets();
-  if (assets.length === 0) {
-    runtimeNodesMemo = null;
-    return storeNodes;
-  }
-  const signature = `${storeNodes.map((n) => `${n.id}:${n.localPort}`).join(',')}|${assets
-    .map(
-      (a) =>
-        `${a.id}:${a.updatedAt ?? 0}:${a.status}:${a.sessionTemplate ?? ''}:${a.sessionId ?? ''}:${a.localPort ?? 0}:${a.health?.lastCheckedAt ?? 0}`,
-    )
-    .join(',')}`;
-  if (runtimeNodesMemo?.signature === signature) {
-    return [...storeNodes, ...runtimeNodesMemo.assetNodes];
-  }
-
-  const { nodes, portAssignments } = buildAssetNodes(assets, storeNodes);
-  if (portAssignments.length > 0) {
-    const ports = new Map(portAssignments.map((item) => [item.id, item.localPort]));
-    store.setProxyAssets(
-      assets.map((asset) =>
-        ports.has(asset.id) ? { ...asset, localPort: ports.get(asset.id)! } : asset,
-      ),
-      false,
-    );
-    store.schedulePersist(800);
-  }
-  runtimeNodesMemo = { signature, assetNodes: nodes };
-  return [...storeNodes, ...nodes];
-}
-
-/** Looks up an asset by its runtime node id (`asset_<id>`). */
-function findAssetByRuntimeId(nodeId: string | undefined | null): ProxyAsset | undefined {
-  if (!nodeId || !isAssetNodeId(nodeId)) return undefined;
-  const assetId = nodeId.slice('asset_'.length);
-  return store.getProxyAssets().find((asset) => asset.id === assetId);
-}
-
-function invalidateRuntimeNodes(): void {
-  runtimeNodesMemo = null;
-}
-
-/** Counts open tabs (across windows) bound to a given node/asset id. */
-function countTabsForNodeId(nodeId: string): number {
-  let count = 0;
-  for (const ctx of windows.values()) {
-    if (ctx.win.isDestroyed()) continue;
-    for (const tab of ctx.tabManager.getTabsState().tabs) {
-      if (tab.nodeId === nodeId) count += 1;
-    }
-  }
-  return count;
-}
-
-/** Throws when an asset has reached its configured concurrency limit. */
-function assertAssetConcurrency(nodeId: string | undefined): void {
-  const asset = findAssetByRuntimeId(nodeId);
-  if (!asset || !asset.maxConcurrency) return;
-  const used = countTabsForNodeId(nodeId!);
-  if (used >= asset.maxConcurrency) {
-    throw new Error(
-      `代理资产「${asset.name}」已达到并发上限 ${asset.maxConcurrency}（当前 ${used} 个标签页），请先关闭部分标签页或调高上限`,
-    );
-  }
-}
-
-function touchAsset(assetId: string, patch: Partial<ProxyAsset>): ProxyAsset | undefined {
-  const assets = store.getProxyAssets();
-  let updated: ProxyAsset | undefined;
-  const next = assets.map((asset) => {
-    if (asset.id !== assetId) return asset;
-    updated = { ...asset, ...patch, updatedAt: Date.now() };
-    return updated;
-  });
-  if (updated) {
-    store.setProxyAssets(next, true);
-    invalidateRuntimeNodes();
-    broadcastState();
-  }
-  return updated;
-}
-
-/** Folds probe results from a materialized node back into its asset health record. */
-function applyNodeHealthToAsset(asset: ProxyAsset, node: ProxyNode): ProxyAsset {
-  const failed = Boolean(node.testError);
-  const failures = failed ? (asset.health?.consecutiveFailures ?? 0) + 1 : 0;
-  const health = {
-    ...(asset.health ?? {}),
-    ...(typeof node.latencyMs === 'number' ? { latencyMs: node.latencyMs } : {}),
-    ...(node.exitIp ? { exitIp: node.exitIp } : {}),
-    ...(node.exitLocation ? { exitLocation: node.exitLocation } : {}),
-    ...(typeof node.lastTestedAt === 'number' ? { lastCheckedAt: node.lastTestedAt } : {}),
-    ...(failed && node.testError ? { lastError: node.testError } : { lastError: undefined }),
-    consecutiveFailures: failures,
-  } as ProxyAsset['health'];
-  if (health && !failed) delete (health as { lastError?: string }).lastError;
-
-  const nextStatus: ProxyAsset['status'] =
-    failures >= 3 && asset.status === 'active'
-      ? 'dead'
-      : !failed && asset.status === 'dead'
-        ? 'active'
-        : asset.status;
-
-  return {
-    ...asset,
-    ...(health ? { health } : {}),
-    status: nextStatus,
-    updatedAt: Date.now(),
-  };
-}
-
-/** Applies materialized-node results (test-all / health monitor) back onto assets. */
-function updateAssetsFromNodeMap(nodeMap: Map<string, ProxyNode>): void {
-  const assets = store.getProxyAssets();
-  if (assets.length === 0) return;
-  let changed = false;
-  const next = assets.map((asset) => {
-    const node = nodeMap.get(assetRuntimeNodeId(asset.id));
-    if (!node) return asset;
-    changed = true;
-    return applyNodeHealthToAsset(asset, node);
-  });
-  if (changed) {
-    store.setProxyAssets(next, false);
-    invalidateRuntimeNodes();
-  }
-}
-
-/** Appends a proxy-asset audit entry (also broadcasts so the UI updates live). */
-function recordAssetAudit(
-  asset: Pick<ProxyAsset, 'id' | 'name'>,
-  action: AssetAuditAction,
-  extra: {
-    ok?: boolean;
-    profileId?: string;
-    profileName?: string;
-    tabId?: string;
-    detail?: string;
-    /** Skip the state broadcast (batch callers broadcast once themselves). */
-    silent?: boolean;
-  } = {},
-): void {
-  try {
-    store.appendAssetAudit({
-      at: Date.now(),
-      assetId: asset.id,
-      assetName: asset.name,
-      action,
-      ok: extra.ok !== false,
-      ...(extra.profileId ? { profileId: extra.profileId } : {}),
-      ...(extra.profileName ? { profileName: extra.profileName } : {}),
-      ...(extra.tabId ? { tabId: extra.tabId } : {}),
-      ...(extra.detail ? { detail: extra.detail.slice(0, 300) } : {}),
-    });
-    if (!extra.silent) broadcastState();
-  } catch {
-    // Audit must never break the operation it describes.
-  }
-}
-
-/**
- * Rotates one asset (manual / scheduled / failure-driven) and records an audit
- * entry. Does NOT restart the core — callers batch that via
- * {@link rotateAssetsAndRestart}.
- */
-async function rotateAssetInternal(
-  assetId: string,
-  reason: 'manual' | 'auto' | 'failure',
-): Promise<ProxyAsset> {
-  const asset = store.getProxyAssets().find((item) => item.id === assetId);
-  if (!asset) throw new Error('未找到该代理资产');
-  const auditAction: AssetAuditAction =
-    reason === 'manual' ? 'rotate' : reason === 'auto' ? 'auto-rotate' : 'failure-rotate';
-
-  try {
-    if (asset.extractUrl) {
-      const payload = await fetchSubscriptionPayload(asset.extractUrl);
-      const parsed = parseAssetImport(payload, { defaultProtocol: 'socks' });
-      const fresh = parsed.assets[0];
-      if (!fresh) {
-        throw new Error(`提取链接未返回可用代理：${parsed.errors[0] ?? '格式无法识别'}`);
-      }
-      const updated = touchAsset(asset.id, {
-        // Credentials are replaced wholesale: an extract URL may switch the same asset
-        // between credential auth and IP-whitelist mode, and stale user:pass would then
-        // be sent to a proxy that no longer accepts it.
-        ...buildExtractedAssetPatch(fresh),
-        sessionSeq: (asset.sessionSeq ?? 0) + 1,
-        sessionId: makeAssetSessionId((asset.sessionSeq ?? 0) + 1),
-        status: 'active',
-        lastRotatedAt: Date.now(),
-      });
-      recordAssetAudit(updated ?? asset, auditAction, {
-        ok: true,
-        detail: `提取链接换新 IP → ${fresh.server}:${fresh.port}`,
-      });
-      appendAppLog('info', `代理资产「${asset.name}」已从提取链接换新 IP (${fresh.server}:${fresh.port})`);
-      return updated ?? asset;
-    }
-
-    if (!asset.sessionTemplate) {
-      throw new Error(
-        '该资产没有配置粘性会话模板或供应商提取链接，无法自动换 IP；请先在资产设置里填写',
-      );
-    }
-    const seq = (asset.sessionSeq ?? 0) + 1;
-    const sid = makeAssetSessionId(seq);
-    const updated = touchAsset(asset.id, {
-      sessionId: sid,
-      sessionSeq: seq,
-      lastRotatedAt: Date.now(),
-    });
-    recordAssetAudit(updated ?? asset, auditAction, { ok: true, detail: `粘性会话 → sid=${sid}` });
-    appendAppLog('info', `代理资产「${asset.name}」已切换粘性会话 (sid=${sid})`);
-    return updated ?? asset;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    recordAssetAudit(asset, 'rotate-failed', { ok: false, detail: message });
-    throw error;
-  }
-}
-
-/** Rotates a batch of assets, then restarts the browser core once. */
-async function rotateAssetsAndRestart(
-  assetIds: string[],
-  reason: 'manual' | 'auto' | 'failure',
-): Promise<ProxyAsset[]> {
-  const rotated: ProxyAsset[] = [];
-  for (const assetId of assetIds) {
-    try {
-      rotated.push(await rotateAssetInternal(assetId, reason));
-    } catch {
-      // Individual failures are already audited; keep the batch going.
-    }
-  }
-  if (rotated.length > 0) {
-    invalidateRuntimeNodes();
-    await syncBrowserCoreAndTabs();
-  }
-  return rotated;
-}
-
-let assetRotationTimer: NodeJS.Timeout | null = null;
-let autoRotationInFlight = false;
-
-/**
- * Marks expired assets so they disappear from the routing layer and raise an
- * audit entry. Runs at startup and once a minute alongside the rotation sweep.
- */
-function expireAssets(now = Date.now()): number {
-  const assets = store.getProxyAssets();
-  let changed = 0;
-  const next = assets.map((asset) => {
-    if (!shouldExpireAsset(asset, now)) return asset;
-    changed += 1;
-    recordAssetAudit(asset, 'expire', {
-      silent: true,
-      detail: typeof asset.expiresAt === 'number'
-        ? `到期时间 ${new Date(asset.expiresAt).toISOString().slice(0, 10)}`
-        : undefined,
-    });
-    return { ...asset, status: 'expired' as const, updatedAt: now };
-  });
-  if (changed > 0) {
-    store.setProxyAssets(next, false);
-    invalidateRuntimeNodes();
-    store.schedulePersist(500);
-    broadcastState();
-    appendAppLog('warn', `有 ${changed} 个代理资产已到期，已自动停用（续费后请手动启用）`);
-  }
-  return changed;
-}
-
-/** Failure-driven rotation, throttled by the cooldown in `shouldRotateAfterFailures`. */
-function maybeRotateAfterFailure(asset: ProxyAsset): void {
-  if (!shouldRotateAfterFailures(asset)) return;
-  void rotateAssetsAndRestart([asset.id], 'failure').catch(() => {});
-}
-
-async function runAssetAutoRotation(): Promise<void> {
-  if (autoRotationInFlight || isShuttingDown || !store) return;
-  expireAssets();
-  const due = selectAssetsDueForRotation(store.getProxyAssets());
-  if (due.length === 0) return;
-  autoRotationInFlight = true;
-  try {
-    const rotated = await rotateAssetsAndRestart(
-      due.slice(0, 5).map((asset) => asset.id),
-      'auto',
-    );
-    if (rotated.length > 0) {
-      appendAppLog('info', `已自动轮换 ${rotated.length} 个代理资产的粘性会话`);
-    }
-  } catch (error) {
-    appendAppLog(
-      'warn',
-      `自动轮换代理资产失败: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  } finally {
-    autoRotationInFlight = false;
-  }
-}
-
-function startAssetAutoRotation(): void {
-  stopAssetAutoRotation();
-  assetRotationTimer = setInterval(() => {
-    void runAssetAutoRotation();
-  }, 60_000);
-  assetRotationTimer.unref?.();
-}
-
-function stopAssetAutoRotation(): void {
-  if (assetRotationTimer) {
-    clearInterval(assetRotationTimer);
-    assetRotationTimer = null;
-  }
-}
 
 /** Snapshot of the primary window's tabs, used for restore-on-start / crash recovery. */
 function buildSessionSnapshot(ctx: WindowContext | undefined): SessionSnapshot | null {
@@ -1198,36 +609,6 @@ function persistSessionSnapshot(): void {
   if (!store) return;
   const snapshot = buildSessionSnapshot(firstWindowContext());
   store.setSession(snapshot, 'debounced');
-}
-
-/** Starts the browser core with a free-port pre-flight check. */
-async function startBrowserCoreSafely(): Promise<void> {
-  const prepared = await singbox.ensureBindableNodePorts(getRuntimeNodes());
-  if (prepared.changed > 0) {
-    const byId = new Map(prepared.nodes.map((node) => [node.id, node]));
-    store.setNodes(
-      store.getNodes().map((node) => {
-        const fixed = byId.get(node.id);
-        return fixed && fixed.localPort !== node.localPort
-          ? { ...node, localPort: fixed.localPort }
-          : node;
-      }),
-      false,
-    );
-    store.setProxyAssets(
-      store.getProxyAssets().map((asset) => {
-        const fixed = byId.get(assetRuntimeNodeId(asset.id));
-        return fixed && fixed.localPort !== asset.localPort
-          ? { ...asset, localPort: fixed.localPort, updatedAt: Date.now() }
-          : asset;
-      }),
-      false,
-    );
-    store.schedulePersist(500);
-    invalidateRuntimeNodes();
-  }
-  await singbox.startBrowserCore(prepared.nodes);
-  broadcastState();
 }
 
 function scheduleSessionSnapshot(): void {
@@ -1477,655 +858,16 @@ function registerExtendedIpcHandlers(): void {
     return { count: bookmarks.length, savedPath: res.filePath };
   });
 
-  // ----- Proxy assets ------------------------------------------------------
-  ipcMain.handle(
-    'assets:import',
-    async (
-      _event,
-      input: {
-        text: string;
-        defaultProtocol?: 'socks' | 'http';
-        namePrefix?: string;
-        region?: string;
-        stickyMinutes?: number;
-        sessionTemplate?: string;
-        maxConcurrency?: number;
-        extractUrl?: string;
-      }
-    ): Promise<{ added: number; skipped: number; errors: string[] }> => {
-      const parsed = parseAssetImport(String(input?.text ?? ''), {
-        defaultProtocol: input?.defaultProtocol,
-        namePrefix: input?.namePrefix,
-      });
-      if (parsed.assets.length === 0) {
-        return {
-          added: 0,
-          skipped: 0,
-          errors: parsed.errors.length > 0 ? parsed.errors : ['没有解析到可导入的代理'],
-        };
-      }
-      const existing = store.getProxyAssets();
-      const seen = new Set(
-        existing.map((asset) => `${asset.server}:${asset.port}:${asset.username ?? ''}`),
-      );
-      const now = Date.now();
-      const created: ProxyAsset[] = [];
-      let skipped = 0;
-
-      for (const draft of parsed.assets) {
-        const key = `${draft.server}:${draft.port}:${draft.username ?? ''}`;
-        if (seen.has(key)) {
-          skipped += 1;
-          continue;
-        }
-        seen.add(key);
-        created.push({
-          id: `pa_${crypto.randomBytes(6).toString('hex')}`,
-          name: draft.name,
-          protocol: draft.protocol,
-          server: draft.server,
-          port: draft.port,
-          ...(draft.username ? { username: draft.username } : {}),
-          ...(draft.password ? { password: draft.password } : {}),
-          ...(draft.rawUri ? { rawUri: draft.rawUri } : {}),
-          ...(input?.sessionTemplate
-            ? {
-                sessionTemplate: input.sessionTemplate.trim().slice(0, 512),
-                sessionId: makeAssetSessionId(1),
-                sessionSeq: 1,
-              }
-            : {}),
-          ...(typeof input?.region === 'string' && /^[A-Za-z]{2}$/.test(input.region.trim())
-            ? { region: input.region.trim().toUpperCase() }
-            : {}),
-          ...(typeof input?.stickyMinutes === 'number' && input.stickyMinutes > 0
-            ? { stickyMinutes: Math.round(input.stickyMinutes) }
-            : {}),
-          ...(typeof input?.maxConcurrency === 'number' && input.maxConcurrency > 0
-            ? { maxConcurrency: Math.min(64, Math.round(input.maxConcurrency)) }
-            : {}),
-          ...(typeof input?.extractUrl === 'string' && /^https?:\/\//i.test(input.extractUrl.trim())
-            ? { extractUrl: input.extractUrl.trim().slice(0, 2048) }
-            : {}),
-          status: 'active',
-          createdAt: now,
-        });
-        if (created.length >= 2000) break;
-      }
-
-      if (created.length > 0) {
-        store.setProxyAssets([...existing, ...created], true);
-        invalidateRuntimeNodes();
-        if (singbox.getStatus().browserCoreRunning) {
-          await syncBrowserCoreAndTabs();
-        } else {
-          broadcastState();
-        }
-        for (const asset of created.slice(0, 30)) {
-          recordAssetAudit(asset, 'create', {
-            silent: true,
-            detail: `${asset.server}:${asset.port}`,
-          });
-        }
-        broadcastState();
-        appendAppLog('info', `已导入 ${created.length} 个代理资产`);
-      } else {
-        broadcastState();
-      }
-      return { added: created.length, skipped, errors: parsed.errors };
-    }
-  );
-
-  ipcMain.handle('assets:update', (_event, incoming: ProxyAsset) => {
-    const assets = store.getProxyAssets();
-    const current = assets.find((asset) => asset.id === incoming?.id);
-    if (!current) throw new Error('未找到该代理资产');
-    const text = (value: unknown, fallback: string): string =>
-      typeof value === 'string' && value.trim() ? value.trim() : fallback;
-    let nextExtractPatch: { extractUrl?: string } = {};
-    if (typeof incoming.extractUrl === 'string') {
-      const cleaned = incoming.extractUrl.trim().slice(0, 2048);
-      if (cleaned && !/^https?:\/\//i.test(cleaned)) {
-        throw new Error('提取链接必须以 http:// 或 https:// 开头');
-      }
-      nextExtractPatch = { extractUrl: cleaned || undefined };
-    }
-    const next: ProxyAsset = {
-      ...current,
-      name: text(incoming.name, current.name).slice(0, 120),
-      ...(typeof incoming.sessionTemplate === 'string'
-        ? { sessionTemplate: incoming.sessionTemplate.trim().slice(0, 512) || undefined }
-        : {}),
-      ...nextExtractPatch,
-      ...(typeof incoming.maxConcurrency === 'number' && incoming.maxConcurrency > 0
-        ? { maxConcurrency: Math.min(64, Math.round(incoming.maxConcurrency)) }
-        : {}),
-      ...(typeof incoming.stickyMinutes === 'number' && incoming.stickyMinutes > 0
-        ? { stickyMinutes: Math.min(24 * 60, Math.round(incoming.stickyMinutes)) }
-        : {}),
-      ...(typeof incoming.region === 'string' && /^[A-Za-z]{2}$/.test(incoming.region.trim())
-        ? { region: incoming.region.trim().toUpperCase() }
-        : {}),
-      ...(typeof incoming.expiresAt === 'number' && incoming.expiresAt > 0
-        ? { expiresAt: incoming.expiresAt }
-        : {}),
-      ...(typeof incoming.costLabel === 'string'
-        ? { costLabel: incoming.costLabel.trim().slice(0, 80) || undefined }
-        : {}),
-      ...(typeof incoming.note === 'string'
-        ? { note: incoming.note.trim().slice(0, 400) || undefined }
-        : {}),
-      ...(incoming.status === 'active' ||
-      incoming.status === 'paused' ||
-      incoming.status === 'dead' ||
-      incoming.status === 'expired'
-        ? { status: incoming.status }
-        : {}),
-      updatedAt: Date.now(),
-    };
-    store.setProxyAssets(assets.map((asset) => (asset.id === next.id ? next : asset)), true);
-    if (current.status !== next.status) {
-      if (next.status === 'paused') recordAssetAudit(next, 'pause');
-      else if (next.status === 'active') recordAssetAudit(next, 'resume');
-    }
-    invalidateRuntimeNodes();
-    if (singbox.getStatus().browserCoreRunning) {
-      void syncBrowserCoreAndTabs().catch(() => {});
-    } else {
-      broadcastState();
-    }
-    return next;
-  });
-
-  ipcMain.handle('assets:delete', async (_event, assetId: string) => {
-    const assets = store.getProxyAssets();
-    const next = assets.filter((asset) => asset.id !== assetId);
-    if (next.length === assets.length) return;
-    const removedAsset = assets.find((asset) => asset.id === assetId);
-    store.setProxyAssets(next, true);
-    if (removedAsset) recordAssetAudit(removedAsset, 'delete', { detail: '资产已删除' });
-    invalidateRuntimeNodes();
-    const nodeId = assetRuntimeNodeId(assetId);
-    for (const ctx of windows.values()) {
-      for (const tab of ctx.tabManager.getTabsState().tabs) {
-        if (tab.nodeId === nodeId) {
-          await ctx.tabManager.setTabNode(tab.id, 'direct', false);
-        }
-      }
-    }
-    if (singbox.getStatus().browserCoreRunning) {
-      await syncBrowserCoreAndTabs();
-    } else {
-      broadcastState();
-    }
-  });
-
-  ipcMain.handle('assets:test', async (_event, assetId: string) => {
-    const asset = store.getProxyAssets().find((item) => item.id === assetId);
-    if (!asset) throw new Error('未找到该代理资产');
-    invalidateRuntimeNodes();
-    const nodes = getRuntimeNodes();
-    const target = nodes.find((node) => node.id === assetRuntimeNodeId(asset.id));
-    if (!target) {
-      throw new Error(
-        isAssetUsable(asset) ? '该资产当前不可用（节点配置无效）' : '该资产已暂停或过期，无法测试',
-      );
-    }
-    if (!singbox.getStatus().browserCoreRunning) {
-      await singbox.startBrowserCore(nodes);
-    }
-    const updated = await testProxyNode(target);
-    const next = applyNodeHealthToAsset(asset, updated);
-    store.setProxyAssets(
-      store.getProxyAssets().map((item) => (item.id === asset.id ? next : item)),
-      true,
-    );
-    invalidateRuntimeNodes();
-    recordAssetAudit(next, 'test', {
-      ok: !updated.testError,
-      detail: updated.testError
-        ? updated.testError
-        : `${typeof updated.latencyMs === 'number' ? `${Math.round(updated.latencyMs)}ms` : 'ok'}${updated.exitIp ? ` · ${updated.exitIp}` : ''}`,
-    });
-    maybeRotateAfterFailure(next);
-    broadcastState();
-    return next;
-  });
-
-  ipcMain.handle('assets:testAll', async () => {
-    invalidateRuntimeNodes();
-    const nodes = getRuntimeNodes();
-    const assetNodes = nodes.filter((node) => isAssetNodeId(node.id));
-    if (assetNodes.length === 0) return { tested: 0, failed: 0 };
-    if (!singbox.getStatus().browserCoreRunning) {
-      await singbox.startBrowserCore(nodes);
-    }
-    broadcastTestProgress({ running: true, completed: 0, total: assetNodes.length });
-    let completed = 0;
-    const results = await testProxyNodes(assetNodes, {
-      concurrency: 16,
-      timeoutMs: 4500,
-      exitIpTimeoutMs: 3000,
-      lookupExitIp: true,
-      onProgress: (_node, done) => {
-        completed = done;
-        broadcastTestProgress({ running: true, completed: done, total: assetNodes.length });
-      },
-    }).finally(() =>
-      broadcastTestProgress({ running: false, completed, total: assetNodes.length }),
-    );
-
-    const byId = new Map(results.map((node) => [node.id, node]));
-    updateAssetsFromNodeMap(byId);
-    // Audit + failure-driven rotation only for assets that actually failed.
-    for (const asset of store.getProxyAssets()) {
-      const node = byId.get(assetRuntimeNodeId(asset.id));
-      if (!node?.testError) continue;
-      recordAssetAudit(asset, 'test', {
-        ok: false,
-        silent: true,
-        detail: node.testError,
-      });
-      maybeRotateAfterFailure(asset);
-    }
-    store.schedulePersist(500);
-    broadcastState();
-    return {
-      tested: results.length,
-      failed: results.filter((node) => Boolean(node.testError)).length,
-    };
-  });
-
-  ipcMain.handle('assets:rotate', async (_event, assetId: string) => {
-    const rotated = await rotateAssetsAndRestart([assetId], 'manual');
-    if (rotated.length === 0) {
-      const asset = store.getProxyAssets().find((item) => item.id === assetId);
-      throw new Error(asset ? '换 IP 失败，请查看审计日志' : '未找到该代理资产');
-    }
-    return rotated[0];
-  });
-
-  ipcMain.handle('assetAudit:clear', () => {
-    store.clearAssetAudit();
-    broadcastState();
-  });
-
-  ipcMain.handle('assets:export', async (event) => {
-    const win = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
-    const assets = store.getProxyAssets();
-    const options: Electron.SaveDialogOptions = {
-      title: '导出代理资产',
-      defaultPath: `prismx-proxy-assets-${new Date().toISOString().slice(0, 10)}.json`,
-      filters: [{ name: 'JSON', extensions: ['json'] }],
-    };
-    const res = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options);
-    if (res.canceled || !res.filePath) return { count: 0, canceled: true };
-    fs.writeFileSync(
-      res.filePath,
-      JSON.stringify(
-        { file: 'prismx-proxy-assets', version: 1, exportedAt: Date.now(), assets },
-        null,
-        2,
-      ),
-      'utf8',
-    );
-    return { count: assets.length, savedPath: res.filePath };
-  });
 }
 
 function registerIpcHandlers(): void {
+  registerRouterIpc(mainCtx);
+
   registerSystemIpc(mainCtx);
 
   registerAppsIpc(mainCtx);
 
   registerAgentIpc(mainCtx);
-
-  ipcMain.handle('tun:getConfigPreview', () =>
-    singbox.getTunConfigPreview(getRuntimeNodes(), store.getAppRules(), store.getTunSettings())
-  );
-  ipcMain.handle('core:restartBrowser', async () => {
-    await startBrowserCoreSafely();
-    return singbox.getStatus();
-  });
-
-  ipcMain.handle(
-    'nodes:import',
-    async (_event, input: string, defaultBareProtocol?: 'socks' | 'http') => {
-      const existing = getRuntimeNodes();
-      const usedPorts = new Set(existing.map((n) => n.localPort));
-      const trimmed = input.trim();
-
-      const rawLines = trimmed
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter((l) => l.length > 0 && !l.startsWith('#') && !l.startsWith('//'));
-
-      const subUrls: string[] = [];
-      const otherLines: string[] = [];
-      const isStructuredPayload =
-        trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.includes('[Interface]');
-
-      if (!isStructuredPayload) {
-        for (const line of rawLines) {
-          if (isLikelySubscriptionUrl(line)) {
-            subUrls.push(line);
-          } else {
-            otherLines.push(line);
-          }
-        }
-      }
-
-      const addedNodes: ProxyNode[] = [];
-      const errors: string[] = [];
-
-      for (const subUrl of subUrls) {
-        const subId = `sub_${crypto.randomBytes(5).toString('hex')}`;
-        let subName = '在线订阅';
-        try {
-          subName = new URL(subUrl).hostname;
-        } catch {
-          // keep default
-        }
-        const sub: Subscription = {
-          id: subId,
-          name: subName,
-          url: subUrl,
-          nodeCount: 0,
-        };
-        try {
-          const payload = await fetchSubscriptionPayload(subUrl);
-          const parsedSub = parseProxyInput(payload, usedPorts, subId, defaultBareProtocol || 'socks');
-          sub.updatedAt = Date.now();
-          sub.nodeCount = parsedSub.nodes.length;
-          if (parsedSub.nodes.length === 0 && parsedSub.errors.length > 0) {
-            sub.lastError = parsedSub.errors[0];
-          }
-          store.setSubscriptions([...store.getSubscriptions(), sub]);
-          addedNodes.push(...parsedSub.nodes);
-          errors.push(...parsedSub.errors);
-          appendAppLog('info', `已从订阅 ${subName} 导入 ${parsedSub.nodes.length} 个节点`);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          errors.push(`订阅拉取失败 (${subUrl}): ${msg}`);
-        }
-      }
-
-      const directInput = isStructuredPayload ? trimmed : otherLines.join('\n');
-      if (directInput) {
-        const parsed = parseProxyInput(directInput, usedPorts, undefined, defaultBareProtocol || 'socks');
-        addedNodes.push(...parsed.nodes);
-        errors.push(...parsed.errors);
-      }
-
-      if (addedNodes.length > 0) {
-        store.setNodes([...store.getNodes(), ...addedNodes]);
-        await syncBrowserCoreAndTabs();
-        appendAppLog('info', `共导入 ${addedNodes.length} 个代理节点`);
-      } else {
-        broadcastState();
-      }
-      return {
-        added: addedNodes,
-        errors,
-      };
-    }
-  );
-
-  ipcMain.handle('nodes:delete', async (_event, nodeId: string) => {
-    if (isAssetNodeId(nodeId)) {
-      const asset = findAssetByRuntimeId(nodeId);
-      if (asset) {
-        store.setProxyAssets(store.getProxyAssets().filter((item) => item.id !== asset.id), true);
-        invalidateRuntimeNodes();
-        await syncBrowserCoreAndTabs();
-      }
-      return;
-    }
-    const nextNodes = store.getNodes().filter((n) => n.id !== nodeId);
-    store.setNodes(nextNodes);
-
-    const tun = store.getTunSettings();
-    if (tun.defaultOutbound === nodeId) {
-      store.setTunSettings({ defaultOutbound: 'direct' });
-    }
-
-    for (const ctx of windows.values()) {
-      for (const tab of ctx.tabManager.getTabsState().tabs) {
-        if (tab.nodeId === nodeId) {
-          await ctx.tabManager.setTabNode(tab.id, 'direct', false);
-        }
-      }
-    }
-
-    await syncBrowserCoreAndTabs();
-  });
-
-  ipcMain.handle('nodes:clearAll', async () => {
-    store.setNodes([]);
-    store.setTunSettings({ defaultOutbound: 'direct' });
-    for (const ctx of windows.values()) {
-      for (const tab of ctx.tabManager.getTabsState().tabs) {
-        if (tab.nodeId !== 'direct') {
-          await ctx.tabManager.setTabNode(tab.id, 'direct', false);
-        }
-      }
-    }
-    await syncBrowserCoreAndTabs();
-  });
-
-  ipcMain.handle('nodes:testOne', async (_event, nodeId: string) => {
-    const nodes = getRuntimeNodes();
-    const target = nodes.find((n) => n.id === nodeId);
-    if (!target) return null;
-
-    if (!singbox.getStatus().browserCoreRunning && nodes.length > 0) {
-      await singbox.startBrowserCore(nodes);
-    }
-
-    const tunSettings = store.getTunSettings();
-    const appRules = store.getAppRules();
-    const beforeTunSig = computeResolvedTunSignature(nodes, appRules, tunSettings.defaultOutbound);
-
-    const updated = await testProxyNode(target);
-    const asset = findAssetByRuntimeId(nodeId);
-    let merged = store.getNodes();
-    if (asset) {
-      const nextAsset = applyNodeHealthToAsset(asset, updated);
-      touchAsset(asset.id, { health: nextAsset.health, status: nextAsset.status });
-      merged = getRuntimeNodes();
-    } else {
-      merged = store.getNodes().map((n) => (n.id === nodeId ? updated : n));
-      store.setNodes(merged);
-    }
-    const afterTunSig = computeResolvedTunSignature(merged, appRules, tunSettings.defaultOutbound);
-    for (const ctx of windows.values()) {
-      await ctx.tabManager.refreshProxiesForNodes();
-    }
-    if (singbox.getStatus().tunRunning && afterTunSig !== beforeTunSig) {
-      await singbox.reloadTun(merged, appRules, tunSettings).catch(() => {});
-    }
-    broadcastState();
-    return updated;
-  });
-
-  ipcMain.handle('nodes:testSpeed', async (_event, nodeId: string) => {
-    const nodes = getRuntimeNodes();
-    const target = nodes.find((n) => n.id === nodeId);
-    if (!target) return null;
-
-    if (!singbox.getStatus().browserCoreRunning && nodes.length > 0) {
-      await singbox.startBrowserCore(nodes);
-    }
-
-    const updated = await measureNodeDownloadSpeed(target);
-    const asset = findAssetByRuntimeId(nodeId);
-    if (asset) {
-      const nextAsset = applyNodeHealthToAsset(asset, updated);
-      touchAsset(asset.id, { health: nextAsset.health, status: nextAsset.status });
-    } else {
-      store.setNodes(store.getNodes().map((n) => (n.id === nodeId ? updated : n)));
-    }
-    for (const ctx of windows.values()) {
-      await ctx.tabManager.refreshProxiesForNodes();
-    }
-    broadcastState();
-    return updated;
-  });
-
-  ipcMain.handle('nodes:lookupExitIp', async (_event, nodeIdOrTarget: string) => {
-    const resolved = resolveTargetNode(getRuntimeNodes(), nodeIdOrTarget);
-    if (!resolved) return null;
-    if (resolved.exitIp) return resolved;
-    return await lookupNodeExitIpDeduped(resolved.id);
-  });
-
-  ipcMain.handle('nodes:testAll', async () => {
-    const nodes = getRuntimeNodes();
-    if (nodes.length === 0) return [];
-
-    if (activeTestAbort) {
-      activeTestAbort.abort();
-      activeTestAbort = null;
-    }
-
-    if (!singbox.getStatus().browserCoreRunning) {
-      await singbox.startBrowserCore(nodes);
-    }
-
-    const controller = new AbortController();
-    activeTestAbort = controller;
-    const total = nodes.length;
-    broadcastTestProgress({ running: true, completed: 0, total });
-
-    let lastBroadcastAt = 0;
-    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
-
-    try {
-      const results = await testProxyNodes(nodes, {
-        concurrency: 24,
-        timeoutMs: 4000,
-        exitIpTimeoutMs: 2800,
-        lookupExitIp: true,
-        signal: controller.signal,
-        onProgress: (updatedNode, completed) => {
-          nodeMap.set(updatedNode.id, updatedNode);
-          broadcastTestProgress({ running: true, completed, total });
-          const now = Date.now();
-          if (now - lastBroadcastAt >= 300 || completed === total) {
-            lastBroadcastAt = now;
-            const mergedSnapshot = store.getNodes().map((n) => nodeMap.get(n.id) ?? n);
-            store.setNodes(mergedSnapshot, false);
-            updateAssetsFromNodeMap(nodeMap);
-            broadcastState();
-          }
-        },
-      });
-
-      const resultMap = new Map(results.map((r) => [r.id, r]));
-      const merged = store.getNodes().map((n) => resultMap.get(n.id) ?? n);
-      store.setNodes(merged, true);
-      updateAssetsFromNodeMap(resultMap);
-      store.schedulePersist(500);
-      for (const ctx of windows.values()) {
-        await ctx.tabManager.refreshProxiesForNodes();
-      }
-      broadcastState();
-      return getRuntimeNodes();
-    } finally {
-      if (activeTestAbort === controller) {
-        activeTestAbort = null;
-      }
-      broadcastTestProgress({ running: false, completed: total, total });
-    }
-  });
-
-  ipcMain.handle('nodes:cancelTestAll', () => {
-    if (activeTestAbort) {
-      activeTestAbort.abort();
-      activeTestAbort = null;
-    }
-  });
-
-  ipcMain.handle('subs:add', async (_event, name: string, url: string) => {
-    const cleanUrl = url.trim();
-    const cleanName = name.trim() || new URL(cleanUrl).hostname;
-    const subId = `sub_${crypto.randomBytes(5).toString('hex')}`;
-
-    const sub: Subscription = {
-      id: subId,
-      name: cleanName,
-      url: cleanUrl,
-      nodeCount: 0,
-    };
-
-    try {
-      const payload = await fetchSubscriptionPayload(cleanUrl);
-      const existing = getRuntimeNodes();
-      const usedPorts = new Set(existing.map((n) => n.localPort));
-      const parsed = parseProxyInput(payload, usedPorts, subId);
-
-      sub.updatedAt = Date.now();
-      sub.nodeCount = parsed.nodes.length;
-      if (parsed.nodes.length === 0 && parsed.errors.length > 0) {
-        sub.lastError = parsed.errors[0];
-      }
-
-      store.setSubscriptions([...store.getSubscriptions(), sub]);
-      if (parsed.nodes.length > 0) {
-        store.setNodes([...store.getNodes(), ...parsed.nodes]);
-        await syncBrowserCoreAndTabs();
-      } else {
-        broadcastState();
-      }
-      return { subscription: sub, added: parsed.nodes.length, errors: parsed.errors };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      sub.lastError = msg;
-      store.setSubscriptions([...store.getSubscriptions(), sub]);
-      broadcastState();
-      return { subscription: sub, added: 0, errors: [msg] };
-    }
-  });
-
-  ipcMain.handle('subs:refresh', async (_event, subId: string) => {
-    const res = await refreshSingleSubscription(subId, false);
-    return { subscription: res.subscription, added: res.added, errors: res.errors };
-  });
-
-  ipcMain.handle('subs:refreshAll', async () => {
-    const subs = store.getSubscriptions();
-    const notices: SubscriptionRefreshNotice[] = [];
-    for (const sub of subs) {
-      try {
-        const res = await refreshSingleSubscription(sub.id, false);
-        notices.push(res.notice);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        notices.push({
-          subId: sub.id,
-          subName: sub.name,
-          total: sub.nodeCount,
-          added: 0,
-          removed: 0,
-          unchanged: sub.nodeCount,
-          error: msg,
-          auto: false,
-          timestamp: Date.now(),
-        });
-      }
-    }
-    return notices;
-  });
-
-  ipcMain.handle('subs:delete', async (_event, subId: string, deleteNodes = true) => {
-    store.setSubscriptions(store.getSubscriptions().filter((s) => s.id !== subId));
-    if (deleteNodes) {
-      store.setNodes(store.getNodes().filter((n) => n.subscriptionId !== subId));
-      await syncBrowserCoreAndTabs();
-    } else {
-      broadcastState();
-    }
-  });
 
   // Browser Tabs & Edge Tools (scoped per BrowserWindow)
   ipcMain.on('stealth:getTabScript', (event) => {
@@ -2186,7 +928,7 @@ function registerIpcHandlers(): void {
           ? options.profileId.trim()
           : undefined;
       const profile = resolveProfileForTab(safeProfileId);
-      assertAssetConcurrency(options?.nodeId ?? profile?.nodeId);
+      assertAssetConcurrency(mainCtx, options?.nodeId ?? profile?.nodeId);
       const created = await ctx.tabManager.createTab({
         url: options?.url,
         nodeId: options?.nodeId,
@@ -2565,63 +1307,6 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('traffic:getSnapshot', async () => {
-    if (!clashApiClient) {
-      clashApiClient = new ClashApiClient();
-    }
-    return await clashApiClient.fetchSnapshot(
-      singbox.getClashApiEndpoints(),
-      store.getAppRules(),
-      getRuntimeNodes()
-    );
-  });
-
-  ipcMain.handle(
-    'traffic:closeConnection',
-    async (_event, source: 'browser' | 'tun', connId?: string) => {
-      if (!clashApiClient) {
-        clashApiClient = new ClashApiClient();
-      }
-      const endpoints = singbox.getClashApiEndpoints();
-      const target = source === 'tun' ? endpoints.tun : endpoints.browser;
-      await clashApiClient.closeConnection(target, connId);
-    }
-  );
-
-  ipcMain.handle('tun:updateSettings', async (_event, patch: Partial<TunSettings>) => {
-    const next = store.setTunSettings(patch);
-    if (patch.autoHealthCheckMinutes !== undefined) {
-      healthMonitor?.updateInterval(next.autoHealthCheckMinutes ?? 5);
-    }
-    if (patch.defaultOutbound) {
-      ensureTargetFreshInBackground(patch.defaultOutbound);
-    }
-    if (singbox.getStatus().tunRunning) {
-      await singbox.reloadTun(getRuntimeNodes(), store.getAppRules(), next);
-    }
-    broadcastState();
-    return next;
-  });
-
-  ipcMain.handle('tun:start', () => startTunRouting());
-  ipcMain.handle('tun:stop', () => stopTunRouting());
-
-  ipcMain.handle('tun:reload', async () => {
-    const adoptCandidatePorts = await collectAdoptableProxyPorts();
-    const status = await singbox.reloadTun(
-      getRuntimeNodes(),
-      store.getAppRules(),
-      store.getTunSettings(),
-      { adoptCandidatePorts }
-    );
-    broadcastState();
-    return status;
-  });
-
-  ipcMain.handle('systemProxy:status', () => getSystemProxyStatus());
-  ipcMain.handle('systemProxy:disable', () => disableSystemProxy());
-  ipcMain.handle('systemProxy:restore', () => restoreSystemProxy());
-  ipcMain.handle('systemProxy:clearEnv', () => clearProxyEnvVars());
   ipcMain.handle('browser:updateSettings', async (_event, patch: Partial<BrowserSettings>) => {
     const prevAutoLaunch = Boolean(store.getBrowserSettings().autoLaunch);
     const next = store.setBrowserSettings(patch);
@@ -2701,7 +1386,7 @@ async function runSmokeTest(): Promise<void> {
       },
     });
 
-    const smokeTabs = new TabManager(win, () => getRuntimeNodes(), () => {});
+    const smokeTabs = new TabManager(win, () => getRuntimeNodes(mainCtx), () => {});
     assert.equal(
       smokeTabs.normalizeUrl('chrome-extension://abcdef/popup.html'),
       'chrome-extension://abcdef/popup.html',
@@ -2776,7 +1461,7 @@ async function runSmokeTest(): Promise<void> {
       },
     });
     await win2.loadFile(rendererHtml);
-    const smokeTabs2 = new TabManager(win2, () => getRuntimeNodes(), () => {});
+    const smokeTabs2 = new TabManager(win2, () => getRuntimeNodes(mainCtx), () => {});
     const detached = smokeTabs.detachTab(tabB.id);
     assert.ok(detached, 'detachTab must return detached tab');
     const adopted = smokeTabs2.adoptTab(detached, true);
@@ -2826,7 +1511,7 @@ async function runSmokeTest(): Promise<void> {
         scroll: async () => ({ ok: true, scrollX: 0, scrollY: 0 }),
         wait: async () => ({ ok: true, matched: true }),
         eval: async () => null,
-        listNodes: () => getRuntimeNodes(),
+        listNodes: () => getRuntimeNodes(mainCtx),
         testNode: async () => null,
         listExtensions: () => [smokeExt],
         installExtensionZip: async () => smokeExt,
@@ -2952,72 +1637,13 @@ function restoreOrCreateMainWindow(targetView?: WindowViewId): void {
   }
 }
 
-async function collectAdoptableProxyPorts(
-  sysProxyBefore?: SystemProxyStatus | null,
-): Promise<number[]> {
-  const sysProxy = sysProxyBefore ?? (await getSystemProxyStatus().catch(() => null));
-  const ai = store.getAiSettings();
-  return extractLoopbackProxyPorts(
-    [sysProxy?.server, ...(sysProxy?.envProxies ?? []).map((entry) => entry.value)],
-    [ai.apiPort, ai.cdpPort],
-  );
-}
-
-async function startTunRouting(): Promise<ReturnType<SingboxManager['getStatus']>> {
-  const sysProxyBefore = await getSystemProxyStatus().catch(() => null);
-  let pausedSystemProxy = false;
-  if (sysProxyBefore?.enabled) {
-    try {
-      await disableSystemProxy();
-      pausedSystemProxy = true;
-      appendAppLog(
-        'info',
-        `开启 TUN 前已自动暂停系统代理 (${sysProxyBefore.server || 'System Proxy'})，停止 TUN 后将自动恢复`,
-      );
-    } catch (err) {
-      appendAppLog(
-        'warn',
-        `尝试暂停系统代理失败: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  }
-
-  const adoptCandidatePorts = await collectAdoptableProxyPorts(sysProxyBefore);
-  const settings = store.setTunSettings({ enabled: true });
-  try {
-    const status = await singbox.startTun(getRuntimeNodes(), store.getAppRules(), settings, {
-      adoptCandidatePorts,
-    });
-    broadcastState();
-    if (healthMonitor) {
-      void healthMonitor.checkNow('tun-start').catch(() => {});
-    }
-    return status;
-  } catch (err) {
-    store.setTunSettings({ enabled: false });
-    if (pausedSystemProxy) {
-      await restoreSystemProxy().catch(() => {});
-    }
-    broadcastState();
-    throw err;
-  }
-}
-
-async function stopTunRouting(): Promise<ReturnType<SingboxManager['getStatus']>> {
-  store.setTunSettings({ enabled: false });
-  const status = await singbox.stopTun();
-  await restoreSystemProxy().catch(() => {});
-  broadcastState();
-  return status;
-}
-
 async function toggleTunFromTray(): Promise<void> {
   if (!singbox || !store) return;
   try {
     if (singbox.getStatus().tunRunning) {
-      await stopTunRouting();
+      await stopTunRouting(mainCtx);
     } else {
-      await startTunRouting();
+      await startTunRouting(mainCtx);
     }
   } catch (err) {
     appendAppLog('error', `托盘切换 TUN 失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -3434,7 +2060,7 @@ async function createBrowserWindow(options?: {
     historyBroadcastTimer.unref?.();
   };
 
-  const tm = new TabManager(win, () => getRuntimeNodes(), {
+  const tm = new TabManager(win, () => getRuntimeNodes(mainCtx), {
     enableSpareTab: !isSmokeTest,
     getBrowserSettings: () => store.getBrowserSettings(),
     onProxyFallbackWarning: (requestedTargetId) => {
@@ -3706,7 +2332,7 @@ async function initApp(): Promise<void> {
     }
   }
 
-  clashApiClient = new ClashApiClient();
+  initClashApiClient();
   registerIpcHandlers();
   setupApplicationMenu();
   initSystemTray();
@@ -3728,9 +2354,9 @@ async function initApp(): Promise<void> {
 
   // Start the proxy core before restoring tabs: restored tabs navigate immediately,
   // and a proxy that is still binding would give them ERR_PROXY_CONNECTION_FAILED.
-  expireAssets();
-  if (getRuntimeNodes().length > 0) {
-    bootCoreTask = startBrowserCoreSafely().catch((err) => {
+  expireAssets(mainCtx);
+  if (getRuntimeNodes(mainCtx).length > 0) {
+    bootCoreTask = startBrowserCoreSafely(mainCtx).catch((err) => {
       appendAppLog('error', `浏览器内核启动失败: ${err instanceof Error ? err.message : String(err)}`);
     });
   }
@@ -3755,9 +2381,9 @@ async function initApp(): Promise<void> {
     bootCoreTask = null;
   }
 
-  initHealthMonitor();
-  initSubscriptionAutoRefresher();
-  startAssetAutoRotation();
+  initHealthMonitor(mainCtx);
+  initSubscriptionAutoRefresher(mainCtx);
+  startAssetAutoRotation(mainCtx);
   initAppUpdater(mainCtx, userDataDir);
   if (!isSmokeTest && !capturePreviewDir) {
     startUpdateScheduler();
@@ -3964,10 +2590,7 @@ app.on('before-quit', (event) => {
         } catch {}
         appTray = null;
       }
-      if (startupHealthTimer) {
-        clearTimeout(startupHealthTimer);
-        startupHealthTimer = null;
-      }
+      clearStartupHealthTimer();
       disposeAppUpdater();
       healthMonitor?.stop();
       subAutoRefresher?.stop();

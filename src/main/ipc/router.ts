@@ -1,0 +1,1412 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { dialog, ipcMain, net } from 'electron';
+import { resolveTargetNode } from '../../shared/countryGroups';
+import { assetRuntimeNodeId, buildExtractedAssetPatch, isAssetUsable, makeAssetSessionId, parseAssetImport, selectAssetsDueForRotation, shouldExpireAsset, shouldRotateAfterFailures } from '../../shared/proxyAsset';
+import type { AssetAuditAction, ProxyAsset, ProxyNode, Subscription, SubscriptionRefreshNotice, SystemProxyStatus, TunSettings } from '../../shared/types';
+import type { MainCtx } from './context';
+import { buildAssetNodes, isAssetNodeId } from '../core/assetNodes';
+import { ClashApiClient } from '../core/clashApiClient';
+import { CountryHealthMonitor, computeResolvedTunSignature } from '../core/countryHealthMonitor';
+import { lookupNodeExitIp, measureNodeDownloadSpeed, testProxyNode, testProxyNodes } from '../core/nodeTester';
+import type { SingboxManager } from '../core/singboxManager';
+import { SubscriptionAutoRefresher, computeSubscriptionNodeDiff } from '../core/subscriptionRefresher';
+import { clearProxyEnvVars, disableSystemProxy, extractLoopbackProxyPorts, getSystemProxyStatus, restoreSystemProxy } from '../core/systemProxy';
+import { parseProxyInput } from '../parsers/proxyParser';
+
+let mainCtx: MainCtx;
+
+const pendingExitLookups = new Map<string, Promise<ProxyNode | null>>();
+let runtimeNodesMemo: { signature: string; assetNodes: ProxyNode[] } | null = null;
+let activeTestAbort: AbortController | null = null;
+let clashApiClient: ClashApiClient | null = null;
+let assetRotationTimer: NodeJS.Timeout | null = null;
+let autoRotationInFlight = false;
+let startupHealthTimer: NodeJS.Timeout | null = null;
+
+export async function lookupNodeExitIpDeduped(mainCtx: MainCtx, nodeId: string): Promise<ProxyNode | null> {
+  const existingTask = pendingExitLookups.get(nodeId);
+  if (existingTask) return existingTask;
+
+  const task = (async () => {
+    const nodes = getRuntimeNodes(mainCtx);
+    const target = nodes.find((n) => n.id === nodeId);
+    if (!target) return null;
+    if (!mainCtx.singbox.getStatus().browserCoreRunning && nodes.length > 0) {
+      await mainCtx.singbox.startBrowserCore(nodes).catch(() => {});
+    }
+    const updated = await lookupNodeExitIp(target, 3500);
+    if (updated.exitIp) {
+      const prevTimezone = target.exitTimezone;
+      const asset = findAssetByRuntimeId(mainCtx, nodeId);
+      if (asset) {
+        touchAsset(mainCtx, asset.id, { health: applyNodeHealthToAsset(asset, updated).health });
+      } else {
+        const merged = mainCtx.store.getNodes().map((n) => (n.id === nodeId ? { ...n, ...updated } : n));
+        mainCtx.store.setNodes(merged, true);
+      }
+      mainCtx.broadcastState();
+      if (updated.exitTimezone && updated.exitTimezone !== prevTimezone) {
+        for (const ctx of mainCtx.windows.values()) {
+          if (!ctx.win.isDestroyed()) {
+            void ctx.tabManager.refreshLocaleAlignment().catch(() => {});
+          }
+        }
+      }
+    }
+    return updated;
+  })().finally(() => {
+    pendingExitLookups.delete(nodeId);
+  });
+
+  pendingExitLookups.set(nodeId, task);
+  return task;
+}
+
+export function initHealthMonitor(mainCtx: MainCtx): void {
+  mainCtx.healthMonitor?.stop();
+  if (startupHealthTimer) {
+    clearTimeout(startupHealthTimer);
+    startupHealthTimer = null;
+  }
+
+  mainCtx.healthMonitor = new CountryHealthMonitor({
+    getNodes: () => getRuntimeNodes(mainCtx),
+    mergeNodes: (updatedById) => {
+      updateAssetsFromNodeMap(mainCtx, updatedById);
+      const merged = mainCtx.store.getNodes().map((n) => updatedById.get(n.id) ?? n);
+      mainCtx.store.setNodes(merged, true);
+      return getRuntimeNodes(mainCtx);
+    },
+    getActiveTargets: () => {
+      const tabNodeIds: string[] = [];
+      for (const ctx of mainCtx.windows.values()) {
+        for (const tab of ctx.tabManager.getTabsState().tabs) {
+          tabNodeIds.push(tab.nodeId);
+        }
+      }
+      return {
+        tabNodeIds,
+        appRules: mainCtx.store.getAppRules(),
+        defaultOutbound: mainCtx.store.getTunSettings().defaultOutbound,
+      };
+    },
+    isBrowserCoreRunning: () => mainCtx.singbox.getStatus().browserCoreRunning,
+    isManualTestRunning: () => activeTestAbort !== null,
+    probeNode: (node) => testProxyNode(node, { timeoutMs: 4500, lookupExitIp: false }),
+    lookupExitIp: (nodeId) => lookupNodeExitIpDeduped(mainCtx, nodeId),
+    onNodesUpdated: async ({ tunTargetChanged }) => {
+      for (const ctx of mainCtx.windows.values()) {
+        await ctx.tabManager.refreshProxiesForNodes();
+      }
+      if (tunTargetChanged && mainCtx.singbox.getStatus().tunRunning) {
+        await mainCtx.singbox
+          .reloadTun(getRuntimeNodes(mainCtx), mainCtx.store.getAppRules(), mainCtx.store.getTunSettings())
+          .catch(() => {});
+      }
+      mainCtx.broadcastState();
+    },
+    onLog: (message) => mainCtx.appendAppLog('info', message),
+  });
+
+  const intervalMinutes = mainCtx.store.getTunSettings().autoHealthCheckMinutes ?? 5;
+  mainCtx.healthMonitor.start(intervalMinutes);
+  startupHealthTimer = setTimeout(() => {
+    startupHealthTimer = null;
+    void mainCtx.healthMonitor?.checkNow('startup').catch(() => {});
+  }, 3000);
+  startupHealthTimer.unref?.();
+}
+
+async function refreshSingleSubscription(mainCtx: MainCtx,
+  subId: string,
+  auto: boolean
+): Promise<{
+  subscription: Subscription;
+  added: number;
+  errors: string[];
+  notice: SubscriptionRefreshNotice;
+}> {
+  const subs = mainCtx.store.getSubscriptions();
+  const sub = subs.find((s) => s.id === subId);
+  if (!sub) {
+    throw new Error('订阅不存在');
+  }
+
+  const allNodes = mainCtx.store.getNodes();
+  const prevSubNodes = allNodes.filter((n) => n.subscriptionId === subId);
+  const keptNodes = allNodes.filter((n) => n.subscriptionId !== subId);
+
+  try {
+    const payload = await fetchSubscriptionPayload(sub.url);
+    const usedPorts = new Set(keptNodes.map((n) => n.localPort));
+    const parsed = parseProxyInput(payload, usedPorts, subId);
+    const now = Date.now();
+    const diff = computeSubscriptionNodeDiff(prevSubNodes, parsed.nodes);
+
+    const updatedSub: Subscription = {
+      ...sub,
+      updatedAt: now,
+      nodeCount: parsed.nodes.length,
+      lastError: parsed.nodes.length === 0 && parsed.errors.length > 0 ? parsed.errors[0] : undefined,
+      lastDiff: { ...diff, at: now },
+    };
+
+    mainCtx.store.setSubscriptions(mainCtx.store.getSubscriptions().map((s) => (s.id === subId ? updatedSub : s)));
+    mainCtx.store.setNodes([...keptNodes, ...parsed.nodes]);
+    await syncBrowserCoreAndTabs(mainCtx);
+
+    const notice: SubscriptionRefreshNotice = {
+      subId: updatedSub.id,
+      subName: updatedSub.name,
+      total: parsed.nodes.length,
+      added: diff.added,
+      removed: diff.removed,
+      unchanged: diff.unchanged,
+      error: updatedSub.lastError,
+      auto,
+      timestamp: now,
+    };
+    mainCtx.appendAppLog(
+      'info',
+      `${auto ? '[自动刷新]' : '[订阅刷新]'} ${updatedSub.name}：共 ${parsed.nodes.length} 个节点（新增 +${diff.added}，移除 -${diff.removed}）`
+    );
+    mainCtx.sendToAllWindows('events:subscriptionRefreshed', notice);
+
+    return { subscription: updatedSub, added: parsed.nodes.length, errors: parsed.errors, notice };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const now = Date.now();
+    const updatedSub: Subscription = { ...sub, lastError: msg };
+    mainCtx.store.setSubscriptions(mainCtx.store.getSubscriptions().map((s) => (s.id === subId ? updatedSub : s)));
+    mainCtx.broadcastState();
+
+    const notice: SubscriptionRefreshNotice = {
+      subId: updatedSub.id,
+      subName: updatedSub.name,
+      total: prevSubNodes.length,
+      added: 0,
+      removed: 0,
+      unchanged: prevSubNodes.length,
+      error: msg,
+      auto,
+      timestamp: now,
+    };
+    mainCtx.appendAppLog('warn', `${auto ? '[自动刷新失败]' : '[订阅刷新失败]'} ${updatedSub.name}: ${msg}`);
+    mainCtx.sendToAllWindows('events:subscriptionRefreshed', notice);
+
+    return { subscription: updatedSub, added: 0, errors: [msg], notice };
+  }
+}
+
+export function initSubscriptionAutoRefresher(mainCtx: MainCtx): void {
+  mainCtx.subAutoRefresher?.stop();
+  mainCtx.subAutoRefresher = new SubscriptionAutoRefresher({
+    getIntervalMinutes: () => mainCtx.store.getBrowserSettings().subscriptionAutoRefreshMinutes ?? 0,
+    getSubscriptions: () => mainCtx.store.getSubscriptions(),
+    refreshOne: async (subId, auto) => {
+      await refreshSingleSubscription(mainCtx, subId, auto);
+    },
+    onError: (err) => {
+      mainCtx.appendAppLog('warn', `订阅定时刷新异常: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
+  mainCtx.subAutoRefresher.start();
+}
+
+function fetchViaCurl(url: string): Promise<string> {
+  const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
+  return new Promise((resolve, reject) => {
+    execFile(
+      curlBin,
+      ['-fsSL', '--max-time', '20', '-A', 'clash-verge/v1.7.7', url],
+      { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, windowsHide: true },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error(stderr?.trim() || err.message));
+          return;
+        }
+        resolve(stdout);
+      }
+    );
+  });
+}
+
+async function fetchSubscriptionPayload(url: string): Promise<string> {
+  try {
+    const res = await net.fetch(url, {
+      headers: {
+        'User-Agent': 'clash-verge/v1.7.7 sing-box PrismX/1.0',
+        Accept: '*/*',
+      },
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} ${res.statusText}`);
+    }
+    return await res.text();
+  } catch (netErr) {
+    try {
+      return await fetchViaCurl(url);
+    } catch {
+      throw netErr;
+    }
+  }
+}
+
+function isLikelySubscriptionUrl(line: string): boolean {
+  if (!/^https?:\/\//i.test(line)) return false;
+  try {
+    const u = new URL(line);
+    if (u.username || u.password) return false;
+    if (u.port && u.pathname === '/' && !u.search) return false;
+    if (u.search.length > 1) return true;
+    if (u.pathname.length > 1) return true;
+    return /sub|subscribe|subscription|clash|v2ray|api/i.test(line);
+  } catch {
+    return false;
+  }
+}
+
+async function syncBrowserCoreAndTabs(mainCtx: MainCtx): Promise<void> {
+  const nodes = getRuntimeNodes(mainCtx);
+  await startBrowserCoreSafely(mainCtx);
+  for (const ctx of mainCtx.windows.values()) {
+    await ctx.tabManager.refreshProxiesForNodes();
+  }
+  if (mainCtx.singbox.getStatus().tunRunning) {
+    await mainCtx.singbox.reloadTun(nodes, mainCtx.store.getAppRules(), mainCtx.store.getTunSettings());
+  }
+  mainCtx.broadcastState();
+}
+
+/**
+ * Nodes visible to the routing layer: subscription nodes plus every *usable*
+ * proxy asset, materialized as `asset_<id>` runtime nodes.
+ */
+export function getRuntimeNodes(mainCtx: MainCtx): ProxyNode[] {
+  if (!mainCtx.store) return [];
+  const storeNodes = mainCtx.store.getNodes();
+  const assets = mainCtx.store.getProxyAssets();
+  if (assets.length === 0) {
+    runtimeNodesMemo = null;
+    return storeNodes;
+  }
+  const signature = `${storeNodes.map((n) => `${n.id}:${n.localPort}`).join(',')}|${assets
+    .map(
+      (a) =>
+        `${a.id}:${a.updatedAt ?? 0}:${a.status}:${a.sessionTemplate ?? ''}:${a.sessionId ?? ''}:${a.localPort ?? 0}:${a.health?.lastCheckedAt ?? 0}`,
+    )
+    .join(',')}`;
+  if (runtimeNodesMemo?.signature === signature) {
+    return [...storeNodes, ...runtimeNodesMemo.assetNodes];
+  }
+
+  const { nodes, portAssignments } = buildAssetNodes(assets, storeNodes);
+  if (portAssignments.length > 0) {
+    const ports = new Map(portAssignments.map((item) => [item.id, item.localPort]));
+    mainCtx.store.setProxyAssets(
+      assets.map((asset) =>
+        ports.has(asset.id) ? { ...asset, localPort: ports.get(asset.id)! } : asset,
+      ),
+      false,
+    );
+    mainCtx.store.schedulePersist(800);
+  }
+  runtimeNodesMemo = { signature, assetNodes: nodes };
+  return [...storeNodes, ...nodes];
+}
+
+/** Looks up an asset by its runtime node id (`asset_<id>`). */
+export function findAssetByRuntimeId(mainCtx: MainCtx, nodeId: string | undefined | null): ProxyAsset | undefined {
+  if (!nodeId || !isAssetNodeId(nodeId)) return undefined;
+  const assetId = nodeId.slice('asset_'.length);
+  return mainCtx.store.getProxyAssets().find((asset) => asset.id === assetId);
+}
+
+function invalidateRuntimeNodes(): void {
+  runtimeNodesMemo = null;
+}
+
+/** Counts open tabs (across windows) bound to a given node/asset id. */
+function countTabsForNodeId(mainCtx: MainCtx, nodeId: string): number {
+  let count = 0;
+  for (const ctx of mainCtx.windows.values()) {
+    if (ctx.win.isDestroyed()) continue;
+    for (const tab of ctx.tabManager.getTabsState().tabs) {
+      if (tab.nodeId === nodeId) count += 1;
+    }
+  }
+  return count;
+}
+
+/** Throws when an asset has reached its configured concurrency limit. */
+export function assertAssetConcurrency(mainCtx: MainCtx, nodeId: string | undefined): void {
+  const asset = findAssetByRuntimeId(mainCtx, nodeId);
+  if (!asset || !asset.maxConcurrency) return;
+  const used = countTabsForNodeId(mainCtx, nodeId!);
+  if (used >= asset.maxConcurrency) {
+    throw new Error(
+      `代理资产「${asset.name}」已达到并发上限 ${asset.maxConcurrency}（当前 ${used} 个标签页），请先关闭部分标签页或调高上限`,
+    );
+  }
+}
+
+export function touchAsset(mainCtx: MainCtx, assetId: string, patch: Partial<ProxyAsset>): ProxyAsset | undefined {
+  const assets = mainCtx.store.getProxyAssets();
+  let updated: ProxyAsset | undefined;
+  const next = assets.map((asset) => {
+    if (asset.id !== assetId) return asset;
+    updated = { ...asset, ...patch, updatedAt: Date.now() };
+    return updated;
+  });
+  if (updated) {
+    mainCtx.store.setProxyAssets(next, true);
+    invalidateRuntimeNodes();
+    mainCtx.broadcastState();
+  }
+  return updated;
+}
+
+/** Folds probe results from a materialized node back into its asset health record. */
+function applyNodeHealthToAsset(asset: ProxyAsset, node: ProxyNode): ProxyAsset {
+  const failed = Boolean(node.testError);
+  const failures = failed ? (asset.health?.consecutiveFailures ?? 0) + 1 : 0;
+  const health = {
+    ...(asset.health ?? {}),
+    ...(typeof node.latencyMs === 'number' ? { latencyMs: node.latencyMs } : {}),
+    ...(node.exitIp ? { exitIp: node.exitIp } : {}),
+    ...(node.exitLocation ? { exitLocation: node.exitLocation } : {}),
+    ...(typeof node.lastTestedAt === 'number' ? { lastCheckedAt: node.lastTestedAt } : {}),
+    ...(failed && node.testError ? { lastError: node.testError } : { lastError: undefined }),
+    consecutiveFailures: failures,
+  } as ProxyAsset['health'];
+  if (health && !failed) delete (health as { lastError?: string }).lastError;
+
+  const nextStatus: ProxyAsset['status'] =
+    failures >= 3 && asset.status === 'active'
+      ? 'dead'
+      : !failed && asset.status === 'dead'
+        ? 'active'
+        : asset.status;
+
+  return {
+    ...asset,
+    ...(health ? { health } : {}),
+    status: nextStatus,
+    updatedAt: Date.now(),
+  };
+}
+
+/** Applies materialized-node results (test-all / health monitor) back onto assets. */
+function updateAssetsFromNodeMap(mainCtx: MainCtx, nodeMap: Map<string, ProxyNode>): void {
+  const assets = mainCtx.store.getProxyAssets();
+  if (assets.length === 0) return;
+  let changed = false;
+  const next = assets.map((asset) => {
+    const node = nodeMap.get(assetRuntimeNodeId(asset.id));
+    if (!node) return asset;
+    changed = true;
+    return applyNodeHealthToAsset(asset, node);
+  });
+  if (changed) {
+    mainCtx.store.setProxyAssets(next, false);
+    invalidateRuntimeNodes();
+  }
+}
+
+/** Appends a proxy-asset audit entry (also broadcasts so the UI updates live). */
+export function recordAssetAudit(mainCtx: MainCtx,
+  asset: Pick<ProxyAsset, 'id' | 'name'>,
+  action: AssetAuditAction,
+  extra: {
+    ok?: boolean;
+    profileId?: string;
+    profileName?: string;
+    tabId?: string;
+    detail?: string;
+    /** Skip the state broadcast (batch callers broadcast once themselves). */
+    silent?: boolean;
+  } = {},
+): void {
+  try {
+    mainCtx.store.appendAssetAudit({
+      at: Date.now(),
+      assetId: asset.id,
+      assetName: asset.name,
+      action,
+      ok: extra.ok !== false,
+      ...(extra.profileId ? { profileId: extra.profileId } : {}),
+      ...(extra.profileName ? { profileName: extra.profileName } : {}),
+      ...(extra.tabId ? { tabId: extra.tabId } : {}),
+      ...(extra.detail ? { detail: extra.detail.slice(0, 300) } : {}),
+    });
+    if (!extra.silent) mainCtx.broadcastState();
+  } catch {
+    // Audit must never break the operation it describes.
+  }
+}
+
+/**
+ * Rotates one asset (manual / scheduled / failure-driven) and records an audit
+ * entry. Does NOT restart the core — callers batch that via
+ * {@link rotateAssetsAndRestart}.
+ */
+async function rotateAssetInternal(mainCtx: MainCtx,
+  assetId: string,
+  reason: 'manual' | 'auto' | 'failure',
+): Promise<ProxyAsset> {
+  const asset = mainCtx.store.getProxyAssets().find((item) => item.id === assetId);
+  if (!asset) throw new Error('未找到该代理资产');
+  const auditAction: AssetAuditAction =
+    reason === 'manual' ? 'rotate' : reason === 'auto' ? 'auto-rotate' : 'failure-rotate';
+
+  try {
+    if (asset.extractUrl) {
+      const payload = await fetchSubscriptionPayload(asset.extractUrl);
+      const parsed = parseAssetImport(payload, { defaultProtocol: 'socks' });
+      const fresh = parsed.assets[0];
+      if (!fresh) {
+        throw new Error(`提取链接未返回可用代理：${parsed.errors[0] ?? '格式无法识别'}`);
+      }
+      const updated = touchAsset(mainCtx, asset.id, {
+        // Credentials are replaced wholesale: an extract URL may switch the same asset
+        // between credential auth and IP-whitelist mode, and stale user:pass would then
+        // be sent to a proxy that no longer accepts it.
+        ...buildExtractedAssetPatch(fresh),
+        sessionSeq: (asset.sessionSeq ?? 0) + 1,
+        sessionId: makeAssetSessionId((asset.sessionSeq ?? 0) + 1),
+        status: 'active',
+        lastRotatedAt: Date.now(),
+      });
+      recordAssetAudit(mainCtx, updated ?? asset, auditAction, {
+        ok: true,
+        detail: `提取链接换新 IP → ${fresh.server}:${fresh.port}`,
+      });
+      mainCtx.appendAppLog('info', `代理资产「${asset.name}」已从提取链接换新 IP (${fresh.server}:${fresh.port})`);
+      return updated ?? asset;
+    }
+
+    if (!asset.sessionTemplate) {
+      throw new Error(
+        '该资产没有配置粘性会话模板或供应商提取链接，无法自动换 IP；请先在资产设置里填写',
+      );
+    }
+    const seq = (asset.sessionSeq ?? 0) + 1;
+    const sid = makeAssetSessionId(seq);
+    const updated = touchAsset(mainCtx, asset.id, {
+      sessionId: sid,
+      sessionSeq: seq,
+      lastRotatedAt: Date.now(),
+    });
+    recordAssetAudit(mainCtx, updated ?? asset, auditAction, { ok: true, detail: `粘性会话 → sid=${sid}` });
+    mainCtx.appendAppLog('info', `代理资产「${asset.name}」已切换粘性会话 (sid=${sid})`);
+    return updated ?? asset;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    recordAssetAudit(mainCtx, asset, 'rotate-failed', { ok: false, detail: message });
+    throw error;
+  }
+}
+
+/** Rotates a batch of assets, then restarts the browser core once. */
+async function rotateAssetsAndRestart(mainCtx: MainCtx,
+  assetIds: string[],
+  reason: 'manual' | 'auto' | 'failure',
+): Promise<ProxyAsset[]> {
+  const rotated: ProxyAsset[] = [];
+  for (const assetId of assetIds) {
+    try {
+      rotated.push(await rotateAssetInternal(mainCtx, assetId, reason));
+    } catch {
+      // Individual failures are already audited; keep the batch going.
+    }
+  }
+  if (rotated.length > 0) {
+    invalidateRuntimeNodes();
+    await syncBrowserCoreAndTabs(mainCtx);
+  }
+  return rotated;
+}
+
+/**
+ * Marks expired assets so they disappear from the routing layer and raise an
+ * audit entry. Runs at startup and once a minute alongside the rotation sweep.
+ */
+export function expireAssets(mainCtx: MainCtx, now = Date.now()): number {
+  const assets = mainCtx.store.getProxyAssets();
+  let changed = 0;
+  const next = assets.map((asset) => {
+    if (!shouldExpireAsset(asset, now)) return asset;
+    changed += 1;
+    recordAssetAudit(mainCtx, asset, 'expire', {
+      silent: true,
+      detail: typeof asset.expiresAt === 'number'
+        ? `到期时间 ${new Date(asset.expiresAt).toISOString().slice(0, 10)}`
+        : undefined,
+    });
+    return { ...asset, status: 'expired' as const, updatedAt: now };
+  });
+  if (changed > 0) {
+    mainCtx.store.setProxyAssets(next, false);
+    invalidateRuntimeNodes();
+    mainCtx.store.schedulePersist(500);
+    mainCtx.broadcastState();
+    mainCtx.appendAppLog('warn', `有 ${changed} 个代理资产已到期，已自动停用（续费后请手动启用）`);
+  }
+  return changed;
+}
+
+/** Failure-driven rotation, throttled by the cooldown in `shouldRotateAfterFailures`. */
+function maybeRotateAfterFailure(mainCtx: MainCtx, asset: ProxyAsset): void {
+  if (!shouldRotateAfterFailures(asset)) return;
+  void rotateAssetsAndRestart(mainCtx, [asset.id], 'failure').catch(() => {});
+}
+
+async function runAssetAutoRotation(mainCtx: MainCtx): Promise<void> {
+  if (autoRotationInFlight || mainCtx.isShuttingDown || !mainCtx.store) return;
+  expireAssets(mainCtx);
+  const due = selectAssetsDueForRotation(mainCtx.store.getProxyAssets());
+  if (due.length === 0) return;
+  autoRotationInFlight = true;
+  try {
+    const rotated = await rotateAssetsAndRestart(mainCtx, 
+      due.slice(0, 5).map((asset) => asset.id),
+      'auto',
+    );
+    if (rotated.length > 0) {
+      mainCtx.appendAppLog('info', `已自动轮换 ${rotated.length} 个代理资产的粘性会话`);
+    }
+  } catch (error) {
+    mainCtx.appendAppLog(
+      'warn',
+      `自动轮换代理资产失败: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  } finally {
+    autoRotationInFlight = false;
+  }
+}
+
+export function startAssetAutoRotation(mainCtx: MainCtx): void {
+  stopAssetAutoRotation();
+  assetRotationTimer = setInterval(() => {
+    void runAssetAutoRotation(mainCtx);
+  }, 60_000);
+  assetRotationTimer.unref?.();
+}
+
+export function stopAssetAutoRotation(): void {
+  if (assetRotationTimer) {
+    clearInterval(assetRotationTimer);
+    assetRotationTimer = null;
+  }
+}
+
+/** Starts the browser core with a free-port pre-flight check. */
+export async function startBrowserCoreSafely(mainCtx: MainCtx): Promise<void> {
+  const prepared = await mainCtx.singbox.ensureBindableNodePorts(getRuntimeNodes(mainCtx));
+  if (prepared.changed > 0) {
+    const byId = new Map(prepared.nodes.map((node) => [node.id, node]));
+    mainCtx.store.setNodes(
+      mainCtx.store.getNodes().map((node) => {
+        const fixed = byId.get(node.id);
+        return fixed && fixed.localPort !== node.localPort
+          ? { ...node, localPort: fixed.localPort }
+          : node;
+      }),
+      false,
+    );
+    mainCtx.store.setProxyAssets(
+      mainCtx.store.getProxyAssets().map((asset) => {
+        const fixed = byId.get(assetRuntimeNodeId(asset.id));
+        return fixed && fixed.localPort !== asset.localPort
+          ? { ...asset, localPort: fixed.localPort, updatedAt: Date.now() }
+          : asset;
+      }),
+      false,
+    );
+    mainCtx.store.schedulePersist(500);
+    invalidateRuntimeNodes();
+  }
+  await mainCtx.singbox.startBrowserCore(prepared.nodes);
+  mainCtx.broadcastState();
+}
+
+async function collectAdoptableProxyPorts(mainCtx: MainCtx,
+  sysProxyBefore?: SystemProxyStatus | null,
+): Promise<number[]> {
+  const sysProxy = sysProxyBefore ?? (await getSystemProxyStatus().catch(() => null));
+  const ai = mainCtx.store.getAiSettings();
+  return extractLoopbackProxyPorts(
+    [sysProxy?.server, ...(sysProxy?.envProxies ?? []).map((entry) => entry.value)],
+    [ai.apiPort, ai.cdpPort],
+  );
+}
+
+export async function startTunRouting(mainCtx: MainCtx): Promise<ReturnType<SingboxManager['getStatus']>> {
+  const sysProxyBefore = await getSystemProxyStatus().catch(() => null);
+  let pausedSystemProxy = false;
+  if (sysProxyBefore?.enabled) {
+    try {
+      await disableSystemProxy();
+      pausedSystemProxy = true;
+      mainCtx.appendAppLog(
+        'info',
+        `开启 TUN 前已自动暂停系统代理 (${sysProxyBefore.server || 'System Proxy'})，停止 TUN 后将自动恢复`,
+      );
+    } catch (err) {
+      mainCtx.appendAppLog(
+        'warn',
+        `尝试暂停系统代理失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  const adoptCandidatePorts = await collectAdoptableProxyPorts(mainCtx, sysProxyBefore);
+  const settings = mainCtx.store.setTunSettings({ enabled: true });
+  try {
+    const status = await mainCtx.singbox.startTun(getRuntimeNodes(mainCtx), mainCtx.store.getAppRules(), settings, {
+      adoptCandidatePorts,
+    });
+    mainCtx.broadcastState();
+    if (mainCtx.healthMonitor) {
+      void mainCtx.healthMonitor.checkNow('tun-start').catch(() => {});
+    }
+    return status;
+  } catch (err) {
+    mainCtx.store.setTunSettings({ enabled: false });
+    if (pausedSystemProxy) {
+      await restoreSystemProxy().catch(() => {});
+    }
+    mainCtx.broadcastState();
+    throw err;
+  }
+}
+
+export async function stopTunRouting(mainCtx: MainCtx): Promise<ReturnType<SingboxManager['getStatus']>> {
+  mainCtx.store.setTunSettings({ enabled: false });
+  const status = await mainCtx.singbox.stopTun();
+  await restoreSystemProxy().catch(() => {});
+  mainCtx.broadcastState();
+  return status;
+}
+
+export function initClashApiClient(): void {
+  clashApiClient = new ClashApiClient();
+}
+
+export function clearStartupHealthTimer(): void {
+  if (startupHealthTimer) {
+    clearTimeout(startupHealthTimer);
+    startupHealthTimer = null;
+  }
+}
+
+export function registerRouterIpc(ctx: MainCtx): void {
+  mainCtx = ctx;
+  // ----- Proxy assets ------------------------------------------------------
+  ipcMain.handle(
+    'assets:import',
+    async (
+      _event,
+      input: {
+        text: string;
+        defaultProtocol?: 'socks' | 'http';
+        namePrefix?: string;
+        region?: string;
+        stickyMinutes?: number;
+        sessionTemplate?: string;
+        maxConcurrency?: number;
+        extractUrl?: string;
+      }
+    ): Promise<{ added: number; skipped: number; errors: string[] }> => {
+      const parsed = parseAssetImport(String(input?.text ?? ''), {
+        defaultProtocol: input?.defaultProtocol,
+        namePrefix: input?.namePrefix,
+      });
+      if (parsed.assets.length === 0) {
+        return {
+          added: 0,
+          skipped: 0,
+          errors: parsed.errors.length > 0 ? parsed.errors : ['没有解析到可导入的代理'],
+        };
+      }
+      const existing = mainCtx.store.getProxyAssets();
+      const seen = new Set(
+        existing.map((asset) => `${asset.server}:${asset.port}:${asset.username ?? ''}`),
+      );
+      const now = Date.now();
+      const created: ProxyAsset[] = [];
+      let skipped = 0;
+
+      for (const draft of parsed.assets) {
+        const key = `${draft.server}:${draft.port}:${draft.username ?? ''}`;
+        if (seen.has(key)) {
+          skipped += 1;
+          continue;
+        }
+        seen.add(key);
+        created.push({
+          id: `pa_${crypto.randomBytes(6).toString('hex')}`,
+          name: draft.name,
+          protocol: draft.protocol,
+          server: draft.server,
+          port: draft.port,
+          ...(draft.username ? { username: draft.username } : {}),
+          ...(draft.password ? { password: draft.password } : {}),
+          ...(draft.rawUri ? { rawUri: draft.rawUri } : {}),
+          ...(input?.sessionTemplate
+            ? {
+                sessionTemplate: input.sessionTemplate.trim().slice(0, 512),
+                sessionId: makeAssetSessionId(1),
+                sessionSeq: 1,
+              }
+            : {}),
+          ...(typeof input?.region === 'string' && /^[A-Za-z]{2}$/.test(input.region.trim())
+            ? { region: input.region.trim().toUpperCase() }
+            : {}),
+          ...(typeof input?.stickyMinutes === 'number' && input.stickyMinutes > 0
+            ? { stickyMinutes: Math.round(input.stickyMinutes) }
+            : {}),
+          ...(typeof input?.maxConcurrency === 'number' && input.maxConcurrency > 0
+            ? { maxConcurrency: Math.min(64, Math.round(input.maxConcurrency)) }
+            : {}),
+          ...(typeof input?.extractUrl === 'string' && /^https?:\/\//i.test(input.extractUrl.trim())
+            ? { extractUrl: input.extractUrl.trim().slice(0, 2048) }
+            : {}),
+          status: 'active',
+          createdAt: now,
+        });
+        if (created.length >= 2000) break;
+      }
+
+      if (created.length > 0) {
+        mainCtx.store.setProxyAssets([...existing, ...created], true);
+        invalidateRuntimeNodes();
+        if (mainCtx.singbox.getStatus().browserCoreRunning) {
+          await syncBrowserCoreAndTabs(mainCtx);
+        } else {
+          mainCtx.broadcastState();
+        }
+        for (const asset of created.slice(0, 30)) {
+          recordAssetAudit(mainCtx, asset, 'create', {
+            silent: true,
+            detail: `${asset.server}:${asset.port}`,
+          });
+        }
+        mainCtx.broadcastState();
+        mainCtx.appendAppLog('info', `已导入 ${created.length} 个代理资产`);
+      } else {
+        mainCtx.broadcastState();
+      }
+      return { added: created.length, skipped, errors: parsed.errors };
+    }
+  );
+
+  ipcMain.handle('assets:update', (_event, incoming: ProxyAsset) => {
+    const assets = mainCtx.store.getProxyAssets();
+    const current = assets.find((asset) => asset.id === incoming?.id);
+    if (!current) throw new Error('未找到该代理资产');
+    const text = (value: unknown, fallback: string): string =>
+      typeof value === 'string' && value.trim() ? value.trim() : fallback;
+    let nextExtractPatch: { extractUrl?: string } = {};
+    if (typeof incoming.extractUrl === 'string') {
+      const cleaned = incoming.extractUrl.trim().slice(0, 2048);
+      if (cleaned && !/^https?:\/\//i.test(cleaned)) {
+        throw new Error('提取链接必须以 http:// 或 https:// 开头');
+      }
+      nextExtractPatch = { extractUrl: cleaned || undefined };
+    }
+    const next: ProxyAsset = {
+      ...current,
+      name: text(incoming.name, current.name).slice(0, 120),
+      ...(typeof incoming.sessionTemplate === 'string'
+        ? { sessionTemplate: incoming.sessionTemplate.trim().slice(0, 512) || undefined }
+        : {}),
+      ...nextExtractPatch,
+      ...(typeof incoming.maxConcurrency === 'number' && incoming.maxConcurrency > 0
+        ? { maxConcurrency: Math.min(64, Math.round(incoming.maxConcurrency)) }
+        : {}),
+      ...(typeof incoming.stickyMinutes === 'number' && incoming.stickyMinutes > 0
+        ? { stickyMinutes: Math.min(24 * 60, Math.round(incoming.stickyMinutes)) }
+        : {}),
+      ...(typeof incoming.region === 'string' && /^[A-Za-z]{2}$/.test(incoming.region.trim())
+        ? { region: incoming.region.trim().toUpperCase() }
+        : {}),
+      ...(typeof incoming.expiresAt === 'number' && incoming.expiresAt > 0
+        ? { expiresAt: incoming.expiresAt }
+        : {}),
+      ...(typeof incoming.costLabel === 'string'
+        ? { costLabel: incoming.costLabel.trim().slice(0, 80) || undefined }
+        : {}),
+      ...(typeof incoming.note === 'string'
+        ? { note: incoming.note.trim().slice(0, 400) || undefined }
+        : {}),
+      ...(incoming.status === 'active' ||
+      incoming.status === 'paused' ||
+      incoming.status === 'dead' ||
+      incoming.status === 'expired'
+        ? { status: incoming.status }
+        : {}),
+      updatedAt: Date.now(),
+    };
+    mainCtx.store.setProxyAssets(assets.map((asset) => (asset.id === next.id ? next : asset)), true);
+    if (current.status !== next.status) {
+      if (next.status === 'paused') recordAssetAudit(mainCtx, next, 'pause');
+      else if (next.status === 'active') recordAssetAudit(mainCtx, next, 'resume');
+    }
+    invalidateRuntimeNodes();
+    if (mainCtx.singbox.getStatus().browserCoreRunning) {
+      void syncBrowserCoreAndTabs(mainCtx).catch(() => {});
+    } else {
+      mainCtx.broadcastState();
+    }
+    return next;
+  });
+
+  ipcMain.handle('assets:delete', async (_event, assetId: string) => {
+    const assets = mainCtx.store.getProxyAssets();
+    const next = assets.filter((asset) => asset.id !== assetId);
+    if (next.length === assets.length) return;
+    const removedAsset = assets.find((asset) => asset.id === assetId);
+    mainCtx.store.setProxyAssets(next, true);
+    if (removedAsset) recordAssetAudit(mainCtx, removedAsset, 'delete', { detail: '资产已删除' });
+    invalidateRuntimeNodes();
+    const nodeId = assetRuntimeNodeId(assetId);
+    for (const ctx of mainCtx.windows.values()) {
+      for (const tab of ctx.tabManager.getTabsState().tabs) {
+        if (tab.nodeId === nodeId) {
+          await ctx.tabManager.setTabNode(tab.id, 'direct', false);
+        }
+      }
+    }
+    if (mainCtx.singbox.getStatus().browserCoreRunning) {
+      await syncBrowserCoreAndTabs(mainCtx);
+    } else {
+      mainCtx.broadcastState();
+    }
+  });
+
+  ipcMain.handle('assets:test', async (_event, assetId: string) => {
+    const asset = mainCtx.store.getProxyAssets().find((item) => item.id === assetId);
+    if (!asset) throw new Error('未找到该代理资产');
+    invalidateRuntimeNodes();
+    const nodes = getRuntimeNodes(mainCtx);
+    const target = nodes.find((node) => node.id === assetRuntimeNodeId(asset.id));
+    if (!target) {
+      throw new Error(
+        isAssetUsable(asset) ? '该资产当前不可用（节点配置无效）' : '该资产已暂停或过期，无法测试',
+      );
+    }
+    if (!mainCtx.singbox.getStatus().browserCoreRunning) {
+      await mainCtx.singbox.startBrowserCore(nodes);
+    }
+    const updated = await testProxyNode(target);
+    const next = applyNodeHealthToAsset(asset, updated);
+    mainCtx.store.setProxyAssets(
+      mainCtx.store.getProxyAssets().map((item) => (item.id === asset.id ? next : item)),
+      true,
+    );
+    invalidateRuntimeNodes();
+    recordAssetAudit(mainCtx, next, 'test', {
+      ok: !updated.testError,
+      detail: updated.testError
+        ? updated.testError
+        : `${typeof updated.latencyMs === 'number' ? `${Math.round(updated.latencyMs)}ms` : 'ok'}${updated.exitIp ? ` · ${updated.exitIp}` : ''}`,
+    });
+    maybeRotateAfterFailure(mainCtx, next);
+    mainCtx.broadcastState();
+    return next;
+  });
+
+  ipcMain.handle('assets:testAll', async () => {
+    invalidateRuntimeNodes();
+    const nodes = getRuntimeNodes(mainCtx);
+    const assetNodes = nodes.filter((node) => isAssetNodeId(node.id));
+    if (assetNodes.length === 0) return { tested: 0, failed: 0 };
+    if (!mainCtx.singbox.getStatus().browserCoreRunning) {
+      await mainCtx.singbox.startBrowserCore(nodes);
+    }
+    mainCtx.broadcastTestProgress({ running: true, completed: 0, total: assetNodes.length });
+    let completed = 0;
+    const results = await testProxyNodes(assetNodes, {
+      concurrency: 16,
+      timeoutMs: 4500,
+      exitIpTimeoutMs: 3000,
+      lookupExitIp: true,
+      onProgress: (_node, done) => {
+        completed = done;
+        mainCtx.broadcastTestProgress({ running: true, completed: done, total: assetNodes.length });
+      },
+    }).finally(() =>
+      mainCtx.broadcastTestProgress({ running: false, completed, total: assetNodes.length }),
+    );
+
+    const byId = new Map(results.map((node) => [node.id, node]));
+    updateAssetsFromNodeMap(mainCtx, byId);
+    // Audit + failure-driven rotation only for assets that actually failed.
+    for (const asset of mainCtx.store.getProxyAssets()) {
+      const node = byId.get(assetRuntimeNodeId(asset.id));
+      if (!node?.testError) continue;
+      recordAssetAudit(mainCtx, asset, 'test', {
+        ok: false,
+        silent: true,
+        detail: node.testError,
+      });
+      maybeRotateAfterFailure(mainCtx, asset);
+    }
+    mainCtx.store.schedulePersist(500);
+    mainCtx.broadcastState();
+    return {
+      tested: results.length,
+      failed: results.filter((node) => Boolean(node.testError)).length,
+    };
+  });
+
+  ipcMain.handle('assets:rotate', async (_event, assetId: string) => {
+    const rotated = await rotateAssetsAndRestart(mainCtx, [assetId], 'manual');
+    if (rotated.length === 0) {
+      const asset = mainCtx.store.getProxyAssets().find((item) => item.id === assetId);
+      throw new Error(asset ? '换 IP 失败，请查看审计日志' : '未找到该代理资产');
+    }
+    return rotated[0];
+  });
+
+  ipcMain.handle('assetAudit:clear', () => {
+    mainCtx.store.clearAssetAudit();
+    mainCtx.broadcastState();
+  });
+
+  ipcMain.handle('assets:export', async (event) => {
+    const win = mainCtx.getWindowContext(event)?.win ?? mainCtx.getFocusedOrAnyWindow();
+    const assets = mainCtx.store.getProxyAssets();
+    const options: Electron.SaveDialogOptions = {
+      title: '导出代理资产',
+      defaultPath: `prismx-proxy-assets-${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    };
+    const res = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options);
+    if (res.canceled || !res.filePath) return { count: 0, canceled: true };
+    fs.writeFileSync(
+      res.filePath,
+      JSON.stringify(
+        { file: 'prismx-proxy-assets', version: 1, exportedAt: Date.now(), assets },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    return { count: assets.length, savedPath: res.filePath };
+  });
+
+  ipcMain.handle('tun:getConfigPreview', () =>
+    mainCtx.singbox.getTunConfigPreview(getRuntimeNodes(mainCtx), mainCtx.store.getAppRules(), mainCtx.store.getTunSettings())
+  );
+
+  ipcMain.handle('core:restartBrowser', async () => {
+    await startBrowserCoreSafely(mainCtx);
+    return mainCtx.singbox.getStatus();
+  });
+
+  ipcMain.handle(
+    'nodes:import',
+    async (_event, input: string, defaultBareProtocol?: 'socks' | 'http') => {
+      const existing = getRuntimeNodes(mainCtx);
+      const usedPorts = new Set(existing.map((n) => n.localPort));
+      const trimmed = input.trim();
+
+      const rawLines = trimmed
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !l.startsWith('#') && !l.startsWith('//'));
+
+      const subUrls: string[] = [];
+      const otherLines: string[] = [];
+      const isStructuredPayload =
+        trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.includes('[Interface]');
+
+      if (!isStructuredPayload) {
+        for (const line of rawLines) {
+          if (isLikelySubscriptionUrl(line)) {
+            subUrls.push(line);
+          } else {
+            otherLines.push(line);
+          }
+        }
+      }
+
+      const addedNodes: ProxyNode[] = [];
+      const errors: string[] = [];
+
+      for (const subUrl of subUrls) {
+        const subId = `sub_${crypto.randomBytes(5).toString('hex')}`;
+        let subName = '在线订阅';
+        try {
+          subName = new URL(subUrl).hostname;
+        } catch {
+          // keep default
+        }
+        const sub: Subscription = {
+          id: subId,
+          name: subName,
+          url: subUrl,
+          nodeCount: 0,
+        };
+        try {
+          const payload = await fetchSubscriptionPayload(subUrl);
+          const parsedSub = parseProxyInput(payload, usedPorts, subId, defaultBareProtocol || 'socks');
+          sub.updatedAt = Date.now();
+          sub.nodeCount = parsedSub.nodes.length;
+          if (parsedSub.nodes.length === 0 && parsedSub.errors.length > 0) {
+            sub.lastError = parsedSub.errors[0];
+          }
+          mainCtx.store.setSubscriptions([...mainCtx.store.getSubscriptions(), sub]);
+          addedNodes.push(...parsedSub.nodes);
+          errors.push(...parsedSub.errors);
+          mainCtx.appendAppLog('info', `已从订阅 ${subName} 导入 ${parsedSub.nodes.length} 个节点`);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`订阅拉取失败 (${subUrl}): ${msg}`);
+        }
+      }
+
+      const directInput = isStructuredPayload ? trimmed : otherLines.join('\n');
+      if (directInput) {
+        const parsed = parseProxyInput(directInput, usedPorts, undefined, defaultBareProtocol || 'socks');
+        addedNodes.push(...parsed.nodes);
+        errors.push(...parsed.errors);
+      }
+
+      if (addedNodes.length > 0) {
+        mainCtx.store.setNodes([...mainCtx.store.getNodes(), ...addedNodes]);
+        await syncBrowserCoreAndTabs(mainCtx);
+        mainCtx.appendAppLog('info', `共导入 ${addedNodes.length} 个代理节点`);
+      } else {
+        mainCtx.broadcastState();
+      }
+      return {
+        added: addedNodes,
+        errors,
+      };
+    }
+  );
+
+  ipcMain.handle('nodes:delete', async (_event, nodeId: string) => {
+    if (isAssetNodeId(nodeId)) {
+      const asset = findAssetByRuntimeId(mainCtx, nodeId);
+      if (asset) {
+        mainCtx.store.setProxyAssets(mainCtx.store.getProxyAssets().filter((item) => item.id !== asset.id), true);
+        invalidateRuntimeNodes();
+        await syncBrowserCoreAndTabs(mainCtx);
+      }
+      return;
+    }
+    const nextNodes = mainCtx.store.getNodes().filter((n) => n.id !== nodeId);
+    mainCtx.store.setNodes(nextNodes);
+
+    const tun = mainCtx.store.getTunSettings();
+    if (tun.defaultOutbound === nodeId) {
+      mainCtx.store.setTunSettings({ defaultOutbound: 'direct' });
+    }
+
+    for (const ctx of mainCtx.windows.values()) {
+      for (const tab of ctx.tabManager.getTabsState().tabs) {
+        if (tab.nodeId === nodeId) {
+          await ctx.tabManager.setTabNode(tab.id, 'direct', false);
+        }
+      }
+    }
+
+    await syncBrowserCoreAndTabs(mainCtx);
+  });
+
+  ipcMain.handle('nodes:clearAll', async () => {
+    mainCtx.store.setNodes([]);
+    mainCtx.store.setTunSettings({ defaultOutbound: 'direct' });
+    for (const ctx of mainCtx.windows.values()) {
+      for (const tab of ctx.tabManager.getTabsState().tabs) {
+        if (tab.nodeId !== 'direct') {
+          await ctx.tabManager.setTabNode(tab.id, 'direct', false);
+        }
+      }
+    }
+    await syncBrowserCoreAndTabs(mainCtx);
+  });
+
+  ipcMain.handle('nodes:testOne', async (_event, nodeId: string) => {
+    const nodes = getRuntimeNodes(mainCtx);
+    const target = nodes.find((n) => n.id === nodeId);
+    if (!target) return null;
+
+    if (!mainCtx.singbox.getStatus().browserCoreRunning && nodes.length > 0) {
+      await mainCtx.singbox.startBrowserCore(nodes);
+    }
+
+    const tunSettings = mainCtx.store.getTunSettings();
+    const appRules = mainCtx.store.getAppRules();
+    const beforeTunSig = computeResolvedTunSignature(nodes, appRules, tunSettings.defaultOutbound);
+
+    const updated = await testProxyNode(target);
+    const asset = findAssetByRuntimeId(mainCtx, nodeId);
+    let merged = mainCtx.store.getNodes();
+    if (asset) {
+      const nextAsset = applyNodeHealthToAsset(asset, updated);
+      touchAsset(mainCtx, asset.id, { health: nextAsset.health, status: nextAsset.status });
+      merged = getRuntimeNodes(mainCtx);
+    } else {
+      merged = mainCtx.store.getNodes().map((n) => (n.id === nodeId ? updated : n));
+      mainCtx.store.setNodes(merged);
+    }
+    const afterTunSig = computeResolvedTunSignature(merged, appRules, tunSettings.defaultOutbound);
+    for (const ctx of mainCtx.windows.values()) {
+      await ctx.tabManager.refreshProxiesForNodes();
+    }
+    if (mainCtx.singbox.getStatus().tunRunning && afterTunSig !== beforeTunSig) {
+      await mainCtx.singbox.reloadTun(merged, appRules, tunSettings).catch(() => {});
+    }
+    mainCtx.broadcastState();
+    return updated;
+  });
+
+  ipcMain.handle('nodes:testSpeed', async (_event, nodeId: string) => {
+    const nodes = getRuntimeNodes(mainCtx);
+    const target = nodes.find((n) => n.id === nodeId);
+    if (!target) return null;
+
+    if (!mainCtx.singbox.getStatus().browserCoreRunning && nodes.length > 0) {
+      await mainCtx.singbox.startBrowserCore(nodes);
+    }
+
+    const updated = await measureNodeDownloadSpeed(target);
+    const asset = findAssetByRuntimeId(mainCtx, nodeId);
+    if (asset) {
+      const nextAsset = applyNodeHealthToAsset(asset, updated);
+      touchAsset(mainCtx, asset.id, { health: nextAsset.health, status: nextAsset.status });
+    } else {
+      mainCtx.store.setNodes(mainCtx.store.getNodes().map((n) => (n.id === nodeId ? updated : n)));
+    }
+    for (const ctx of mainCtx.windows.values()) {
+      await ctx.tabManager.refreshProxiesForNodes();
+    }
+    mainCtx.broadcastState();
+    return updated;
+  });
+
+  ipcMain.handle('nodes:lookupExitIp', async (_event, nodeIdOrTarget: string) => {
+    const resolved = resolveTargetNode(getRuntimeNodes(mainCtx), nodeIdOrTarget);
+    if (!resolved) return null;
+    if (resolved.exitIp) return resolved;
+    return await lookupNodeExitIpDeduped(mainCtx, resolved.id);
+  });
+
+  ipcMain.handle('nodes:testAll', async () => {
+    const nodes = getRuntimeNodes(mainCtx);
+    if (nodes.length === 0) return [];
+
+    if (activeTestAbort) {
+      activeTestAbort.abort();
+      activeTestAbort = null;
+    }
+
+    if (!mainCtx.singbox.getStatus().browserCoreRunning) {
+      await mainCtx.singbox.startBrowserCore(nodes);
+    }
+
+    const controller = new AbortController();
+    activeTestAbort = controller;
+    const total = nodes.length;
+    mainCtx.broadcastTestProgress({ running: true, completed: 0, total });
+
+    let lastBroadcastAt = 0;
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+
+    try {
+      const results = await testProxyNodes(nodes, {
+        concurrency: 24,
+        timeoutMs: 4000,
+        exitIpTimeoutMs: 2800,
+        lookupExitIp: true,
+        signal: controller.signal,
+        onProgress: (updatedNode, completed) => {
+          nodeMap.set(updatedNode.id, updatedNode);
+          mainCtx.broadcastTestProgress({ running: true, completed, total });
+          const now = Date.now();
+          if (now - lastBroadcastAt >= 300 || completed === total) {
+            lastBroadcastAt = now;
+            const mergedSnapshot = mainCtx.store.getNodes().map((n) => nodeMap.get(n.id) ?? n);
+            mainCtx.store.setNodes(mergedSnapshot, false);
+            updateAssetsFromNodeMap(mainCtx, nodeMap);
+            mainCtx.broadcastState();
+          }
+        },
+      });
+
+      const resultMap = new Map(results.map((r) => [r.id, r]));
+      const merged = mainCtx.store.getNodes().map((n) => resultMap.get(n.id) ?? n);
+      mainCtx.store.setNodes(merged, true);
+      updateAssetsFromNodeMap(mainCtx, resultMap);
+      mainCtx.store.schedulePersist(500);
+      for (const ctx of mainCtx.windows.values()) {
+        await ctx.tabManager.refreshProxiesForNodes();
+      }
+      mainCtx.broadcastState();
+      return getRuntimeNodes(mainCtx);
+    } finally {
+      if (activeTestAbort === controller) {
+        activeTestAbort = null;
+      }
+      mainCtx.broadcastTestProgress({ running: false, completed: total, total });
+    }
+  });
+
+  ipcMain.handle('nodes:cancelTestAll', () => {
+    if (activeTestAbort) {
+      activeTestAbort.abort();
+      activeTestAbort = null;
+    }
+  });
+
+  ipcMain.handle('subs:add', async (_event, name: string, url: string) => {
+    const cleanUrl = url.trim();
+    const cleanName = name.trim() || new URL(cleanUrl).hostname;
+    const subId = `sub_${crypto.randomBytes(5).toString('hex')}`;
+
+    const sub: Subscription = {
+      id: subId,
+      name: cleanName,
+      url: cleanUrl,
+      nodeCount: 0,
+    };
+
+    try {
+      const payload = await fetchSubscriptionPayload(cleanUrl);
+      const existing = getRuntimeNodes(mainCtx);
+      const usedPorts = new Set(existing.map((n) => n.localPort));
+      const parsed = parseProxyInput(payload, usedPorts, subId);
+
+      sub.updatedAt = Date.now();
+      sub.nodeCount = parsed.nodes.length;
+      if (parsed.nodes.length === 0 && parsed.errors.length > 0) {
+        sub.lastError = parsed.errors[0];
+      }
+
+      mainCtx.store.setSubscriptions([...mainCtx.store.getSubscriptions(), sub]);
+      if (parsed.nodes.length > 0) {
+        mainCtx.store.setNodes([...mainCtx.store.getNodes(), ...parsed.nodes]);
+        await syncBrowserCoreAndTabs(mainCtx);
+      } else {
+        mainCtx.broadcastState();
+      }
+      return { subscription: sub, added: parsed.nodes.length, errors: parsed.errors };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sub.lastError = msg;
+      mainCtx.store.setSubscriptions([...mainCtx.store.getSubscriptions(), sub]);
+      mainCtx.broadcastState();
+      return { subscription: sub, added: 0, errors: [msg] };
+    }
+  });
+
+  ipcMain.handle('subs:refresh', async (_event, subId: string) => {
+    const res = await refreshSingleSubscription(mainCtx, subId, false);
+    return { subscription: res.subscription, added: res.added, errors: res.errors };
+  });
+
+  ipcMain.handle('subs:refreshAll', async () => {
+    const subs = mainCtx.store.getSubscriptions();
+    const notices: SubscriptionRefreshNotice[] = [];
+    for (const sub of subs) {
+      try {
+        const res = await refreshSingleSubscription(mainCtx, sub.id, false);
+        notices.push(res.notice);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        notices.push({
+          subId: sub.id,
+          subName: sub.name,
+          total: sub.nodeCount,
+          added: 0,
+          removed: 0,
+          unchanged: sub.nodeCount,
+          error: msg,
+          auto: false,
+          timestamp: Date.now(),
+        });
+      }
+    }
+    return notices;
+  });
+
+  ipcMain.handle('subs:delete', async (_event, subId: string, deleteNodes = true) => {
+    mainCtx.store.setSubscriptions(mainCtx.store.getSubscriptions().filter((s) => s.id !== subId));
+    if (deleteNodes) {
+      mainCtx.store.setNodes(mainCtx.store.getNodes().filter((n) => n.subscriptionId !== subId));
+      await syncBrowserCoreAndTabs(mainCtx);
+    } else {
+      mainCtx.broadcastState();
+    }
+  });
+
+  ipcMain.handle('traffic:getSnapshot', async () => {
+    if (!clashApiClient) {
+      clashApiClient = new ClashApiClient();
+    }
+    return await clashApiClient.fetchSnapshot(
+      mainCtx.singbox.getClashApiEndpoints(),
+      mainCtx.store.getAppRules(),
+      getRuntimeNodes(mainCtx)
+    );
+  });
+
+  ipcMain.handle(
+    'traffic:closeConnection',
+    async (_event, source: 'browser' | 'tun', connId?: string) => {
+      if (!clashApiClient) {
+        clashApiClient = new ClashApiClient();
+      }
+      const endpoints = mainCtx.singbox.getClashApiEndpoints();
+      const target = source === 'tun' ? endpoints.tun : endpoints.browser;
+      await clashApiClient.closeConnection(target, connId);
+    }
+  );
+
+  ipcMain.handle('tun:updateSettings', async (_event, patch: Partial<TunSettings>) => {
+    const next = mainCtx.store.setTunSettings(patch);
+    if (patch.autoHealthCheckMinutes !== undefined) {
+      mainCtx.healthMonitor?.updateInterval(next.autoHealthCheckMinutes ?? 5);
+    }
+    if (patch.defaultOutbound) {
+      mainCtx.ensureTargetFreshInBackground(patch.defaultOutbound);
+    }
+    if (mainCtx.singbox.getStatus().tunRunning) {
+      await mainCtx.singbox.reloadTun(getRuntimeNodes(mainCtx), mainCtx.store.getAppRules(), next);
+    }
+    mainCtx.broadcastState();
+    return next;
+  });
+
+  ipcMain.handle('tun:start', () => startTunRouting(mainCtx));
+
+  ipcMain.handle('tun:stop', () => stopTunRouting(mainCtx));
+
+  ipcMain.handle('tun:reload', async () => {
+    const adoptCandidatePorts = await collectAdoptableProxyPorts(mainCtx);
+    const status = await mainCtx.singbox.reloadTun(
+      getRuntimeNodes(mainCtx),
+      mainCtx.store.getAppRules(),
+      mainCtx.store.getTunSettings(),
+      { adoptCandidatePorts }
+    );
+    mainCtx.broadcastState();
+    return status;
+  });
+
+  ipcMain.handle('systemProxy:status', () => getSystemProxyStatus());
+
+  ipcMain.handle('systemProxy:disable', () => disableSystemProxy());
+
+  ipcMain.handle('systemProxy:restore', () => restoreSystemProxy());
+
+  ipcMain.handle('systemProxy:clearEnv', () => clearProxyEnvVars());
+}
