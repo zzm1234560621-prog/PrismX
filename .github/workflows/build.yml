@@ -87,6 +87,17 @@ jobs:
       - name: Run test suite
         run: npm test
 
+      - name: Lint
+        run: npm run lint
+
+      - name: End-to-end smoke (real app over CDP)
+        # Drives the actual Electron app, so it needs a display: the Windows and
+        # macOS runners have one, the Linux runners would need xvfb-run. The
+        # CreepJS case is excluded here because it reaches the public internet;
+        # it runs from the dedicated workflow below when the network allows.
+        if: matrix.platform == 'win32' || matrix.platform == 'darwin'
+        run: npm run test:e2e -- --grep-invert "@creepjs"
+
       - name: Package platform build
         run: npm run ${{ matrix.package_script }}
 
