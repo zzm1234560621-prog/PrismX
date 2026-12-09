@@ -3474,11 +3474,7 @@ describe('Clash API traffic, subscription refresher, rule codec & fingerprint pr
     const script = buildFingerprintInjectionScript(linuxStealthA);
     assert.ok(script.includes('userAgentData'));
     assert.ok(script.includes('AudioBuffer'));
-    assert.ok(script.includes('getBoundingClientRect'));
-    assert.ok(script.includes('getBattery'));
     assert.ok(script.includes('enumerateDevices'));
-    assert.ok(script.includes('doNotTrack'));
-    assert.ok(script.includes('maxTouchPoints'));
     assert.ok(script.includes('__prismx_font_mask'));
     assert.ok(script.includes('Segoe UI'));
     assert.ok(script.includes('Times New Roman'));
@@ -3491,6 +3487,17 @@ describe('Clash API traffic, subscription refresher, rule codec & fingerprint pr
     assert.ok(script.includes('MutationObserver'));
     assert.ok(script.includes('contentDocument'));
     assert.ok(script.includes('maskAsNative'));
+    // Regression guards for the surfaces deliberately moved out of JS (see the
+    // CreepJS measurements in tests/e2e/creepjs.spec.ts): each of these used to
+    // be a JS wrapper that detected as a tampered API. They must stay out.
+    assert.ok(!script.includes('getBoundingClientRect'));
+    assert.ok(!script.includes('getBattery'));
+    assert.ok(!script.includes('doNotTrack'));
+    assert.ok(!script.includes('maxTouchPoints'));
+    assert.ok(!script.includes("defineNavigatorGetter('userAgent'"));
+    assert.ok(!script.includes("defineNavigatorGetter('platform'"));
+    assert.ok(!script.includes("defineNavigatorGetter('hardwareConcurrency'"));
+    assert.ok(!script.includes("defineNavigatorGetter('vendor'"));
     assert.doesNotThrow(() => {
       new Function(script);
     });

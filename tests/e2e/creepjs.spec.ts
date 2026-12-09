@@ -35,11 +35,14 @@ import { closePrismX, findPage, launchPrismX, type PrismXSession } from './harne
 // as detectable.
 const MAX_TOTAL_LIES = 25;
 
-// Ceiling for the fingerprint-injection path. Today's measured floor with the
-// JS-wrapper architecture is ~94; the target is < 25 once the overrides above
-// live on CDP. Keeping a number here means the metric is tracked and a *new*
-// masked API family still trips the test.
-const MAX_STEALTH_LIES = 150;
+// Ceiling for the fingerprint-injection path. Measured floor with the current
+// JS-wrapper architecture: ~67 (13 APIs, dominated by canvas/audio noise and
+// media-device sanitising, none of which has a CDP equivalent). The rest was
+// already removed: global toString masking, redundant navigator getters that
+// already returned the right values, getBattery, getBoundingClientRect, and
+// hardwareConcurrency (now a native Emulation.setHardwareConcurrencyOverride).
+// Getting this under 25 would mean giving up canvas/audio noise entirely.
+const MAX_STEALTH_LIES = 100;
 
 // Placeholder for builds that DO expose `window.Fingerprint.trustScore`.
 // Not exercised today (the live build has no such field), so this number is
@@ -63,6 +66,10 @@ interface CreepMetrics {
     stealth: number | null;
   } | null;
   webdriver: boolean;
+  /** Diagnostics: proves the CDP-native overrides actually landed. */
+  hardwareConcurrency: number | null;
+  deviceMemory: number | null;
+  languages: string;
 }
 
 let session: PrismXSession | null = null;
@@ -128,6 +135,9 @@ async function measureCreepJs(options: { ultimateStealth: boolean }): Promise<vo
       topLies: [],
       headlessRatings: null,
       webdriver: Boolean(navigator.webdriver),
+      hardwareConcurrency: null,
+      deviceMemory: null,
+      languages: '',
     };
     if (!fp) return empty;
 
@@ -182,6 +192,10 @@ async function measureCreepJs(options: { ultimateStealth: boolean }): Promise<vo
           }
         : null,
       webdriver: Boolean(navigator.webdriver),
+      hardwareConcurrency:
+        typeof navigator.hardwareConcurrency === 'number' ? navigator.hardwareConcurrency : null,
+      deviceMemory: asNumber((navigator as unknown as { deviceMemory?: unknown }).deviceMemory),
+      languages: Array.isArray(navigator.languages) ? navigator.languages.join(',') : '',
     };
   });
 
@@ -196,6 +210,9 @@ async function measureCreepJs(options: { ultimateStealth: boolean }): Promise<vo
   console.log(`lied API count  : ${metrics.liedApiCount}`);
   console.log(`headless ratings: ${JSON.stringify(metrics.headlessRatings)}`);
   console.log(`navigator.webdriver: ${metrics.webdriver}`);
+  console.log(
+    `hardwareConcurrency: ${metrics.hardwareConcurrency} | deviceMemory: ${metrics.deviceMemory} | languages: ${metrics.languages}`
+  );
   console.log('top lies:');
   for (const lie of metrics.topLies) {
     console.log(`  - ${lie.api}: ${lie.reasons.join(', ') || '(no detail)'}`);

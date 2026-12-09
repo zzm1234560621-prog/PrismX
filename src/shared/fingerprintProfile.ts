@@ -600,20 +600,28 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
     }
     var languages = Object.freeze(parsedLangs);
 
-    defineNavigatorGetter('webdriver', function () { return false; });
-    defineNavigatorGetter('doNotTrack', function () { return null; });
-    defineNavigatorGetter('pdfViewerEnabled', function () { return true; });
-    defineNavigatorGetter('vendor', function () { return 'Google Inc.'; });
-    defineNavigatorGetter('maxTouchPoints', function () { return 0; });
-    defineNavigatorGetter('platform', function () { return profile.platform; });
-    defineNavigatorGetter('hardwareConcurrency', function () { return profile.hardwareConcurrency; });
+    // Deliberately NOT patched any more: on stock Chromium-on-Windows these
+    // already return exactly these values, so wrapping them only produced a
+    // JS-shaped accessor that fingerprinters flag as tampered ("failed own
+    // property / failed descriptor") while changing nothing observable.
+    //   webdriver flag        false
+    //   Do-Not-Track flag     null
+    //   PDF viewer flag       true
+    //   vendor string         Google Inc.
+    //   max touch points      0
+    // The user-agent, platform and client-hint surfaces are set natively by
+    // Emulation.setUserAgentOverride (userAgentMetadata + platform) plus
+    // WebContents.setUserAgent, so overriding them here again was redundant.
+    // The CPU core count is applied natively via
+    // Emulation.setHardwareConcurrencyOverride in TabManager, because a
+    // replaced accessor is itself the thing detectors look for. Only surfaces
+    // with no CDP equivalent stay in this script.
+    // The language list stays here on purpose: setUserAgentOverride only
+    // accepts the raw Accept-Language header and passes its q-values straight
+    // into the array, so two wrappers beat a value no real browser produces.
     defineNavigatorGetter('deviceMemory', function () { return profile.deviceMemory; });
     defineNavigatorGetter('language', function () { return profile.locale; });
     defineNavigatorGetter('languages', function () { return languages; });
-    defineNavigatorGetter('userAgent', function () { return profile.userAgent; });
-    defineNavigatorGetter('appVersion', function () {
-      return String(profile.userAgent || '').replace(/^Mozilla\\//, '');
-    });
 
     if (meta && meta.brands) {
       var frozenBrands = Object.freeze(
@@ -854,32 +862,9 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
   } catch (e) {}
 
   if (profile.ultimateStealth) {
-    // Normalize Battery API to steady desktop AC profile.
-    try {
-      if (typeof navigator !== 'undefined' && typeof navigator.getBattery === 'function') {
-        var fakeBattery = {
-          charging: true,
-          chargingTime: 0,
-          dischargingTime: Infinity,
-          level: 1,
-          onchargingchange: null,
-          onchargingtimechange: null,
-          ondischargingtimechange: null,
-          onlevelchange: null,
-          addEventListener: maskAsNative(function () {}, 'addEventListener'),
-          removeEventListener: maskAsNative(function () {}, 'removeEventListener'),
-          dispatchEvent: maskAsNative(function () { return false; }, 'dispatchEvent'),
-        };
-        Object.defineProperty(Navigator.prototype, 'getBattery', {
-          configurable: true,
-          writable: true,
-          enumerable: true,
-          value: maskAsNative(function getBattery() {
-            return Promise.resolve(fakeBattery);
-          }, 'getBattery'),
-        });
-      }
-    } catch (e) {}
+    // Battery API is NOT patched: a desktop on AC power already reports
+    // { charging: true, level: 1, chargingTime: 0 } natively, so the fake below
+    // was a no-op that fingerprinters still flagged as a JS wrapper.
 
     // Sanitize MediaDevices labels & deviceIds so real hardware is never exposed.
     try {
@@ -904,36 +889,11 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
       }
     } catch (e) {}
 
-    // Subtle deterministic sub-pixel offset on non-zero DOMRects preserving width & height.
-    try {
-      if (typeof Element !== 'undefined' && Element.prototype && typeof Element.prototype.getBoundingClientRect === 'function') {
-        var origRect = Element.prototype.getBoundingClientRect;
-        var rectDeltaX = ((seed % 7) - 3) * 0.00003;
-        var rectDeltaY = (((seed >>> 4) % 7) - 3) * 0.00003;
-        Element.prototype.getBoundingClientRect = maskAsNative(function getBoundingClientRect() {
-          var rect = origRect.apply(this, arguments);
-          try {
-            if (!rect || rect.width === 0 || rect.height === 0) return rect;
-            if (rectDeltaX === 0 && rectDeltaY === 0) return rect;
-            var nx = rect.left + rectDeltaX;
-            var ny = rect.top + rectDeltaY;
-            return {
-              x: nx,
-              y: ny,
-              left: nx,
-              top: ny,
-              right: nx + rect.width,
-              bottom: ny + rect.height,
-              width: rect.width,
-              height: rect.height,
-              toJSON: function () { return this; },
-            };
-          } catch (e) {
-            return rect;
-          }
-        }, 'getBoundingClientRect');
-      }
-    } catch (e) {}
+    // Element rect measurement is NOT patched any more either. The sub-pixel
+    // jitter was trivially detectable (it made every DOMRect differ from the
+    // value the page's own layout produced) and actively risky, since real
+    // sites measure elements for positioning and hit-testing. It bought nothing
+    // that canvas/audio noise does not already cover.
 
     // Mask Windows-exclusive probe fonts and synthesize standard desktop Linux fonts
     // when emulating desktop Linux so Whoer / FingerprintJS report "Fonts: Linux"

@@ -2071,6 +2071,13 @@ export class TabManager {
               if (tzRes.ok) tab.appliedTimezone = nextTz;
             }
           })(),
+          // Native override: unlike a JS getter on Navigator.prototype this is
+          // applied inside Blink, so navigator.hardwareConcurrency still reads
+          // as a native accessor. A rejected command just leaves the real core
+          // count in place -- a valid Chrome value, never a detectable wrapper.
+          this.sendCdpCommand(wc, 'Emulation.setHardwareConcurrencyOverride', {
+            hardwareConcurrency: fp.hardwareConcurrency,
+          }),
           this.setLocaleOverrideSafe(wc, tab, fp.locale),
           typeof fp.latitude === 'number' && typeof fp.longitude === 'number'
             ? this.sendCdpCommand(wc, 'Emulation.setGeolocationOverride', {
@@ -2112,6 +2119,10 @@ export class TabManager {
 
       if (wc.debugger.isAttached()) {
         await this.sendCdpCommand(wc, 'Emulation.clearGeolocationOverride');
+        // 0 restores the real core count (CDP treats it as "default").
+        await this.sendCdpCommand(wc, 'Emulation.setHardwareConcurrencyOverride', {
+          hardwareConcurrency: 0,
+        });
       }
 
       if (localeProfile) {
