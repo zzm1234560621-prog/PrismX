@@ -129,7 +129,11 @@ Grab ready-to-run builds for all three desktop platforms from **[GitHub Releases
 - **Windows (x64 Installer)**: `PrismX-Setup-<version>-x64.exe` (one-click user-level setup with automatic process replacement & Desktop shortcut)
 - **Windows (x64 Portable)**: `PrismX-<version>-win-x64-portable.zip`
 - **macOS (Apple Silicon `arm64`)**: `PrismX-<version>-darwin-arm64.dmg`
+- **macOS (Intel `x64`)**: `PrismX-<version>-darwin-x64.dmg`
 - **Linux (`x64`)**: `PrismX-<version>-linux-x64.tar.gz`
+- **Linux (`arm64`)**: `PrismX-<version>-linux-arm64.tar.gz`
+
+The in-app updater matches release assets **strictly by architecture**: it never installs a foreign-arch build, and reports "no package for this architecture" instead.
 
 ### Prerequisites (Building from Source)
 
@@ -298,6 +302,29 @@ PrismX/
 ## ⚠️ Disclaimer
 
 PrismX is built strictly for legitimate network engineering, multi-region QA testing, localization verification, isolated browser workspaces, and AI agent research. Users are solely responsible for complying with applicable local laws, network policies, and target service terms of use.
+
+---
+
+## 🩹 v1.5.18 — TUN correctness, real speed measurement & platform defaults
+
+**No more IPv6 bypass**
+- The TUN device now always binds an IPv6 gateway, so `auto_route` installs an IPv6 route too. Previously, with *IPv4-only DNS* enabled (the default), a dual-stack machine sent IPv6 straight out of the physical NIC — any app that resolved AAAA on its own (built-in DoH, hardcoded addresses) left the tunnel entirely. IPv6 is now captured and routed by the same rules as IPv4; the setting only suppresses AAAA answers, it is not a routing policy.
+
+**TUN stack follows the platform**
+- Windows keeps **gVisor** (the Win11 TCP stall workaround); macOS and Linux now default to the kernel **`system`** stack, which is faster and does not have that bug. Existing installs are re-defaulted once (with a startup log entry), explicit picks are recorded (`stackUserChosen`) and never overridden again, and the picker labels "recommended" per platform.
+
+**Speed test that reflects reality**
+- Node throughput is sampled with **4 parallel streams over 8 MB** instead of one 2 MB stream, and a node that stalls after sending data keeps the measured bytes instead of being reported unreachable — node ranking now predicts real page-load behaviour instead of TCP slow start.
+
+**Fullscreen matches Chrome / Safari**
+- Window fullscreen (F11, macOS green button, `Ctrl+Cmd+F`) keeps the tab strip and toolbar on every platform; only **HTML5 video fullscreen** takes over the whole window.
+
+**Security**
+- Linux without a keyring: Electron silently falls back to the hard-coded `basic_text` key, which only obfuscates credentials. PrismX now detects that backend and shows a warning in Settings instead of implying keychain-grade encryption.
+- The AI agent endpoint file (which carries the local API token) is written `0600`.
+
+**CI**
+- The release matrix builds `darwin-x64` and `linux-arm64` alongside the existing targets and verifies the produced binaries really are the declared architecture (`lipo -archs` / `file`).
 
 ---
 

@@ -275,6 +275,12 @@ jobs:
           - **自动更新**：内置更新器按架构严格匹配安装包，请下载与你的机器架构一致的版本，否则更新会被跳过并提示无可用安装包。
 
           ### Highlights / 更新亮点
+          - **TUN Correctness, Real Speed Test & Platform Defaults (v1.5.18)**:
+            - **IPv6 Can No Longer Bypass the Tunnel**: the TUN device always binds an IPv6 gateway so \`auto_route\` installs an IPv6 route; apps that resolve AAAA on their own (built-in DoH, hardcoded addresses) no longer escape through the physical NIC when IPv4-only DNS is enabled.
+            - **Platform-Aware TUN Stack**: Windows keeps gVisor (Win11 TCP stall workaround) while macOS/Linux default to the faster kernel \`system\` stack; existing installs are re-defaulted once, explicit picks are remembered and never overridden, and the picker labels "recommended" per platform.
+            - **Real Throughput Sampling**: node speed test now uses 4 parallel streams over 8 MB instead of one 2 MB stream, and a stalled-but-working node keeps its measured bytes instead of being reported unreachable.
+            - **Chrome-Style Fullscreen**: window fullscreen (F11 / macOS green button) keeps the tab strip and toolbar on every platform; only HTML5 video fullscreen takes over the window.
+            - **Security**: warns when a Linux session has no keyring and Electron falls back to the hard-coded \`basic_text\` key, and the AI agent endpoint file holding the local API token is written \`0600\`.
           - **Environments, Proxy Assets Auto-Rotation & Audit, Session Restore & 5-Target CI (v1.5.15 – v1.5.17)**:
             - **Proxy Asset Auto-Rotation & Audit (v1.5.17)**: Scheduled \`stickyMinutes\` rotation (batched core restart), automatic failure-driven IP rotation with cooldown after 3 consecutive health failures, newest-first 500-entry audit log (\`assetAudit\`), and 1-click batch environment creation (up to 100 profiles).
             - **Proxy Asset Layer (v1.5.16)**: Bulk import (\`host:port\`, \`host:port:user:pass\`, \`user:pass@host:port\`, \`socks5/http\`, raw proxy URIs), sticky-session \`{sid}\` templates, vendor extract URL fetching, \`maxConcurrency\` tab caps, expiration handling, health tracking, and encrypted passwords/raw URIs at rest.

@@ -129,7 +129,11 @@ flowchart LR
 - **Windows (x64 一键安装包)**：`PrismX-Setup-<version>-x64.exe`（免管理员权限安装、自动关闭旧进程覆盖升级并创建桌面图标）
 - **Windows (x64 便携压缩包)**：`PrismX-<version>-win-x64-portable.zip`
 - **macOS (Apple Silicon `arm64`)**：`PrismX-<version>-darwin-arm64.dmg`
+- **macOS (Intel `x64`)**：`PrismX-<version>-darwin-x64.dmg`
 - **Linux (`x64`)**：`PrismX-<version>-linux-x64.tar.gz`
+- **Linux (`arm64`)**：`PrismX-<version>-linux-arm64.tar.gz`
+
+内置更新器**严格按架构匹配**安装包：不会跨架构安装，匹配不到时会明确提示"当前架构暂无安装包"。
 
 ### 环境要求（从源码构建）
 
@@ -298,6 +302,29 @@ PrismX/
 ## ⚠️ 使用声明
 
 本项目仅用于合法的网络工程调试、多地区服务质量验证、本地化测试、浏览器环境隔离与 AI Agent 自动化研究。请严格遵守所在地区法律法规及目标站点的服务条款。
+
+---
+
+## 🩹 v1.5.18 — TUN 正确性、真实测速与按平台默认
+
+**IPv6 不再绕过隧道**
+- TUN 设备现在始终绑定 IPv6 网关，`auto_route` 才会下发 IPv6 路由。此前开启"仅 IPv4 DNS"（默认）时，双栈机器上的 IPv6 流量会直接从物理网卡出去——凡是自带 DoH 或写死 IPv6 地址的程序都等于离开了隧道。现在 IPv6 与 IPv4 走同一套规则；该开关只抑制 AAAA 应答，不再承担路由策略的职责。
+
+**TUN 协议栈按平台默认**
+- Windows 继续使用 **gVisor**（规避 Win11 TCP 卡顿）；macOS / Linux 改为默认内核 **`system`** 栈，吞吐更高且没有该问题。已有安装会按平台重定默认一次（启动日志会说明），手动选择过的栈会被记录（`stackUserChosen`）且不再被覆盖；界面上的"推荐"标记也随平台变化。
+
+**测速反映真实吞吐**
+- 节点测速从"单流 2MB"改为 **4 路并行、共 8MB**；中途卡住但已收到数据的节点会按已收字节计速，而不是被判成不可达。节点排序因此更接近真实网页加载表现，而不是 TCP 慢启动的瞬时值。
+
+**全屏与 Chrome / Safari 一致**
+- 窗口全屏（F11、macOS 绿灯、`Ctrl+Cmd+F`）在三端都保留标签栏和工具栏；只有 **HTML5 网页视频全屏** 才接管整个窗口。
+
+**安全**
+- Linux 没有可用密钥环时，Electron 会退化成硬编码的 `basic_text` 密钥（只是混淆、不是加密）。现在会识别该后端并在设置页给出告警，不再暗示"钥匙串级加密"。
+- 携带本地 API token 的 agent endpoint 文件改为 `0600` 权限写入。
+
+**CI**
+- 发布矩阵新增 `darwin-x64` 与 `linux-arm64`，并用 `lipo -archs` / `file` 校验产物架构与声明一致。
 
 ---
 
