@@ -269,10 +269,11 @@ PrismX/
 │   │   ├── agent/                   # HTTP API server (agentServer.ts) & DOM bridge (pageBridge.ts)
 │   │   ├── browser/                 # Tab/Session isolation (tabManager.ts) & .zip/.crx extensions (extensionManager.ts)
 │   │   ├── core/                    # sing-box config builder, manager, latency/speed tester, monitor & system proxy
+│   │   ├── ipc/                     # One module per IPC domain (see below) + the shared MainCtx contract
 │   │   ├── parsers/                 # Universal URI / YAML / WireGuard / JSON proxy parser (?ed= / Hysteria2 bw)
 │   │   ├── storage/                 # Atomic state persistence, OS Keychain secret cipher & migration (store.ts)
-│   │   ├── system/                  # Cross-platform app scanner (processScanner.ts) & autostart (autoLaunch.ts)
-│   │   └── index.ts                 # Electron main entrypoint, windows, IPC, CDP & skill runner
+│   │   ├── system/                  # App scanner, autostart, updater, tray/menu/shortcuts & window factory (appShell.ts)
+│   │   └── index.ts                 # Bootstrap only: app lifecycle, CDP, session restore, smoke/preview runners
 │   ├── mcp/
 │   │   └── server.ts                # Zero-dependency stdio MCP server (21 tools)
 │   ├── preload/
@@ -282,10 +283,24 @@ PrismX/
 │   │   └── lib/                     # Typed preload wrapper, icons, themes & formatters
 │   └── shared/
 │       ├── countryGroups.ts         # Country detection, EWMA/reliability/speed scoring & hysteresis resolution
+│       ├── fingerprintProfile.ts    # Per-profile UA / Client Hints / Canvas / WebGL / font persona
 │       ├── nodeSecurity.ts          # Advisory-only insecure TLS / plaintext node risk checks
 │       └── types.ts                 # Shared TypeScript contracts
 └── tests/
-    └── core.test.ts                 # 15 suites / 50+ automated tests (unit + real sing-box + MCP/HTTP)
+    ├── core.test.ts                 # 24 suites / 98 unit + integration checks (incl. real sing-box & MCP/HTTP)
+    └── e2e/                         # Playwright: real app over CDP + CreepJS fingerprint-honesty probe
+
+**Main-process IPC layout** (135 handlers, split out of the old single entrypoint):
+
+| Module | Registers | Handlers |
+| :--- | :--- | ---: |
+| `src/main/ipc/browser.ts` | `registerBrowserIpc` | 40 — `tabs:*`, `bookmarks:*`, `downloads:*`, `history:*`, `permissions:*`, `stealth:*` |
+| `src/main/ipc/router.ts` | `registerRouterIpc` | 30 — `nodes:*`, `tun:*`, `subs:*`, `assets:*`, `core:*`, `traffic:*`, `systemProxy:*` |
+| `src/main/ipc/system.ts` | `registerSystemIpc` | 28 — `profiles:*`, `extensions:*`, `updater:*`, `app:*` |
+| `src/main/ipc/apps.ts` | `registerAppsIpc` | 16 — `apps:*`, `window:*` |
+| `src/main/ipc/agent.ts` | `registerAgentIpc` | 9 — `ai:*` |
+| `src/main/ipc/context.ts` | — | shared `MainCtx` interface (windows, store, sing-box, broadcast helpers) |
+
 ```
 
 ---

@@ -266,10 +266,11 @@ PrismX/
 │   │   ├── agent/                   # 本地 HTTP API (agentServer.ts) 与 DOM 桥接 (pageBridge.ts)
 │   │   ├── browser/                 # 标签页与 Session 隔离 (tabManager.ts)、扩展加载 (extensionManager.ts)
 │   │   ├── core/                    # sing-box 配置构建、核心管理、延迟/带宽测速、巡检与系统代理辅助
+│   │   ├── ipc/                     # 按 IPC 域拆分的注册模块（见下表）与共享的 MainCtx 契约
 │   │   ├── parsers/                 # 通用 URI / YAML / WireGuard / JSON 代理导入解析（含 ?ed= / Hysteria2 带宽）
 │   │   ├── storage/                 # 原子持久化、系统密钥库加密与旧版配置迁移 (store.ts)
-│   │   ├── system/                  # 三端已安装与运行进程扫描 (processScanner.ts) 及开机自启 (autoLaunch.ts)
-│   │   └── index.ts                 # Electron 主进程入口、窗口管理、IPC、CDP 与多 IP 技能调度
+│   │   ├── system/                  # 进程/应用扫描、开机自启、自动更新、托盘菜单快捷键与窗口工厂 (appShell.ts)
+│   │   └── index.ts                 # 仅保留引导逻辑：应用生命周期、CDP、会话恢复与 smoke/preview 入口
 │   ├── mcp/
 │   │   └── server.ts                # 零依赖 stdio MCP Server（21 个工具）
 │   ├── preload/
@@ -279,10 +280,23 @@ PrismX/
 │   │   └── lib/                     # 类型化 IPC 封装、图标、主题与格式化工具
 │   └── shared/
 │       ├── countryGroups.ts         # 国家识别、EWMA/丢包/带宽综合评分与迟滞防抖选路
+│       ├── fingerprintProfile.ts    # 按 profile 生成 UA / Client Hints / Canvas / WebGL / 字体伪装
 │       ├── nodeSecurity.ts          # 跳过证书与明文传输纯提示检查
 │       └── types.ts                 # 前后端共享 TypeScript 类型契约
 └── tests/
-    └── core.test.ts                 # 15 个测试套件 / 50+ 项自动化测试（含真实 sing-box 与 MCP/HTTP）
+    ├── core.test.ts                 # 24 个套件 / 98 项单元与集成检查（含真实 sing-box 与 MCP/HTTP）
+    └── e2e/                         # Playwright：真实应用经 CDP 驱动 + CreepJS 指纹诚实度探针
+
+**主进程 IPC 布局**（135 个 handler，已从原单一入口拆分）：
+
+| 模块 | 注册函数 | Handler 数 |
+| :--- | :--- | ---: |
+| `src/main/ipc/browser.ts` | `registerBrowserIpc` | 40 —— `tabs:*`、`bookmarks:*`、`downloads:*`、`history:*`、`permissions:*`、`stealth:*` |
+| `src/main/ipc/router.ts` | `registerRouterIpc` | 30 —— `nodes:*`、`tun:*`、`subs:*`、`assets:*`、`core:*`、`traffic:*`、`systemProxy:*` |
+| `src/main/ipc/system.ts` | `registerSystemIpc` | 28 —— `profiles:*`、`extensions:*`、`updater:*`、`app:*` |
+| `src/main/ipc/apps.ts` | `registerAppsIpc` | 16 —— `apps:*`、`window:*` |
+| `src/main/ipc/agent.ts` | `registerAgentIpc` | 9 —— `ai:*` |
+| `src/main/ipc/context.ts` | — | 共享 `MainCtx` 接口（窗口、store、sing-box 与广播辅助） |
 ```
 
 ---

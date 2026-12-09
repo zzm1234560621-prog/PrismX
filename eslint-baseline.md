@@ -246,3 +246,5 @@ Applied after this baseline was captured:
 Still red at the time of this commit: the `no-empty` sites in `src/main/index.ts` and any remaining
 in the new `src/main/ipc/*` modules. Those files are owned by an in-flight IPC refactor running in
 parallel and were deliberately not touched.
+
+> **Status (same day):** the gate is now green — every item above was closed in `4b7a435` (index.ts import/orphan cleanup, the last three `no-empty` sites, `prefer-const`) and `92d4935`. This document is kept as the measurement of record for how the baseline looked before that cleanup.

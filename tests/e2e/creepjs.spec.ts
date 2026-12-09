@@ -15,13 +15,18 @@ import { closePrismX, findPage, launchPrismX, type PrismXSession } from './harne
  * CreepJS builds did display one, so the extractor below supports both shapes.
  */
 
-// Observed on this machine on the first real run against the live detector:
-//   totalLies = 205, liedApiCount = 197, no trustScore exposed.
-// The ceiling below is intentionally above that baseline: fonts, GPU/WebGL and
-// network-sensitive sections add a handful of lies between runs, but a genuine
-// regression (a new masked API family) adds dozens. 300 gives ~46% headroom
-// while still failing well before the lie count doubles.
-const MAX_TOTAL_LIES = 300;
+// Measured against the live detector on this machine:
+//   before 2026-12-09: totalLies = 205, liedApiCount = 197 (top lies: Function.toString)
+//   after  the same day: totalLies = 0,   liedApiCount = 0
+// The 205 was manufactured almost entirely by `buildChromeBaselineScript()`
+// replacing Function.prototype.toString for every non-fingerprinted tab; with
+// that global patch removed the detector reports a clean browser.
+//
+// The ceiling is kept well above zero to absorb font/GPU/network jitter, but
+// low enough that re-introducing a global prototype patch (tens to hundreds of
+// "failed toString" lies) fails the suite immediately instead of sliding back
+// in unnoticed.
+const MAX_TOTAL_LIES = 25;
 
 // Placeholder for builds that DO expose `window.Fingerprint.trustScore`.
 // Not exercised today (the live build has no such field), so this number is

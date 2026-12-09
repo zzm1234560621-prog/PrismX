@@ -455,20 +455,29 @@ export function buildChromeBaselineScript(chromeVersion?: string): string {
     } catch (e) {}
     return fn;
   }
-  try {
-    var patchedToString = maskAsNative(function toString() {
-      if (nativeStrings && nativeStrings.has(this)) {
-        return nativeStrings.get(this);
-      }
-      return origFnToString.apply(this, arguments);
-    }, 'toString');
-    Object.defineProperty(Function.prototype, 'toString', {
-      configurable: true,
-      writable: true,
-      enumerable: false,
-      value: patchedToString,
-    });
-  } catch (e) {}
+  // Measurements (tests/e2e/creepjs.spec.ts) show that replacing
+  // Function.prototype.toString is the loudest tell in the whole baseline:
+  // CreepJS flags ~197 APIs as lying almost entirely because every other
+  // probe's toString stops looking native. Masking is kept behind this switch
+  // instead of being applied globally — the Chromium-shaped values below are
+  // worth more than a native-looking toString on a handful of functions.
+  var MASK_NATIVE_STRINGS = false;
+  if (MASK_NATIVE_STRINGS) {
+    try {
+      var patchedToString = maskAsNative(function toString() {
+        if (nativeStrings && nativeStrings.has(this)) {
+          return nativeStrings.get(this);
+        }
+        return origFnToString.apply(this, arguments);
+      }, 'toString');
+      Object.defineProperty(Function.prototype, 'toString', {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: patchedToString,
+      });
+    } catch (e) {}
+  }
   try {
     if (typeof navigator !== 'undefined' && navigator.webdriver) {
       Object.defineProperty(Navigator.prototype, 'webdriver', {
