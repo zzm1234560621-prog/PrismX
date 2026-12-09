@@ -95,6 +95,13 @@ jobs:
         run: |
           $exe = "${{ matrix.artifact_path }}\PrismX.exe"
           & $exe --smoke-test
+          # Redistributing sing-box (GPL-3.0) requires its license text to travel
+          # with the binary. A packaging regression here is a license violation
+          # that only surfaces after users already downloaded the build.
+          foreach ($f in 'PrismX-MIT.txt', 'THIRD_PARTY_NOTICES.md', 'sing-box-GPL-3.0.txt') {
+            $p = "${{ matrix.artifact_path }}\resources\licenses\$f"
+            if (-not (Test-Path $p)) { throw "Missing license file in packaged build: $p" }
+          }
 
       - name: Verify macOS bundle
         if: matrix.platform == 'darwin'
@@ -102,6 +109,12 @@ jobs:
           APP="${{ matrix.artifact_path }}/PrismX.app"
           test -x "$APP/Contents/MacOS/PrismX"
           test -x "$APP/Contents/Resources/bin/sing-box"
+          # GPL-3.0 (sing-box) and MIT (PrismX) texts must ship inside the app
+          # bundle; `cmp` keeps the copy honest instead of accepting any file.
+          for f in PrismX-MIT.txt THIRD_PARTY_NOTICES.md sing-box-GPL-3.0.txt; do
+            test -f "$APP/Contents/Resources/licenses/$f"
+          done
+          cmp -s "$APP/Contents/Resources/licenses/sing-box-GPL-3.0.txt" licenses/sing-box-GPL-3.0.txt
           test -f "$APP/Contents/Frameworks/Electron Framework.framework/Electron Framework"
           "$APP/Contents/Resources/bin/sing-box" version
           ABS_LINKS=$(find "$APP" -type l -exec sh -c 'for l; do t=$(readlink "$l"); case "$t" in /*) echo "$l -> $t";; esac; done' _ {} +)
@@ -172,6 +185,11 @@ jobs:
             file "$binary" | grep -q "$EXPECT_ELF"
             echo "arch OK ($EXPECT_ELF): $binary"
           done
+          # License texts must be present and byte-identical to the repo copy.
+          for f in PrismX-MIT.txt THIRD_PARTY_NOTICES.md sing-box-GPL-3.0.txt; do
+            test -f "${{ matrix.artifact_path }}/resources/licenses/$f"
+          done
+          cmp -s "${{ matrix.artifact_path }}/resources/licenses/sing-box-GPL-3.0.txt" licenses/sing-box-GPL-3.0.txt
 
       - name: Build Windows installer & stage release assets
         if: matrix.platform == 'win32' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
