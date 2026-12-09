@@ -102,10 +102,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   background: var(--surface-0);
 }
 
-.app-shell.is-fullscreen .edge-tabstrip,
-.app-shell.is-fullscreen .edge-toolbar {
-  display: none;
-}
+/* Window fullscreen keeps the tab strip and toolbar on every platform (like Chrome and
+   Safari). HTML5 video fullscreen still covers them because the browser view is sized to
+   the whole window in that case, so no CSS hiding is needed here. */
 
 .app-content {
   flex: 1;
@@ -130,6 +129,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .app-shell.is-darwin .edge-tabstrip {
   padding-left: 78px;
+}
+
+/* Native fullscreen hides the traffic lights, so no need to reserve room for them. */
+.app-shell.is-darwin.is-fullscreen .edge-tabstrip {
+  padding-left: 8px;
 }
 
 .edge-tabs-bar {

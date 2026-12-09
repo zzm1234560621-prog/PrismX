@@ -408,8 +408,15 @@ export class AgentControlServer {
           null,
           2
         ),
-        'utf8'
+        // The file carries the API token: keep it owner-only. `mode` only applies when the
+        // file is created, so re-apply it for installations that predate this fix.
+        { encoding: 'utf8', mode: 0o600 }
       );
+      if (process.platform !== 'win32') {
+        try {
+          fs.chmodSync(file, 0o600);
+        } catch {}
+      }
     } catch {}
   }
 

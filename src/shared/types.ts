@@ -581,6 +581,8 @@ export interface TunSettings {
   strictRoute: boolean;
   stack?: TunStack;
   stackMigrated?: boolean;
+  /** True once the user explicitly picked a stack; platform re-defaulting never overrides it. */
+  stackUserChosen?: boolean;
   autoHealthCheckMinutes?: number;
   ipv4OnlyDns?: boolean;
   blockQuicOnProxy?: boolean;
@@ -751,6 +753,16 @@ export interface BrowserSettings {
   webrtcMode?: 'proxy-only' | 'real';
 }
 
+/** How node/subscription credentials are encrypted at rest on this host. */
+export interface SecretStorageInfo {
+  /** OS-backed secret encryption is available at all. */
+  available: boolean;
+  /** Backend reported by Electron: `dpapi`, `keychain`, `gnome_libsecret`, `kwallet`, `basic_text`, `none`, `unknown`. */
+  backend: string;
+  /** True when only the hard-coded `basic_text` key is available (Linux without a keyring). */
+  insecure: boolean;
+}
+
 export interface AppStateSnapshot {
   nodes: ProxyNode[];
   subscriptions: Subscription[];
@@ -771,6 +783,8 @@ export interface AppStateSnapshot {
   proxyAssets: ProxyAsset[];
   assetAudit: AssetAuditEntry[];
   session: SessionSnapshot | null;
+  /** Runtime-only: which keyring protects stored secrets on this machine. */
+  secretStorage?: SecretStorageInfo;
 }
 
 export interface ImportResult {

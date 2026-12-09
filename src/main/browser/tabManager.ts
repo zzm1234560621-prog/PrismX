@@ -269,6 +269,15 @@ export class TabManager {
     }
   }
 
+  /**
+   * True when the browser view must cover the whole window instead of sitting inside the
+   * measured viewport.
+   *
+   * Only HTML5 video fullscreen qualifies. Window fullscreen (F11 on Windows/Linux, the
+   * green button / Ctrl+Cmd+F on macOS) keeps the tab strip and toolbar visible on every
+   * platform, matching Chrome and Safari; the video case still covers them because the
+   * view is sized to the whole content area.
+   */
   private isEffectiveFullscreen(): boolean {
     if (this.win.isDestroyed()) return false;
     if (!this.win.isFullScreen()) {
@@ -276,7 +285,7 @@ export class TabManager {
       this.windowFullscreen = false;
       return false;
     }
-    return Boolean(this.htmlFullscreenTabId || this.windowFullscreen);
+    return this.htmlFullscreenTabId !== null;
   }
 
   setWindowFullscreen(fullscreen: boolean): void {

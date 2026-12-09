@@ -1,4 +1,5 @@
 import type { AppRouteRule, ProxyNode, TunSettings } from '../../shared/types';
+import { defaultTunStackFor, isTunStack } from '../../shared/tunStack';
 import {
   detectNodeCountry,
   extractCountryCode,
@@ -38,7 +39,6 @@ export const TUN_GATEWAY_ADDRESS_V6 = 'fdfe:dcba:9876::1/126';
 export const TUN_DNS_ADDRESS = '172.19.0.2';
 export const MAC_DEFAULT_DIRECT_DNS = '223.5.5.5';
 export const TUN_MTU = 9000;
-export const DEFAULT_TUN_STACK = 'gvisor' as const;
 export const URLTEST_GROUP_MAX_NODES = 6;
 export const URLTEST_TOLERANCE_MS = 50;
 export const COUNTRY_AUTO_PORT_START = 40001;
@@ -851,10 +851,8 @@ export function buildTunConfig(
   const bypassCn = Boolean(tunSettings?.bypassCn);
   const strictRoute = Boolean(tunSettings?.strictRoute);
   const ipv4OnlyDns = Boolean(tunSettings?.ipv4OnlyDns);
-  const stack =
-    tunSettings?.stack === 'system' || tunSettings?.stack === 'mixed' || tunSettings?.stack === 'gvisor'
-      ? tunSettings.stack
-      : DEFAULT_TUN_STACK;
+  // Fall back to the platform default (gVisor on Windows, kernel stack elsewhere).
+  const stack = isTunStack(tunSettings?.stack) ? tunSettings.stack : defaultTunStackFor();
 
   // --- inbounds --------------------------------------------------------------
   // On macOS, omitting interface_name allows sing-box to auto-allocate a free utunN device.
@@ -870,7 +868,13 @@ export function buildTunConfig(
       type: 'tun',
       tag: TUN_INBOUND_TAG,
       ...tunInterfaceProps,
-      address: ipv4OnlyDns ? [TUN_GATEWAY_ADDRESS] : [TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6],
+      // Both families are always bound to the device. `auto_route` derives the routes it
+      // installs from these prefixes, so dropping the IPv6 gateway when `ipv4OnlyDns` is
+      // on left no IPv6 route at all: dual-stack hosts then sent IPv6 straight out of the
+      // physical NIC (any app that resolves AAAA on its own, e.g. built-in DoH), bypassing
+      // the tunnel entirely. Capturing IPv6 and routing it like everything else closes
+      // that hole; `ipv4OnlyDns` only suppresses AAAA answers, it is not a routing policy.
+      address: [TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6],
       mtu: TUN_MTU,
       auto_route: true,
       strict_route: strictRoute,

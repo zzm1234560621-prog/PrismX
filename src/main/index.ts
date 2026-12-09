@@ -64,6 +64,7 @@ import type {
   ProfileCookieTransferResult,
   ProxyAsset,
   ProxyNode,
+  SecretStorageInfo,
   SessionSnapshot,
   SessionTabRecord,
   SkillRunResult,
@@ -123,6 +124,7 @@ import {
   type WindowViewId,
 } from './system/backgroundMode';
 import { listRunningProcesses, scanInstalledApps } from './system/processScanner';
+import { describeSecretStorage } from './system/secretStorage';
 
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
@@ -338,6 +340,12 @@ function buildConnectedAgents(): ConnectedAgentInfo[] {
   return list;
 }
 
+/**
+ * Filled in during `initApp()` once Electron reports which secret backend is in use.
+ * Exposed through the state snapshot so the renderer can warn about weak encryption.
+ */
+let secretStorageInfo: SecretStorageInfo = { available: false, backend: 'none', insecure: false };
+
 function buildSnapshot(): AppStateSnapshot {
   const persisted = store.getSnapshot();
   return {
@@ -347,6 +355,7 @@ function buildSnapshot(): AppStateSnapshot {
     connectedAgents: buildConnectedAgents(),
     agentStatus: agentServer ? agentServer.getStatus() : buildDefaultAgentStatus(),
     coreStatus: singbox.getStatus(),
+    secretStorage: secretStorageInfo,
   };
 }
 
@@ -5120,13 +5129,37 @@ async function createBrowserWindow(options?: {
 async function initApp(): Promise<void> {
   const userDataDir = app.getPath('userData');
   migrateLegacyUserData(userDataDir);
-  const canEncryptSecrets = (() => {
+  let encryptionAvailable = false;
+  try {
+    encryptionAvailable = Boolean(safeStorage?.isEncryptionAvailable?.());
+  } catch {
+    encryptionAvailable = false;
+  }
+  // On Linux the "available" answer is not enough: without a running secret service
+  // Electron silently falls back to the hard-coded `basic_text` key, which only obfuscates
+  // credentials. Record the real backend so the UI can warn instead of implying safety.
+  let selectedBackend = '';
+  if (process.platform === 'linux') {
     try {
-      return Boolean(safeStorage?.isEncryptionAvailable?.());
+      const reader = (safeStorage as unknown as { getSelectedStorageBackend?: () => string })
+        .getSelectedStorageBackend;
+      selectedBackend = typeof reader === 'function' ? String(reader.call(safeStorage) || '') : '';
     } catch {
-      return false;
+      selectedBackend = '';
     }
-  })();
+  }
+  secretStorageInfo = describeSecretStorage({
+    platform: process.platform,
+    available: encryptionAvailable,
+    backend: selectedBackend,
+  });
+  const canEncryptSecrets = secretStorageInfo.available;
+  if (secretStorageInfo.insecure) {
+    appendAppLog(
+      'warn',
+      '当前 Linux 会话没有可用的密钥环（libsecret / KWallet），凭据只能以 basic_text 硬编码密钥“加密”：同机其他进程可还原节点密码与订阅链接。安装 gnome-keyring / KWallet 后重新登录可修复。',
+    );
+  }
   store = new StateStore(userDataDir, {
     onWarn: (msg) => appendAppLog('warn', msg),
     ...(canEncryptSecrets

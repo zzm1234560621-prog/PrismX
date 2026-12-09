@@ -17,7 +17,15 @@ const IPWHO_URL = 'http://ipwho.is/';
 const IPIFY_URL = 'http://api.ipify.org?format=json';
 const AWS_CHECKIP_URL = 'http://checkip.amazonaws.com/';
 const MAX_BODY_BYTES = 256 * 1024;
-const DEFAULT_SPEED_MAX_BYTES = 2 * 1024 * 1024;
+/**
+ * Throughput sampling budget. A single stream over 2 MB finishes before TCP leaves slow
+ * start on a fast link, so both fast and slow nodes measured "the same". Four parallel
+ * streams over 8 MB total is close to how a real page load pulls data, which is what the
+ * node ranking is supposed to predict.
+ */
+const DEFAULT_SPEED_MAX_BYTES = 8 * 1024 * 1024;
+const DEFAULT_SPEED_STREAMS = 4;
+const MIN_SPEED_STREAM_BYTES = 256 * 1024;
 const SPEED_TEST_URLS = [
   'http://speed.cloudflare.com/__down?bytes=2097152',
   'http://cachefly.cachefly.net/1mb.test',
@@ -286,64 +294,65 @@ export async function lookupNodeExitIp(node: ProxyNode, timeoutMs = 3500): Promi
 export interface SpeedTestOptions {
   timeoutMs?: number;
   maxBytes?: number;
+  /** Parallel connections used to sample aggregate throughput (default 4). */
+  streams?: number;
   signal?: AbortSignal;
   testUrl?: string;
 }
 
-function measureHttpDownloadThroughProxy(
+/** One GET through the local mixed inbound. Never rejects: reports what flowed. */
+function sampleHttpDownloadThroughProxy(
   localPort: number,
   absoluteUrl: string,
-  timeoutMs: number,
-  maxBytes: number,
-  signal?: AbortSignal
-): Promise<number> {
-  return new Promise<number>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error('测速已取消'));
-      return;
-    }
-
+  options: {
+    maxBytes: number;
+    /** Absolute epoch ms after which the sample stops, keeping the bytes already received. */
+    deadline: number;
+    signal?: AbortSignal;
+  },
+): Promise<{ bytes: number; firstByteAt: number | null; endedAt: number }> {
+  const { maxBytes, deadline, signal } = options;
+  return new Promise((resolve) => {
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
     let request: http.ClientRequest | undefined;
     let receivedBytes = 0;
     let firstByteAt: number | null = null;
-    const requestedAt = Date.now();
 
-    const finish = (run: () => void): void => {
+    const finish = (): void => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
-      run();
+      resolve({ bytes: receivedBytes, firstByteAt, endedAt: Date.now() });
     };
 
-    const onAbort = () => {
-      const err = new Error('测速已取消');
-      request?.destroy(err);
-      finish(() => reject(err));
+    const onAbort = (): void => {
+      request?.destroy();
+      finish();
     };
 
-    const completeMeasurement = (): void => {
-      if (receivedBytes <= 0) {
-        finish(() => reject(new Error('测速返回空数据')));
-        return;
-      }
-      const start = firstByteAt ?? requestedAt;
-      const elapsedSec = Math.max(0.05, (Date.now() - start) / 1000);
-      const mbps = Number((receivedBytes / (1024 * 1024) / elapsedSec).toFixed(2));
-      finish(() => resolve(mbps));
-    };
-
+    if (signal?.aborted) {
+      resolve({ bytes: 0, firstByteAt: null, endedAt: Date.now() });
+      return;
+    }
     signal?.addEventListener('abort', onAbort, { once: true });
 
     let hostHeader = 'localhost';
     try {
       hostHeader = new URL(absoluteUrl).host;
     } catch {
-      // let http.request handle invalid URL
+      // let http.request handle the invalid URL and fail the sample
     }
 
+    const headers: Record<string, string | number> = {
+      Host: hostHeader,
+      Accept: '*/*',
+      'User-Agent': USER_AGENT,
+      Connection: 'close',
+    };
+
+    const remainingMs = Math.max(250, deadline - Date.now());
     request = http.request(
       {
         host: '127.0.0.1',
@@ -351,56 +360,40 @@ function measureHttpDownloadThroughProxy(
         method: 'GET',
         path: absoluteUrl,
         agent: false,
-        timeout: timeoutMs,
-        headers: {
-          Host: hostHeader,
-          Accept: '*/*',
-          'User-Agent': USER_AGENT,
-          Connection: 'close',
-        },
+        timeout: remainingMs,
+        headers,
       },
       (response) => {
-        if ((response.statusCode ?? 0) >= 400) {
+        const status = response.statusCode ?? 0;
+        if (status >= 400) {
           response.resume();
-          finish(() => reject(new Error(`HTTP ${response.statusCode}`)));
+          finish();
           return;
         }
         response.on('data', (chunk: Buffer) => {
           if (firstByteAt === null) firstByteAt = Date.now();
           receivedBytes += chunk.length;
           if (receivedBytes >= maxBytes) {
-            completeMeasurement();
             request?.destroy();
+            finish();
           }
         });
-        response.on('end', completeMeasurement);
-        response.on('error', (error) => {
-          if (receivedBytes > 16 * 1024) {
-            completeMeasurement();
-          } else {
-            finish(() => reject(error));
-          }
-        });
-      }
+        response.on('end', finish);
+        response.on('error', finish);
+      },
     );
 
-    request.on('error', (error) => finish(() => reject(error)));
+    request.on('error', finish);
+    // A stalled-but-alive transfer still counts: keep the bytes we already received
+    // instead of reporting the node as unreachable.
     request.on('timeout', () => {
-      if (receivedBytes > 16 * 1024) {
-        completeMeasurement();
-      } else {
-        request?.destroy(new Error(`带宽测速超时 (${timeoutMs}ms)`));
-      }
+      request?.destroy();
+      finish();
     });
-
     timer = setTimeout(() => {
-      if (receivedBytes > 16 * 1024) {
-        completeMeasurement();
-        request?.destroy();
-      } else {
-        request?.destroy(new Error(`带宽测速超时 (${timeoutMs}ms)`));
-      }
-    }, timeoutMs + 250);
+      request?.destroy();
+      finish();
+    }, remainingMs + 100);
     timer.unref?.();
 
     request.end();
@@ -408,7 +401,50 @@ function measureHttpDownloadThroughProxy(
 }
 
 /**
- * Lightweight streaming download throughput check (in MB/s, up to 2 MB).
+ * Aggregate throughput of `streams` parallel downloads, in MB/s.
+ *
+ * Every stream requests the same URL and is cut off after `maxBytes / streams`; sending
+ * `Range` headers instead would break on mirrors that only serve a fixed number of bytes
+ * (they answer 416 and the stream contributes nothing), silently collapsing the sample
+ * back to a single connection. Returns `null` when no stream produced data.
+ */
+async function measureMultiStreamDownload(
+  localPort: number,
+  absoluteUrl: string,
+  timeoutMs: number,
+  totalBytes: number,
+  streams: number,
+  signal?: AbortSignal,
+): Promise<number | null> {
+  const count = Math.max(1, Math.min(8, Math.floor(streams)));
+  const perStreamBytes = Math.max(MIN_SPEED_STREAM_BYTES, Math.ceil(totalBytes / count));
+  const deadline = Date.now() + Math.max(1000, timeoutMs);
+
+  const samples = await Promise.all(
+    Array.from({ length: count }, () =>
+      sampleHttpDownloadThroughProxy(localPort, absoluteUrl, {
+        maxBytes: perStreamBytes,
+        deadline,
+        signal,
+      }),
+    ),
+  );
+
+  const bytes = samples.reduce((sum, sample) => sum + sample.bytes, 0);
+  const firstByteAt = samples.reduce(
+    (earliest, sample) =>
+      sample.firstByteAt !== null && sample.firstByteAt < earliest ? sample.firstByteAt : earliest,
+    Number.POSITIVE_INFINITY,
+  );
+  const endedAt = samples.reduce((latest, sample) => Math.max(latest, sample.endedAt), 0);
+  if (bytes <= 0 || !Number.isFinite(firstByteAt) || endedAt <= firstByteAt) return null;
+
+  const seconds = Math.max(0.05, (endedAt - firstByteAt) / 1000);
+  return Number((bytes / (1024 * 1024) / seconds).toFixed(2));
+}
+
+/**
+ * Multi-stream download throughput check (in MB/s, 8 MB total across 4 connections).
  * Never throws: updates `speedMbps` while preserving existing `latencyMs`.
  */
 export async function measureNodeDownloadSpeed(
@@ -423,6 +459,10 @@ export async function measureNodeDownloadSpeed(
     Number.isFinite(options.maxBytes) && (options.maxBytes ?? 0) > 0
       ? (options.maxBytes as number)
       : DEFAULT_SPEED_MAX_BYTES;
+  const streams =
+    Number.isFinite(options.streams) && (options.streams ?? 0) > 0
+      ? Math.floor(options.streams as number)
+      : DEFAULT_SPEED_STREAMS;
 
   if (!node || typeof node.localPort !== 'number' || !Number.isFinite(node.localPort) || node.localPort <= 0) {
     return { ...node, speedMbps: null };
@@ -431,23 +471,24 @@ export async function measureNodeDownloadSpeed(
   const urls = options.testUrl ? [options.testUrl] : SPEED_TEST_URLS;
   for (const url of urls) {
     if (options.signal?.aborted) break;
-    try {
-      const speedMbps = await measureHttpDownloadThroughProxy(
-        node.localPort,
-        url,
-        timeoutMs,
-        maxBytes,
-        options.signal
-      );
-      return {
-        ...node,
-        speedMbps,
-        lastTestedAt: Date.now(),
-        testError: undefined,
-      };
-    } catch {
-      // Try next mirror URL
+    const speedMbps = await measureMultiStreamDownload(
+      node.localPort,
+      url,
+      timeoutMs,
+      maxBytes,
+      streams,
+      options.signal
+    );
+    if (speedMbps === null) {
+      // Nothing came back from this mirror; try the next one.
+      continue;
     }
+    return {
+      ...node,
+      speedMbps,
+      lastTestedAt: Date.now(),
+      testError: undefined,
+    };
   }
 
   return { ...node, speedMbps: null };

@@ -956,16 +956,24 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>{t('TUN 协议栈：', 'TUN stack:')}</span>
               <select
                 className="select"
-                value={tunSettings.stack ?? 'gvisor'}
+                value={tunSettings.stack ?? (hostPlatform === 'win32' ? 'gvisor' : 'system')}
                 onChange={(e) =>
                   void api
                     .updateTunSettings({ stack: e.target.value as TunStack })
                     .then(onRefresh)
                 }
               >
-                <option value="gvisor">{t('gVisor（推荐 · 解决 Win11 卡顿/超时）', 'gVisor (recommended · fixes Win11 stalls/timeouts)')}</option>
+                <option value="gvisor">
+                  {hostPlatform === 'win32'
+                    ? t('gVisor（推荐 · 解决 Win11 卡顿/超时）', 'gVisor (recommended · fixes Win11 stalls/timeouts)')
+                    : t('gVisor（兼容模式 · Win11 卡顿修复用）', 'gVisor (compatibility · Win11 stall workaround)')}
+                </option>
                 <option value="mixed">{t('Mixed（混合）', 'Mixed')}</option>
-                <option value="system">{t('System（系统栈）', 'System (system stack)')}</option>
+                <option value="system">
+                  {hostPlatform === 'win32'
+                    ? t('System（系统栈）', 'System (system stack)')
+                    : t('System（推荐 · 内核栈吞吐更高）', 'System (recommended · faster kernel stack)')}
+                </option>
               </select>
             </label>
 

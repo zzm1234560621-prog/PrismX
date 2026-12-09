@@ -64,6 +64,10 @@ import { isMacSystemAppBundle, parseLinuxDesktopEntry } from '../src/main/system
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { AppUpdater, buildLinuxUpdateScript, buildMacUpdateScript, buildWindowsUpdateScript, compareSemver, parseSha256Sums, resolveMacAppBundlePath, selectReleaseAsset } from '../src/main/system/appUpdater.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
+import { describeSecretStorage } from '../src/main/system/secretStorage.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { defaultTunStackFor, resolveTunStack } from '../src/shared/tunStack.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
 import { createTrayIconRgba, decideCloseShortcutBehavior, shouldHideLastWindowToBackground } from '../src/main/system/backgroundMode.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { applyPartitionGc, collectKeepPartitions, partitionDirName, planPartitionGc } from '../src/main/storage/partitionGc.ts';
@@ -857,7 +861,8 @@ describe(
       assert.equal(TUN_MTU, 9000);
       assert.equal(tunInbound.auto_route, true);
       assert.equal(tunInbound.strict_route, true);
-      assert.equal(tunInbound.stack, 'gvisor');
+      // No stack configured -> platform default (gVisor on Windows, kernel stack elsewhere).
+      assert.equal(tunInbound.stack, defaultTunStackFor(process.platform));
 
       const mixedConfig = buildTunConfig(nodes, rules, { ...tunSettings, stack: 'mixed' });
       const mixedInbound = mixedConfig.inbounds.find((entry) => entry.tag === TUN_INBOUND_TAG);
@@ -2340,7 +2345,7 @@ describe('BrowserSettings & Search Engine presets', () => {
       assert.equal(store.getBrowserSettings().searchEngine, 'bing');
       assert.equal(store.getBrowserSettings().alignLocaleWithExit, false);
       assert.equal(store.getTunSettings().ipv4OnlyDns, true);
-      assert.equal(store.getTunSettings().stack, 'gvisor');
+      assert.equal(store.getTunSettings().stack, defaultTunStackFor(process.platform));
       assert.equal(store.getTunSettings().stackMigrated, true);
 
       store.setBrowserSettings({ searchEngine: 'google', alignLocaleWithExit: true });
@@ -2738,7 +2743,9 @@ describe('Cross-platform TUN rule ordering, macOS/Linux builders & process parse
       [],
       { enabled: true, defaultOutbound: parsed.nodes[0].id, strictRoute: false, ipv4OnlyDns: true }
     );
-    assert.deepEqual(v4Tun.inbounds[0].address, [TUN_GATEWAY_ADDRESS]);
+    // IPv6 stays bound even in IPv4-only-DNS mode: `auto_route` derives routes from these
+    // prefixes, so dropping the v6 gateway would leave IPv6 traffic leaking around the TUN.
+    assert.deepEqual(v4Tun.inbounds[0].address, [TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6]);
     assert.equal(v4Tun.dns.strategy, 'ipv4_only');
     assert.deepEqual(v4Tun.dns.rules?.[1], {
       query_type: ['AAAA'],
@@ -2769,7 +2776,7 @@ describe('Cross-platform TUN rule ordering, macOS/Linux builders & process parse
       strictRoute: false,
       ipv4OnlyDns: true,
     });
-    assert.deepEqual(directOnlyTun.inbounds[0].address, [TUN_GATEWAY_ADDRESS]);
+    assert.deepEqual(directOnlyTun.inbounds[0].address, [TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6]);
     assert.ok(
       directOnlyTun.route.rules.some((r) => r.ip_is_private === true && r.outbound === 'direct'),
       'direct-only TUN config should keep plain ip_is_private direct rule'
@@ -2791,9 +2798,10 @@ describe('Cross-platform TUN rule ordering, macOS/Linux builders & process parse
     }
   });
 
-  test('migrates legacy unmigrated stack: "system" to "gvisor" once while honoring explicit choices later', async () => {
+  test('migrates legacy unmigrated stack to the platform default and keeps explicit choices', async () => {
     const { StateStore } = await import('../src/main/storage/store');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-store-stack-'));
+    const platformDefault = defaultTunStackFor(process.platform);
     try {
       fs.writeFileSync(
         path.join(dir, 'state.json'),
@@ -2810,17 +2818,81 @@ describe('Cross-platform TUN rule ordering, macOS/Linux builders & process parse
 
       const migrated = new StateStore(dir);
       migrated.load();
-      assert.equal(migrated.getTunSettings().stack, 'gvisor');
+      // Pre-`stackMigrated` states always forced gVisor for the Win11 fix; they are now
+      // re-defaulted per platform instead.
+      assert.equal(migrated.getTunSettings().stack, platformDefault);
       assert.equal(migrated.getTunSettings().stackMigrated, true);
+      assert.equal(migrated.getTunSettings().stackUserChosen, false);
 
-      migrated.setTunSettings({ stack: 'system' });
+      // An explicit pick (here: the non-default gVisor) survives reloads on every platform.
+      migrated.setTunSettings({ stack: 'gvisor' });
+      assert.equal(migrated.getTunSettings().stackUserChosen, true);
       const explicitReloaded = new StateStore(dir);
       explicitReloaded.load();
-      assert.equal(explicitReloaded.getTunSettings().stack, 'system');
+      assert.equal(explicitReloaded.getTunSettings().stack, 'gvisor');
       assert.equal(explicitReloaded.getTunSettings().stackMigrated, true);
+      assert.equal(explicitReloaded.getTunSettings().stackUserChosen, true);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('resolveTunStack re-defaults the forced gVisor stack on POSIX only', () => {
+    assert.equal(defaultTunStackFor('win32'), 'gvisor');
+    assert.equal(defaultTunStackFor('darwin'), 'system');
+    assert.equal(defaultTunStackFor('linux'), 'system');
+
+    // Never-migrated legacy state -> platform default, whatever was stored.
+    assert.equal(
+      resolveTunStack({ savedStack: 'system', migrated: false, platform: 'win32' }),
+      'gvisor',
+    );
+    assert.equal(
+      resolveTunStack({ savedStack: 'gvisor', migrated: false, platform: 'linux' }),
+      'system',
+    );
+
+    // The old forced gVisor default is re-defaulted on POSIX, kept on Windows.
+    assert.equal(
+      resolveTunStack({ savedStack: 'gvisor', migrated: true, platform: 'linux' }),
+      'system',
+    );
+    assert.equal(
+      resolveTunStack({ savedStack: 'gvisor', migrated: true, platform: 'darwin' }),
+      'system',
+    );
+    assert.equal(
+      resolveTunStack({ savedStack: 'gvisor', migrated: true, platform: 'win32' }),
+      'gvisor',
+    );
+
+    // Explicit choices are never overridden.
+    assert.equal(
+      resolveTunStack({
+        savedStack: 'gvisor',
+        migrated: true,
+        userChosen: true,
+        platform: 'linux',
+      }),
+      'gvisor',
+    );
+    assert.equal(
+      resolveTunStack({
+        savedStack: 'mixed',
+        migrated: true,
+        userChosen: true,
+        platform: 'win32',
+      }),
+      'mixed',
+    );
+    // A migrated Windows state holding `system` can only be an explicit choice.
+    assert.equal(
+      resolveTunStack({ savedStack: 'system', migrated: true, platform: 'win32' }),
+      'system',
+    );
+    // Garbage or missing values fall back to the platform default.
+    assert.equal(resolveTunStack({ savedStack: 'bogus', migrated: true, platform: 'linux' }), 'system');
+    assert.equal(resolveTunStack({ migrated: true, platform: 'win32' }), 'gvisor');
   });
 });
 
@@ -3996,6 +4068,35 @@ describe('Security warnings, secret encryption, browser urltest, Bypass CN & spe
     assert.deepEqual(getNodeSecurityWarnings(safeReality), []);
   });
 
+  test('describeSecretStorage flags the Linux basic_text fallback as insecure', () => {
+    assert.deepEqual(
+      describeSecretStorage({ platform: 'linux', available: true, backend: 'basic_text' }),
+      { available: true, backend: 'basic_text', insecure: true },
+    );
+    assert.equal(
+      describeSecretStorage({ platform: 'linux', available: true, backend: 'gnome_libsecret' }).insecure,
+      false,
+    );
+    assert.equal(
+      describeSecretStorage({ platform: 'linux', available: true, backend: 'kwallet6' }).insecure,
+      false,
+    );
+    // An available Linux keyring we could not identify is unknown, not insecure.
+    assert.deepEqual(describeSecretStorage({ platform: 'linux', available: true }), {
+      available: true,
+      backend: 'unknown',
+      insecure: false,
+    });
+    assert.equal(describeSecretStorage({ platform: 'darwin', available: true }).backend, 'keychain');
+    assert.equal(describeSecretStorage({ platform: 'win32', available: true }).backend, 'dpapi');
+    // No encryption at all is reported as `none` and must not claim to be insecure-but-working.
+    assert.deepEqual(describeSecretStorage({ platform: 'linux', available: false }), {
+      available: false,
+      backend: 'none',
+      insecure: false,
+    });
+  });
+
   test('StateStore encrypts secrets on disk via secretCodec and migrates legacy plaintext state transparently', async () => {
     const { StateStore } = await import('../src/main/storage/store');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-secret-store-'));
@@ -4132,8 +4233,37 @@ describe('Security warnings, secret encryption, browser urltest, Bypass CN & spe
     }
   });
 
-  test('lookupExitInfo with geoOnly skips fallback IP-only probes on closed proxy port', async () => {
-    const server = net.createServer();
+  test('measureNodeDownloadSpeed samples several parallel streams instead of one', async () => {
+    let active = 0;
+    let maxActive = 0;
+    const chunk = Buffer.alloc(512 * 1024, 66);
+    const server = http.createServer((_req, res) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      // Hold each response briefly so concurrent streams genuinely overlap.
+      setTimeout(() => {
+        res.end(chunk);
+        active -= 1;
+      }, 120);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const port = (server.address() as net.AddressInfo).port;
+      const node = { ...parseClean('socks5://1.1.1.1:1080#Streams')[0], localPort: port };
+      const measured = await measureNodeDownloadSpeed(node, {
+        testUrl: `http://127.0.0.1:${port}/payload`,
+        timeoutMs: 4000,
+        streams: 4,
+      });
+      assert.ok(maxActive >= 2, `expected parallel streams, server saw at most ${maxActive}`);
+      assert.ok((measured.speedMbps ?? 0) > 0, 'parallel sampling must report throughput');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test('lookupExitInfo with geoOnly skips fallback IP-only probes on closed proxy port', async () => {    const server = net.createServer();
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
     const closedPort = (server.address() as net.AddressInfo).port;
     await new Promise<void>((resolve) => server.close(() => resolve()));

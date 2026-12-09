@@ -196,6 +196,14 @@ export default function SettingsView({
 
       {activeTab === 'core' ? (
         <div className="view-scroll">
+          {snapshot.secretStorage?.insecure ? (
+            <div className="inline-alert error" style={{ marginBottom: 12 }}>
+              {t(
+                '当前 Linux 会话没有可用的密钥环（libsecret / KWallet），节点密码与订阅链接只能用 basic_text 硬编码密钥“加密”：同一台机器上的其他进程可以还原它们。安装 gnome-keyring 或 KWallet 并重新登录后会自动改用真加密。',
+                'No keyring (libsecret / KWallet) is available in this Linux session, so node passwords and subscription URLs are only obfuscated with the hard-coded basic_text key: any local process can recover them. Install gnome-keyring or KWallet and log in again to switch to real encryption.',
+              )}
+            </div>
+          ) : null}
           <section className="card">
             <div className="card-head">
               <div>

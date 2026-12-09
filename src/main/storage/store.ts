@@ -27,6 +27,7 @@ import type {
   TunSettings,
 } from '../../shared/types';
 import { isValidSearchEngineId } from '../../shared/searchEngines';
+import { defaultTunStackFor, resolveTunStack } from '../../shared/tunStack';
 
 export interface PersistedState {
   nodes: ProxyNode[];
@@ -65,13 +66,14 @@ const DEFAULT_FILE_NAME = 'state.json';
 const ENCRYPTED_PREFIX = 'enc:v1:';
 
 /** Fresh default TUN settings (never share a single object between call sites). */
-export function createDefaultTunSettings(): TunSettings {
+export function createDefaultTunSettings(platform: NodeJS.Platform = process.platform): TunSettings {
   return {
     enabled: false,
     defaultOutbound: 'direct',
     strictRoute: false,
-    stack: 'gvisor',
+    stack: defaultTunStackFor(platform),
     stackMigrated: true,
+    stackUserChosen: false,
     autoHealthCheckMinutes: 5,
     ipv4OnlyDns: true,
     blockQuicOnProxy: true,
@@ -228,8 +230,11 @@ function sanitizeArray<T>(
   return kept;
 }
 
-function sanitizeTunSettings(value: unknown): TunSettings {
-  const defaults = createDefaultTunSettings();
+function sanitizeTunSettings(
+  value: unknown,
+  platform: NodeJS.Platform = process.platform
+): TunSettings {
+  const defaults = createDefaultTunSettings(platform);
   if (!isRecord(value)) return defaults;
 
   const defaultOutbound =
@@ -237,17 +242,15 @@ function sanitizeTunSettings(value: unknown): TunSettings {
       ? value['defaultOutbound']
       : defaults.defaultOutbound;
 
-  const stackMigrated = value['stackMigrated'] === true;
-  const rawStack = value['stack'];
-  let stack: TunSettings['stack'] =
-    rawStack === 'system' || rawStack === 'mixed' || rawStack === 'gvisor'
-      ? rawStack
-      : defaults.stack;
-  // One-time migration: legacy state.json files saved `stack: "system"` before
-  // Win11 TCP LAST_ACK deadlock was fixed by defaulting to `gvisor`.
-  if (!stackMigrated && stack === 'system') {
-    stack = 'gvisor';
-  }
+  const stackUserChosen = value['stackUserChosen'] === true;
+  // Legacy states forced gVisor everywhere for the Win11 fix; re-default per platform and
+  // never override a stack the user picked explicitly (see `resolveTunStack`).
+  const stack = resolveTunStack({
+    savedStack: value['stack'],
+    migrated: value['stackMigrated'] === true,
+    userChosen: stackUserChosen,
+    platform,
+  });
 
   const rawInterval = value['autoHealthCheckMinutes'];
   const parsedInterval = typeof rawInterval === 'number' ? rawInterval : Number(rawInterval);
@@ -265,6 +268,7 @@ function sanitizeTunSettings(value: unknown): TunSettings {
       typeof value['strictRoute'] === 'boolean' ? value['strictRoute'] : defaults.strictRoute,
     stack,
     stackMigrated: true,
+    stackUserChosen,
     autoHealthCheckMinutes,
     ipv4OnlyDns:
       typeof value['ipv4OnlyDns'] === 'boolean' ? value['ipv4OnlyDns'] : defaults.ipv4OnlyDns,
@@ -955,6 +959,17 @@ export class StateStore {
       }
     }
 
+    const loadedTunSettings = sanitizeTunSettings(parsed['tunSettings']);
+    const savedStack = (parsed['tunSettings'] as { stack?: unknown } | undefined)?.stack;
+    if (typeof savedStack === 'string' && savedStack !== loadedTunSettings.stack) {
+      // Be explicit about the one-time platform re-default so a changed TUN behaviour is
+      // never a silent surprise (macOS/Linux move from the forced gVisor to the system stack).
+      this.warn(
+        `TUN 协议栈已按当前平台调整为 ${loadedTunSettings.stack}（原 ${savedStack}）：` +
+          'macOS/Linux 上内核栈通常更快，Windows 继续使用 gVisor 规避 Win11 卡顿。可在「软件分流」里手动改回。',
+      );
+    }
+
     this.state = {
       nodes: sanitizeArray<ProxyNode>(parsed['nodes'], 'nodes', this.warn),
       subscriptions: sanitizeArray<Subscription>(
@@ -966,7 +981,7 @@ export class StateStore {
       bookmarks: sanitizeArray<BookmarkItem>(parsed['bookmarks'], 'bookmarks', this.warn),
       history: sanitizeArray<HistoryItem>(parsed['history'], 'history', this.warn),
       extensions: sanitizeArray<InstalledExtension>(parsed['extensions'], 'extensions', this.warn),
-      tunSettings: sanitizeTunSettings(parsed['tunSettings']),
+      tunSettings: loadedTunSettings,
       browserSettings: sanitizeBrowserSettings(parsed['browserSettings']),
       aiSettings: sanitizeAiSettings(parsed['aiSettings']),
       aiSkills: loadedSkills,
@@ -1085,7 +1100,10 @@ export class StateStore {
 
   /** Merge a patch into the current TUN settings (optionally persisting it). */
   setTunSettings(patch: Partial<TunSettings>, persist = true): TunSettings {
-    this.state.tunSettings = sanitizeTunSettings({ ...this.state.tunSettings, ...patch });
+    const merged = { ...this.state.tunSettings, ...patch };
+    // Picking a stack is an explicit choice: platform re-defaulting must never undo it.
+    if (patch.stack !== undefined) merged.stackUserChosen = true;
+    this.state.tunSettings = sanitizeTunSettings(merged);
     if (persist) this.persist();
     return this.state.tunSettings;
   }
