@@ -18,6 +18,7 @@ import type {
   FindResultPayload,
   HistoryItem,
   LogEntry,
+  PermissionRequestPayload,
 } from '../shared/types';
 import AppRoutingView from './components/AppRoutingView';
 import AiHubView from './components/AiHubView';
@@ -132,6 +133,11 @@ export default function App() {
     downloads: false,
   });
   const [clearingData, setClearingData] = useState(false);
+
+  const [tabSearchOpen, setTabSearchOpen] = useState(false);
+  const [tabSearchQuery, setTabSearchQuery] = useState('');
+  const [permissionPrompt, setPermissionPrompt] = useState<PermissionRequestPayload | null>(null);
+  const [permissionRemember, setPermissionRemember] = useState(false);
 
   const toastSeq = useRef(0);
   const addressRef = useRef<HTMLInputElement | null>(null);
@@ -380,6 +386,10 @@ export default function App() {
       }
     });
     const offFind = api.onFindResult((res) => setFindResult(res));
+    const offPermission = api.onPermissionRequest?.((payload) => {
+      setPermissionRemember(false);
+      setPermissionPrompt(payload);
+    });
     const offMax = api.onWindowMaximized((max) => setIsMaximized(max));
     const offFullscreen = api.onWindowFullscreen?.((fs) => setIsFullscreen(Boolean(fs)));
     const offSubRefreshed = api.onSubscriptionRefreshed?.((notice) => {
@@ -414,6 +424,7 @@ export default function App() {
       offDownloads();
       offUpdateStatus?.();
       offFind();
+      offPermission?.();
       offMax();
       offFullscreen?.();
       offSubRefreshed?.();
@@ -704,8 +715,14 @@ export default function App() {
     }
     const targetLang = lang === 'en-US' ? 'en' : 'zh-CN';
     const targetUrl = `https://translate.google.com/translate?sl=auto&tl=${targetLang}&u=${encodeURIComponent(activeTab.url)}`;
-    await navigate(targetUrl);
-  }, [activeTab, lang, navigate, notify, t]);
+    // Open the translation in a new tab so the original page (and its session
+    // state) is never destroyed by a navigation.
+    await createTab(activeTab.nodeId, targetUrl);
+    notify(
+      t('已在新标签页打开 Google 翻译', 'Opened Google Translate in a new tab'),
+      'info'
+    );
+  }, [activeTab, createTab, lang, navigate, notify, t]);
 
   const isMac =
     (hasApi() ? api.platform : undefined) === 'darwin' ||
@@ -787,6 +804,11 @@ export default function App() {
         case 'find-in-page':
           setView('browser');
           openFindBar();
+          return;
+        case 'tab-search':
+          setView('browser');
+          setTabSearchQuery('');
+          setTabSearchOpen(true);
           return;
         case 'toggle-bookmarks':
           togglePanel('bookmarks');
@@ -1167,6 +1189,31 @@ export default function App() {
                         >
                           {badgeLabel}
                         </span>
+                        {tab.proxyFallback ? (
+                          <span
+                            className="tab-fallback-badge"
+                            title={t(
+                              '该标签页绑定的节点不可用，已临时回退直连，请注意出口 IP',
+                              'Bound node unavailable — this tab fell back to direct. Check its exit IP.'
+                            )}
+                          >
+                            {t('直连', 'Direct')}
+                          </span>
+                        ) : null}
+                        {tab.muted || tab.audible ? (
+                          <button
+                            type="button"
+                            className={`tab-mute${tab.muted ? ' is-muted' : ''}`}
+                            title={tab.muted ? t('取消静音', 'Unmute tab') : t('静音标签页', 'Mute tab')}
+                            aria-label={tab.muted ? t('取消静音', 'Unmute tab') : t('静音标签页', 'Mute tab')}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void api.setTabMuted(tab.id, !tab.muted);
+                            }}
+                          >
+                            {tab.muted ? '🔇' : '🔊'}
+                          </button>
+                        ) : null}
                         <button
                           type="button"
                           className="tab-close"
@@ -1548,6 +1595,9 @@ export default function App() {
               history={history}
               downloads={downloads}
               extensions={extensions}
+              profiles={snapshot?.profiles ?? []}
+              proxyAssets={snapshot?.proxyAssets ?? []}
+              assetAudit={snapshot?.assetAudit ?? []}
               browserSettings={snapshot.browserSettings}
               aiSettings={snapshot.aiSettings}
               agentStatus={snapshot.agentStatus}
@@ -1681,6 +1731,124 @@ export default function App() {
                 />
                 <span>{t(`下载列表记录 (${downloads.length} 条，不删除本地文件)`, `Download history (${downloads.length}, local files are kept)`)}</span>
               </label>
+            </div>
+          </Modal>
+        ) : null}
+
+        {permissionPrompt ? (
+          <div className="permission-bar" role="alertdialog" aria-live="polite">
+            <div className="permission-text">
+              <strong>
+                {t('网站请求权限：', 'Permission request: ')}
+                {permissionPrompt.permission}
+                {permissionPrompt.details ? ` (${permissionPrompt.details})` : ''}
+              </strong>
+              <span className="permission-origin">{permissionPrompt.origin}</span>
+            </div>
+            <label className="permission-remember">
+              <input
+                type="checkbox"
+                checked={permissionRemember}
+                onChange={(e) => setPermissionRemember(e.target.checked)}
+              />
+              <span>{t('记住此站选择', 'Remember for this site')}</span>
+            </label>
+            <div className="permission-actions">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  const current = permissionPrompt;
+                  setPermissionPrompt(null);
+                  if (current) {
+                    void api
+                      .respondPermission(current.id, false, permissionRemember)
+                      .catch(() => {});
+                  }
+                }}
+              >
+                {t('拒绝', 'Block')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  const current = permissionPrompt;
+                  setPermissionPrompt(null);
+                  if (current) {
+                    void api
+                      .respondPermission(current.id, true, permissionRemember)
+                      .catch(() => {});
+                  }
+                }}
+              >
+                {t('允许', 'Allow')}
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {tabSearchOpen ? (
+          <Modal
+            id="tab-search-modal"
+            title={t('搜索标签页', 'Search Tabs')}
+            subtitle={t(
+              `共 ${tabs.length} 个标签页 (${modLabel}+Shift+A)`,
+              `${tabs.length} open tabs (${modLabel}+Shift+A)`,
+            )}
+            size="md"
+            onClose={() => setTabSearchOpen(false)}
+          >
+            <input
+              className="input"
+              autoFocus
+              placeholder={t('输入标题或网址筛选…', 'Filter by title or URL…')}
+              value={tabSearchQuery}
+              onChange={(e) => setTabSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return;
+                const first = tabs.find((tab) => {
+                  const q = tabSearchQuery.trim().toLowerCase();
+                  if (!q) return true;
+                  return `${tab.title} ${tab.url}`.toLowerCase().includes(q);
+                });
+                if (first) {
+                  void activateTab(first.id);
+                  setTabSearchOpen(false);
+                }
+              }}
+            />
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+                marginTop: 10,
+                maxHeight: 320,
+                overflowY: 'auto',
+              }}
+            >
+              {tabs
+                .filter((tab) => {
+                  const q = tabSearchQuery.trim().toLowerCase();
+                  if (!q) return true;
+                  return `${tab.title} ${tab.url}`.toLowerCase().includes(q);
+                })
+                .map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    className="panel-list-main"
+                    style={{ textAlign: 'left' }}
+                    onClick={() => {
+                      void activateTab(tab.id);
+                      setTabSearchOpen(false);
+                    }}
+                  >
+                    <span className="panel-list-title">{truncate(tab.title || tab.url, 60)}</span>
+                    <span className="panel-list-sub">{truncate(tab.url, 80)}</span>
+                  </button>
+                ))}
             </div>
           </Modal>
         ) : null}

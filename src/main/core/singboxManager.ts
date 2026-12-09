@@ -577,6 +577,9 @@ export class SingboxManager {
   private logTailTimer?: NodeJS.Timeout;
   private logTailOffset = 0;
   private shuttingDown = false;
+  /** Serialized lifecycle queues (see `enqueue`). */
+  private tunQueue: Promise<unknown> = Promise.resolve();
+  private browserQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: SingboxManagerOptions = {}) {
     this.onLogCallback = options.onLog;
@@ -694,7 +697,7 @@ export class SingboxManager {
     fs.mkdirSync(this.userDataDir, { recursive: true });
 
     // Drop artifacts from a previous (possibly crashed) session.
-    for (const stale of [this.statusFile, this.sessionFile]) {
+    for (const stale of [this.statusFile, this.sessionFile, this.tunConfigPath, this.browserConfigPath]) {
       try {
         fs.rmSync(stale, { force: true });
       } catch {
@@ -747,7 +750,7 @@ export class SingboxManager {
       this.appendLog('app', 'warn', `关闭浏览器内核时出错: ${errorMessage(error)}`);
     }
     this.stopLogTail();
-    for (const stale of [this.statusFile, this.sessionFile]) {
+    for (const stale of [this.statusFile, this.sessionFile, this.tunConfigPath, this.browserConfigPath]) {
       try {
         fs.rmSync(stale, { force: true });
       } catch {
@@ -756,13 +759,88 @@ export class SingboxManager {
     }
   }
 
+  /** Deletes a config file that may contain plaintext proxy credentials. */
+  private removeSecretConfig(filePath: string): void {
+    try {
+      if (fs.existsSync(filePath)) fs.rmSync(filePath, { force: true });
+    } catch {
+      // best effort: the file is 0o600 even when deletion fails
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Browser core (per-node mixed inbounds)
   // ---------------------------------------------------------------------------
 
   async startBrowserCore(nodes: ProxyNode[]): Promise<void> {
+    return this.enqueue('browser', () => this.startBrowserCoreUnlocked(nodes));
+  }
+
+  async stopBrowserCore(): Promise<void> {
+    return this.enqueue('browser', () => this.stopBrowserCoreUnlocked());
+  }
+
+  /**
+   * Serializes core lifecycle operations. Rapid UI toggles, tray actions and
+   * config reloads used to race each other (two `sing-box` processes fighting for
+   * the same TUN adapter / inbound ports); every public start/stop/reload now
+   * runs through a single per-core promise chain.
+   */
+  private enqueue<T>(kind: 'browser' | 'tun', task: () => Promise<T>): Promise<T> {
+    const previous = kind === 'tun' ? this.tunQueue : this.browserQueue;
+    const run = previous.then(task, task);
+    const settled = run.catch(() => undefined);
+    if (kind === 'tun') this.tunQueue = settled;
+    else this.browserQueue = settled;
+    return run;
+  }
+
+  /** Pre-flight: verify every per-node inbound port can actually be bound. */
+  async ensureBindableNodePorts(nodes: ProxyNode[]): Promise<{ nodes: ProxyNode[]; changed: number }> {
+    const input = Array.isArray(nodes) ? nodes : [];
+    const out: ProxyNode[] = [];
+    const used = new Set<number>();
+    let changed = 0;
+
+    for (const node of input) {
+      const port = Number(node.localPort);
+      const valid = Number.isInteger(port) && port >= 1024 && port <= 65535;
+      const free = valid && !used.has(port) && (await canBindLoopbackPort(port));
+      if (free) {
+        used.add(port);
+        out.push(node);
+        continue;
+      }
+      let replacement = 0;
+      try {
+        replacement = await this.findFreeLoopbackPort();
+      } catch {
+        replacement = 0;
+      }
+      if (replacement > 0 && !used.has(replacement)) {
+        used.add(replacement);
+        out.push({ ...node, localPort: replacement });
+        changed += 1;
+      } else {
+        out.push(node);
+      }
+    }
+
+    if (changed > 0) {
+      this.appendLog(
+        'browser-core',
+        'warn',
+        `检测到 ${changed} 个本地端口被占用，已自动重新分配节点端口（避免内核绑定失败）`
+      );
+    }
+    return { nodes: out, changed };
+  }
+
+  private async startBrowserCoreUnlocked(nodes: ProxyNode[]): Promise<void> {
     this.ensureSingbox();
-    await this.stopBrowserCore();
+    // Must use the unlocked variant: calling the public (queued) `stopBrowserCore`
+    // from inside the browser queue deadlocks forever.
+    await this.stopBrowserCoreUnlocked();
 
     const rawNodes = Array.isArray(nodes) ? nodes : [];
     const candidateNodes: ProxyNode[] = [];
@@ -868,15 +946,19 @@ export class SingboxManager {
       }
       this.browserClashApi = null;
       this.status.browserCoreRunning = false;
+      this.removeSecretConfig(this.browserConfigPath);
       this.emitStatus();
       throw new Error(`浏览器内核未能就绪: ${detail}`);
     }
 
     this.appendLog('browser-core', 'info', `浏览器内核已启动，共 ${ports.length} 个本地代理端口`);
+    // The config holds plaintext node credentials; sing-box has parsed it by now,
+    // so drop the file instead of leaving secrets on disk for the whole session.
+    this.removeSecretConfig(this.browserConfigPath);
     this.emitStatus();
   }
 
-  async stopBrowserCore(): Promise<void> {
+  private async stopBrowserCoreUnlocked(): Promise<void> {
     const child = this.browserChild;
     this.browserChild = undefined;
     this.browserClashApi = null;
@@ -885,6 +967,7 @@ export class SingboxManager {
       await terminateChild(child);
       this.appendLog('browser-core', 'info', '浏览器内核已停止');
     }
+    this.removeSecretConfig(this.browserConfigPath);
     this.emitStatus();
   }
 
@@ -934,8 +1017,34 @@ export class SingboxManager {
     tunSettings: TunSettings,
     options?: { adoptCandidatePorts?: number[] }
   ): Promise<CoreStatus> {
+    return this.enqueue('tun', () =>
+      this.startTunUnlocked(nodes, rules, tunSettings, options)
+    );
+  }
+
+  async stopTun(): Promise<CoreStatus> {
+    return this.enqueue('tun', () => this.stopTunUnlocked());
+  }
+
+  async reloadTun(
+    nodes: ProxyNode[],
+    rules: AppRouteRule[],
+    tunSettings: TunSettings,
+    options?: { adoptCandidatePorts?: number[] }
+  ): Promise<CoreStatus> {
+    return this.enqueue('tun', () =>
+      this.reloadTunUnlocked(nodes, rules, tunSettings, options)
+    );
+  }
+
+  private async startTunUnlocked(
+    nodes: ProxyNode[],
+    rules: AppRouteRule[],
+    tunSettings: TunSettings,
+    options?: { adoptCandidatePorts?: number[] }
+  ): Promise<CoreStatus> {
     this.ensureSingbox();
-    await this.stopTun();
+    await this.stopTunUnlocked();
 
     if (process.platform === 'darwin') {
       this.macDirectDnsServer = await this.detectMacUpstreamDns();
@@ -971,6 +1080,11 @@ export class SingboxManager {
       this.tunClashApi = null;
       this.adoptedProxyPorts = [];
       this.status.adoptedProxyPorts = [];
+      await this.restoreWindowsForwarding();
+      this.status.tunRunning = false;
+      this.status.tunElevated = false;
+      this.removeSecretConfig(this.tunConfigPath);
+      this.emitStatus();
       throw error;
     }
 
@@ -990,6 +1104,11 @@ export class SingboxManager {
       this.tunClashApi = null;
       this.adoptedProxyPorts = [];
       this.status.adoptedProxyPorts = [];
+      await this.restoreWindowsForwarding();
+      this.status.tunRunning = false;
+      this.status.tunElevated = false;
+      this.removeSecretConfig(this.tunConfigPath);
+      this.emitStatus();
       throw error;
     }
 
@@ -1005,7 +1124,7 @@ export class SingboxManager {
     return this.getStatus();
   }
 
-  async reloadTun(
+  private async reloadTunUnlocked(
     nodes: ProxyNode[],
     rules: AppRouteRule[],
     tunSettings: TunSettings,
@@ -1060,11 +1179,11 @@ export class SingboxManager {
 
     // Direct mode: sing-box has no hot reload, restart the child process.
     const savedCandidates = [...adoptPorts];
-    await this.stopTun();
-    return this.startTun(nodes, rules, tunSettings, { adoptCandidatePorts: savedCandidates });
+    await this.stopTunUnlocked();
+    return this.startTunUnlocked(nodes, rules, tunSettings, { adoptCandidatePorts: savedCandidates });
   }
 
-  async stopTun(): Promise<CoreStatus> {
+  private async stopTunUnlocked(): Promise<CoreStatus> {
     const mode = this.tunMode;
     this.tunMode = 'none';
     this.tunClashApi = null;
@@ -1098,7 +1217,7 @@ export class SingboxManager {
     this.status.tunRunning = false;
     this.status.tunElevated = false;
 
-    for (const stale of [this.statusFile, this.sessionFile]) {
+    for (const stale of [this.statusFile, this.sessionFile, this.tunConfigPath]) {
       try {
         fs.rmSync(stale, { force: true });
       } catch {
@@ -1153,7 +1272,14 @@ export class SingboxManager {
 
   private async startDirectTun(): Promise<void> {
     await this.suspendWindowsForwarding();
-    const child = this.spawnCore(['run', '-c', this.tunConfigPath], 'tun-core');
+    let child: ChildProcess;
+    try {
+      child = this.spawnCore(['run', '-c', this.tunConfigPath], 'tun-core');
+    } catch (error) {
+      // Never leave the host's IP forwarding disabled when TUN fails to start.
+      await this.restoreWindowsForwarding();
+      throw error;
+    }
     this.directTunChild = child;
     this.tunMode = 'direct';
     this.status.tunRunning = true;

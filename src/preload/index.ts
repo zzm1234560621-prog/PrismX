@@ -7,12 +7,15 @@ import type {
   AppStateSnapshot,
   AppUpdateStatus,
   BatchTestProgress,
+  BrowserProfile,
   BrowserSettings,
   BrowserTabState,
   DownloadItem,
   ElectronAPI,
   FindResultPayload,
   LogEntry,
+  PermissionRequestPayload,
+  ProxyAsset,
   ShortcutAction,
   SubscriptionRefreshNotice,
   TunSettings,
@@ -71,6 +74,58 @@ const api: ElectronAPI = {
   closeTab: (tabId: string) => ipcRenderer.invoke('tabs:close', tabId),
   reopenClosedTab: () => ipcRenderer.invoke('tabs:reopenClosed'),
   activateTab: (tabId: string) => ipcRenderer.invoke('tabs:activate', tabId),
+  setTabMuted: (tabId: string, muted: boolean) => ipcRenderer.invoke('tabs:setMuted', tabId, muted),
+  removeHistoryEntry: (idOrUrl: string) => ipcRenderer.invoke('history:remove', idOrUrl),
+  importBookmarks: () => ipcRenderer.invoke('bookmarks:import'),
+  exportBookmarks: () => ipcRenderer.invoke('bookmarks:export'),
+  respondPermission: (id: string, allow: boolean, remember?: boolean) =>
+    ipcRenderer.invoke('permissions:respond', id, allow, remember),
+  fingerprintReport: (tabId: string) => ipcRenderer.invoke('tabs:fingerprintReport', tabId),
+
+  // Environments (profiles)
+  createProfile: (input: {
+    name: string;
+    nodeId?: string;
+    group?: string;
+    note?: string;
+    fingerprintProtection?: boolean;
+  }) => ipcRenderer.invoke('profiles:create', input),
+  updateProfile: (profile: BrowserProfile) => ipcRenderer.invoke('profiles:update', profile),
+  deleteProfile: (profileId: string) => ipcRenderer.invoke('profiles:delete', profileId),
+  launchProfile: (profileId: string, options?: { url?: string }) =>
+    ipcRenderer.invoke('profiles:launch', profileId, options),
+  exportProfileCookies: (profileId: string) => ipcRenderer.invoke('profiles:exportCookies', profileId),
+  importProfileCookies: (profileId: string) => ipcRenderer.invoke('profiles:importCookies', profileId),
+  exportProfiles: () => ipcRenderer.invoke('profiles:export'),
+  importProfiles: (mode?: 'merge' | 'replace') => ipcRenderer.invoke('profiles:import', mode),
+
+  // Proxy assets
+  importAssets: (input: {
+    text: string;
+    defaultProtocol?: 'socks' | 'http';
+    namePrefix?: string;
+    region?: string;
+    stickyMinutes?: number;
+    sessionTemplate?: string;
+    maxConcurrency?: number;
+    extractUrl?: string;
+  }) => ipcRenderer.invoke('assets:import', input),
+  updateAsset: (asset: ProxyAsset) => ipcRenderer.invoke('assets:update', asset),
+  deleteAsset: (assetId: string) => ipcRenderer.invoke('assets:delete', assetId),
+  testAsset: (assetId: string) => ipcRenderer.invoke('assets:test', assetId),
+  testAllAssets: () => ipcRenderer.invoke('assets:testAll'),
+  rotateAsset: (assetId: string) => ipcRenderer.invoke('assets:rotate', assetId),
+  exportAssets: () => ipcRenderer.invoke('assets:export'),
+  clearAssetAudit: () => ipcRenderer.invoke('assetAudit:clear'),
+  launchProfilesBatch: (profileIds: string[]) =>
+    ipcRenderer.invoke('profiles:launchBatch', profileIds),
+  createProfilesBatch: (input: {
+    count: number;
+    namePrefix: string;
+    nodeId?: string;
+    fingerprintProtection?: boolean;
+    group?: string;
+  }) => ipcRenderer.invoke('profiles:createBatch', input),
   navigateTab: (tabId: string, urlOrQuery: string) => ipcRenderer.invoke('tabs:navigate', tabId, urlOrQuery),
   goBack: (tabId: string) => ipcRenderer.invoke('tabs:goBack', tabId),
   goForward: (tabId: string) => ipcRenderer.invoke('tabs:goForward', tabId),
@@ -206,6 +261,8 @@ const api: ElectronAPI = {
   onWindowFullscreen: (cb: (fullscreen: boolean) => void) => subscribe('events:windowFullscreen', cb),
   onDownloadsUpdated: (cb: (items: DownloadItem[]) => void) => subscribe('events:downloadsUpdated', cb),
   onFindResult: (cb: (result: FindResultPayload) => void) => subscribe('events:findResult', cb),
+  onPermissionRequest: (cb: (payload: PermissionRequestPayload) => void) =>
+    subscribe('events:permissionRequest', cb),
   onAgentLogAppended: (cb: (entry: AgentActionLogEntry) => void) =>
     subscribe('events:agentLogAppended', cb),
   onTabDropHighlight: (cb: (highlighted: boolean) => void) =>

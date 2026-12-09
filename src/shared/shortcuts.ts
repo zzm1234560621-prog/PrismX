@@ -7,6 +7,7 @@ export type ShortcutAction =
   | 'new-incognito-tab'
   | 'detach-tab'
   | 'focus-address'
+  | 'tab-search'
   | 'reload'
   | 'hard-reload'
   | 'go-back'
@@ -174,6 +175,7 @@ export function matchShortcutInput(
       else if (code === 'Digit9' || k === '9') matched = 'select-last-tab';
     } else {
       if (matchKeyOrCode(input, 'KeyT', ['t'])) matched = 'reopen-closed-tab';
+      else if (matchKeyOrCode(input, 'KeyA', ['a'])) matched = 'tab-search';
       else if (matchKeyOrCode(input, 'KeyW', ['w'])) matched = 'close-window';
       else if (matchKeyOrCode(input, 'KeyN', ['n'])) matched = 'new-incognito-tab';
       else if (matchKeyOrCode(input, 'KeyR', ['r'])) matched = 'hard-reload';
@@ -205,6 +207,7 @@ const MAC_LABELS: Record<ShortcutAction, string> = {
   'new-incognito-tab': '⇧⌘N',
   'detach-tab': '⇧⌘M',
   'focus-address': '⌘L',
+  'tab-search': '⇧⌘A',
   reload: '⌘R',
   'hard-reload': '⇧⌘R',
   'go-back': '⌘[',
@@ -247,6 +250,7 @@ const WIN_LINUX_LABELS: Record<ShortcutAction, string> = {
   'new-incognito-tab': 'Ctrl+Shift+N',
   'detach-tab': 'Ctrl+Shift+M',
   'focus-address': 'Ctrl+L',
+  'tab-search': 'Ctrl+Shift+A',
   reload: 'Ctrl+R',
   'hard-reload': 'Ctrl+Shift+R',
   'go-back': 'Alt+←',

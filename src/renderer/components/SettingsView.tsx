@@ -462,6 +462,50 @@ export default function SettingsView({
                 )}
               </p>
             </div>
+
+            <div style={{ marginTop: 12 }}>
+              <label className="drawer-toggle" style={{ display: 'block', marginBottom: 6 }}>
+                <span>{t('启动时', 'On startup')}</span>
+              </label>
+              <select
+                className="input"
+                value={browserSettings?.startupBehavior ?? 'restore'}
+                onChange={(e) => {
+                  const value = e.target.value === 'new-tab' ? 'new-tab' : 'restore';
+                  void api.updateBrowserSettings({ startupBehavior: value }).then(onRefresh);
+                }}
+              >
+                <option value="restore">
+                  {t('恢复上次会话（含崩溃恢复）', 'Restore previous session (crash recovery)')}
+                </option>
+                <option value="new-tab">{t('打开新标签页（空白启动）', 'Open a blank new tab')}</option>
+              </select>
+              <p className="card-sub" style={{ marginTop: 4 }}>
+                {t(
+                  '恢复会话时会按原出口节点、Cookie 分区与缩放重新打开上次的标签页。',
+                  'Restoring reopens the previous tabs with their original exit node, cookie partition and zoom.',
+                )}
+              </p>
+            </div>
+
+            <div style={{ marginTop: 12 }}>
+              <label className="drawer-toggle" style={{ display: 'block', marginBottom: 6 }}>
+                <span>{t('WebRTC 策略', 'WebRTC policy')}</span>
+              </label>
+              <select
+                className="input"
+                value={browserSettings?.webrtcMode ?? 'proxy-only'}
+                onChange={(e) => {
+                  const value = e.target.value === 'real' ? 'real' : 'proxy-only';
+                  void api.updateBrowserSettings({ webrtcMode: value }).then(onRefresh);
+                }}
+              >
+                <option value="proxy-only">
+                  {t('仅代理（禁止非代理 UDP，防真实 IP 泄漏）', 'Proxy only (block non-proxied UDP, prevents IP leaks)')}
+                </option>
+                <option value="real">{t('真实网络（可能暴露本机 IP）', 'Real network (may expose the local IP)')}</option>
+              </select>
+            </div>
           </section>
 
           <section className="card">

@@ -358,28 +358,39 @@ async function scanMacInstalledApps(): Promise<InstalledAppInfo[]> {
   const runningPaths = new Set((await listRunningProcesses()).map((item) => item.path));
   const apps = new Map<string, InstalledAppInfo>();
 
-  for (const root of macApplicationRoots()) {
-    for (const appDir of listMacAppBundles(root)) {
-      const metadata = await readMacBundleMetadata(appDir);
-      if (!metadata) continue;
+  // `plutil` is spawned once per bundle; running them serially makes the first
+  // visit to the routing page noticeably slow on machines with many apps.
+  const bundles = macApplicationRoots().flatMap((root) => listMacAppBundles(root));
+  const concurrency = 8;
+  let cursor = 0;
 
-      const execPath = path.join(
-        appDir,
-        'Contents',
-        'MacOS',
-        metadata.bundleExecutable,
-      );
-      if (!isFile(execPath) || apps.has(execPath)) continue;
+  const probeOne = async (appDir: string): Promise<void> => {
+    const metadata = await readMacBundleMetadata(appDir);
+    if (!metadata) return;
+    const execPath = path.join(appDir, 'Contents', 'MacOS', metadata.bundleExecutable);
+    if (!isFile(execPath) || apps.has(execPath)) return;
+    apps.set(execPath, {
+      label: metadata.label,
+      name: metadata.bundleExecutable,
+      path: execPath,
+      running: runningPaths.has(execPath),
+      isSystem: isMacSystemAppBundle(appDir),
+    });
+  };
 
-      apps.set(execPath, {
-        label: metadata.label,
-        name: metadata.bundleExecutable,
-        path: execPath,
-        running: runningPaths.has(execPath),
-        isSystem: isMacSystemAppBundle(appDir),
-      });
-    }
-  }
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, Math.max(1, bundles.length)) }, async () => {
+      while (cursor < bundles.length) {
+        const appDir = bundles[cursor];
+        cursor += 1;
+        try {
+          await probeOne(appDir);
+        } catch {
+          // A single unreadable bundle must not abort the scan.
+        }
+      }
+    }),
+  );
 
   return sortInstalledApps([...apps.values()]);
 }
@@ -543,44 +554,77 @@ export function parseLinuxDesktopEntry(
   };
 }
 
-/** Drops XDG field codes and returns the command/binary token of `Exec=`. */
+/** Drops XDG field codes and unwraps `env` / `sh -c` launcher indirection. */
 function extractExecCommand(execValue: string): string {
   const text = typeof execValue === 'string' ? execValue.trim() : '';
   if (!text) return '';
 
   const stripped = text.replace(/%[a-zA-Z%]/g, ' ').replace(/\s+/g, ' ').trim();
-  return firstShellToken(stripped);
+  let tokens = splitShellTokens(stripped);
+  if (tokens.length === 0) return '';
+
+  // `Exec=env BAMF_DESKTOP_FILE_HINT=... /usr/bin/app %U`
+  for (let guard = 0; guard < 4; guard += 1) {
+    const head = (tokens[0] || '').toLowerCase();
+    if (head === 'env' || head.endsWith('/env')) {
+      tokens = tokens.slice(1).filter((token, index) => {
+        if (index === 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) return false;
+        return true;
+      });
+      // Drop the remaining VAR=value assignments at the front.
+      while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) {
+        tokens = tokens.slice(1);
+      }
+      continue;
+    }
+    if ((head === 'sh' || head.endsWith('/sh') || head.endsWith('/bash') || head === 'bash') && tokens[1] === '-c') {
+      // `Exec=sh -c "/opt/app --flag %U"` — parse the command string inside.
+      const inner = tokens.slice(2).join(' ');
+      tokens = splitShellTokens(inner);
+      continue;
+    }
+    break;
+  }
+
+  return tokens[0] ?? '';
 }
 
-/** Reads the first whitespace-delimited token, honouring single/double quotes. */
-function firstShellToken(input: string): string {
+/**
+ * Splits a shell-ish command line into tokens, honouring single/double quotes.
+ * XDG `Exec=` values are not a full shell, but quoting rules (and the occasional
+ * `sh -c "..."` wrapper) are common enough to need this.
+ */
+function splitShellTokens(input: string): string[] {
+  const tokens: string[] = [];
   let token = '';
   let quote: '"' | "'" | null = null;
 
   for (const char of input) {
     if (quote) {
-      if (char === quote) {
-        quote = null;
-      } else {
-        token += char;
-      }
+      if (char === quote) quote = null;
+      else token += char;
       continue;
     }
-
     if (char === '"' || char === "'") {
       quote = char;
       continue;
     }
-
     if (/\s/.test(char)) {
-      if (token) break;
+      if (token) {
+        tokens.push(token);
+        token = '';
+      }
       continue;
     }
-
     token += char;
   }
+  if (token) tokens.push(token);
+  return tokens;
+}
 
-  return token;
+/** Reads the first whitespace-delimited token, honouring single/double quotes. */
+function firstShellToken(input: string): string {
+  return splitShellTokens(input)[0] ?? '';
 }
 
 /**

@@ -88,6 +88,15 @@ export function parseSha256Sums(content: string): Map<string, string> {
 
 /**
  * Selects the matching installer/archive asset from a GitHub Release for the current OS & arch.
+ *
+ * Architecture is matched strictly. A release that only publishes `darwin-arm64` must never
+ * be offered to an Intel Mac (and `linux-arm64` must never fall back to the x64 tarball):
+ * installing a foreign-arch build leaves the user with an app that no longer launches and no
+ * way back from inside the app. `null` means "no asset for this machine" — the caller then
+ * reports it instead of downloading something unrunnable.
+ *
+ * Universal macOS binaries are the one legitimate cross-arch match because they contain slices
+ * for both architectures.
  */
 export function selectReleaseAsset(
   assets: ReleaseAssetInfo[],
@@ -130,20 +139,25 @@ export function selectReleaseAsset(
   }
 
   if (opts.platform === 'darwin') {
-    const preferredArch = arch === 'x64' ? 'x64' : 'arm64';
+    const archTokens = arch === 'x64' ? ['x64', 'amd64'] : arch === 'arm64' ? ['arm64', 'aarch64'] : [arch];
+    const matchesArch = (n: string): boolean =>
+      n.includes('darwin-universal') || archTokens.some((tok) => n.includes(`darwin-${tok}`));
     return (
-      findMatch((n) => n.includes(`darwin-${preferredArch}`) && n.endsWith('.dmg')) ??
-      findMatch((n) => n.includes('darwin') && n.endsWith('.dmg')) ??
-      findMatch((n) => n.includes(`darwin-${preferredArch}`) && n.endsWith('.zip')) ??
-      findMatch((n) => n.includes('darwin') && n.endsWith('.zip'))
+      findMatch((n) => matchesArch(n) && n.endsWith('.dmg')) ??
+      findMatch((n) => matchesArch(n) && n.endsWith('.zip')) ??
+      null
     );
   }
 
   if (opts.platform === 'linux') {
-    const preferredArch = arch === 'arm64' ? 'arm64' : 'x64';
+    const archTokens = arch === 'arm64' ? ['arm64', 'aarch64'] : ['x64', 'amd64'];
     return (
-      findMatch((n) => n.includes(`linux-${preferredArch}`) && n.endsWith('.tar.gz')) ??
-      findMatch((n) => n.includes('linux') && n.endsWith('.tar.gz'))
+      findMatch(
+        (n) =>
+          n.includes('linux-') &&
+          archTokens.some((tok) => n.includes(`linux-${tok}`)) &&
+          n.endsWith('.tar.gz'),
+      ) ?? null
     );
   }
 
@@ -513,6 +527,32 @@ export class AppUpdater {
             downloadedPath: undefined,
             checkedAt,
             error: undefined,
+            viaProxy,
+          });
+        }
+
+        // A newer release exists but ships nothing this machine can run (e.g. an Intel Mac
+        // against an arm64-only release). Report it instead of installing a broken build.
+        if (!matched) {
+          this.selectedAsset = null;
+          this.checksumAsset = null;
+          const archLabel = `${this.opts.platform}-${this.opts.arch || 'unknown'}`;
+          const message = `v${latestVersion} 未提供 ${archLabel} 架构的安装包，已跳过本次更新（不会跨架构安装）`;
+          this.opts.onLog?.('warn', message);
+          return this.setStatus({
+            stage: 'error',
+            latestVersion,
+            releaseUrl: payload.html_url,
+            releaseNotes: typeof payload.body === 'string' ? payload.body : undefined,
+            publishedAt: payload.published_at,
+            assetName: undefined,
+            assetSize: undefined,
+            downloadedBytes: undefined,
+            totalBytes: undefined,
+            speedBps: undefined,
+            downloadedPath: undefined,
+            checkedAt,
+            error: message,
             viaProxy,
           });
         }

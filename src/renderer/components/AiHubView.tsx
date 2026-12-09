@@ -195,6 +195,7 @@ export default function AiHubView({
             command: mcpInfo.nodePath,
             args: [mcpInfo.serverScriptPath],
             env: {
+              ...(mcpInfo.env ?? {}),
               PRISMX_API_URL: mcpInfo.apiUrl,
               ...(mcpInfo.requireAuth && mcpInfo.authToken
                 ? { PRISMX_API_TOKEN: mcpInfo.authToken }
@@ -733,7 +734,7 @@ export default function AiHubView({
                 <pre className="ai-code-block" style={{ maxHeight: 280 }}>{`# 1. MCP Server (推荐：支持 browser_snapshot / browser_run_skill 多 IP 并发)
 command: ${mcpInfo.nodePath}
 args: ["${mcpInfo.serverScriptPath}"]
-env: { "PRISMX_API_URL": "${mcpInfo.apiUrl}" }
+env: { "ELECTRON_RUN_AS_NODE": "1", "PRISMX_API_URL": "${mcpInfo.apiUrl}" }
 
 # 2. Playwright / Puppeteer 标准 CDP
 const browser = await chromium.connectOverCDP("${mcpInfo.cdpUrl}");

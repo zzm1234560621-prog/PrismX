@@ -22,9 +22,21 @@ import {
 } from 'electron';
 
 import { parseAndMergeAppRules, serializeAppRules } from '../shared/appRulesCodec';
+import { parseBookmarksHtml, serializeBookmarksHtml } from '../shared/bookmarkHtml';
 import { extractCountryCode, resolveTargetNode } from '../shared/countryGroups';
 import { sanitizeChromeUserAgent } from '../shared/fingerprintProfile';
 import { matchShortcutInput, type ShortcutAction } from '../shared/shortcuts';
+import {
+  assetRuntimeNodeId,
+  buildExtractedAssetPatch,
+  canRotateAsset,
+  isAssetUsable,
+  makeAssetSessionId,
+  parseAssetImport,
+  selectAssetsDueForRotation,
+  shouldExpireAsset,
+  shouldRotateAfterFailures,
+} from '../shared/proxyAsset';
 import type {
   AgentActionLogEntry,
   AgentPageSnapshot,
@@ -35,8 +47,11 @@ import type {
   AppRouteRule,
   AppStateSnapshot,
   AppUpdateStatus,
+  AssetAuditAction,
+  AssetAuditEntry,
   BatchTestProgress,
   BookmarkItem,
+  BrowserProfile,
   BrowserSettings,
   ConnectedAgentInfo,
   DownloadItem,
@@ -44,7 +59,13 @@ import type {
   InstalledExtension,
   LogEntry,
   McpServerInfo,
+  PermissionRequestPayload,
+  ProfileCookieRecord,
+  ProfileCookieTransferResult,
+  ProxyAsset,
   ProxyNode,
+  SessionSnapshot,
+  SessionTabRecord,
   SkillRunResult,
   SkillRunTargetResult,
   Subscription,
@@ -91,6 +112,8 @@ import {
 } from './core/systemProxy';
 import { parseProxyInput } from './parsers/proxyParser';
 import { createDefaultAiSettings, StateStore } from './storage/store';
+import { collectKeepPartitions, planPartitionGc } from './storage/partitionGc';
+import { buildAssetNodes, isAssetNodeId, stripAssetNodes } from './core/assetNodes';
 import { applyAutoLaunchSetting, isLaunchedMinimized } from './system/autoLaunch';
 import { AppUpdater } from './system/appUpdater';
 import {
@@ -270,6 +293,8 @@ let downloadsList: DownloadItem[] = [];
 let appUpdater: AppUpdater | null = null;
 let updateStartupTimer: NodeJS.Timeout | null = null;
 let updatePeriodicTimer: NodeJS.Timeout | null = null;
+/** Boot-time browser-core startup, awaited before restoring tabs. */
+let bootCoreTask: Promise<void> | null = null;
 
 function getWindowContext(event: Electron.IpcMainInvokeEvent): WindowContext | undefined {
   return windows.get(event.sender.id);
@@ -317,6 +342,8 @@ function buildSnapshot(): AppStateSnapshot {
   const persisted = store.getSnapshot();
   return {
     ...persisted,
+    // Routing layer sees subscription nodes *and* materialized proxy assets.
+    nodes: getRuntimeNodes(),
     connectedAgents: buildConnectedAgents(),
     agentStatus: agentServer ? agentServer.getStatus() : buildDefaultAgentStatus(),
     coreStatus: singbox.getStatus(),
@@ -596,9 +623,9 @@ async function runSkillAcrossTargets(
   const ctx = getPreferredWindowContext();
   if (!ctx) throw new Error('没有可用的浏览器窗口');
 
-  const nodes = store.getNodes();
+  const nodes = getRuntimeNodes();
   if (nodes.length > 0 && !singbox.getStatus().browserCoreRunning) {
-    await singbox.startBrowserCore(nodes).catch(() => {});
+    await startBrowserCoreSafely().catch(() => {});
   }
 
   const results: SkillRunTargetResult[] = await Promise.all(
@@ -726,6 +753,16 @@ async function runSkillAcrossTargets(
   );
 
   const durationMs = Date.now() - startedAt;
+  // Skill runs open one background tab per target; close them so repeated runs do
+  // not pile up tabs (and, with them, fresh on-disk partitions).
+  for (const result of results) {
+    if (!result.tabId) continue;
+    try {
+      ctx.tabManager.closeTab(result.tabId);
+    } catch {
+      // tab may already be gone
+    }
+  }
   const totalSaved = results.reduce((acc, r) => acc + r.tokensSaved, 0);
   const totalUsed = results.reduce((acc, r) => acc + r.tokensUsed, 0);
   const okCount = results.filter((r) => r.ok).length;
@@ -830,6 +867,7 @@ function buildAgentHostAdapter(): AgentHostAdapter {
     createTab: async (opts) => {
       const ctx = getPreferredWindowContext(opts?.windowId);
       if (!ctx) throw new Error('没有可用的浏览器窗口');
+      assertAssetConcurrency(opts?.nodeId);
       const created = await ctx.tabManager.createTab({
         url: opts?.url,
         nodeId: opts?.nodeId,
@@ -994,16 +1032,16 @@ function buildAgentHostAdapter(): AgentHostAdapter {
       if (isHome) throw new Error('不能在内部新标签页执行脚本，请先导航到网页');
       return await performEval(wc, script);
     },
-    listNodes: () => store.getNodes(),
+    listNodes: () => getRuntimeNodes(),
     testNode: async (nodeId: string) => {
-      const nodes = store.getNodes();
+      const nodes = getRuntimeNodes();
       const target = nodes.find((n) => n.id === nodeId);
       if (!target) return null;
       if (!singbox.getStatus().browserCoreRunning && nodes.length > 0) {
         await singbox.startBrowserCore(nodes);
       }
       const updated = await testProxyNode(target);
-      store.setNodes(store.getNodes().map((n) => (n.id === nodeId ? updated : n)));
+      store.setNodes(store.getNodes().map((n) => (n.id === nodeId ? { ...n, ...updated } : n)));
       for (const ctx of windows.values()) {
         await ctx.tabManager.refreshProxiesForNodes();
       }
@@ -1079,7 +1117,7 @@ async function lookupNodeExitIpDeduped(nodeId: string): Promise<ProxyNode | null
   if (existingTask) return existingTask;
 
   const task = (async () => {
-    const nodes = store.getNodes();
+    const nodes = getRuntimeNodes();
     const target = nodes.find((n) => n.id === nodeId);
     if (!target) return null;
     if (!singbox.getStatus().browserCoreRunning && nodes.length > 0) {
@@ -1088,8 +1126,13 @@ async function lookupNodeExitIpDeduped(nodeId: string): Promise<ProxyNode | null
     const updated = await lookupNodeExitIp(target, 3500);
     if (updated.exitIp) {
       const prevTimezone = target.exitTimezone;
-      const merged = store.getNodes().map((n) => (n.id === nodeId ? { ...n, ...updated } : n));
-      store.setNodes(merged, true);
+      const asset = findAssetByRuntimeId(nodeId);
+      if (asset) {
+        touchAsset(asset.id, { health: applyNodeHealthToAsset(asset, updated).health });
+      } else {
+        const merged = store.getNodes().map((n) => (n.id === nodeId ? { ...n, ...updated } : n));
+        store.setNodes(merged, true);
+      }
       broadcastState();
       if (updated.exitTimezone && updated.exitTimezone !== prevTimezone) {
         for (const ctx of windows.values()) {
@@ -1110,7 +1153,7 @@ async function lookupNodeExitIpDeduped(nodeId: string): Promise<ProxyNode | null
 
 function ensureTargetExitIpInBackground(targetId: string | undefined): void {
   if (!targetId || targetId === 'direct' || targetId === 'block') return;
-  const resolved = resolveTargetNode(store.getNodes(), targetId);
+  const resolved = resolveTargetNode(getRuntimeNodes(), targetId);
   if (resolved && !resolved.exitIp) {
     void lookupNodeExitIpDeduped(resolved.id).catch(() => {});
   }
@@ -1119,7 +1162,7 @@ function ensureTargetExitIpInBackground(targetId: string | undefined): void {
 function ensureTargetFreshInBackground(targetId: string | undefined | null): void {
   const code = extractCountryCode(targetId);
   if (!code || !healthMonitor) return;
-  const resolved = resolveTargetNode(store.getNodes(), targetId);
+  const resolved = resolveTargetNode(getRuntimeNodes(), targetId);
   const staleMs = 5 * 60 * 1000;
   if (
     !resolved ||
@@ -1139,11 +1182,12 @@ function initHealthMonitor(): void {
   }
 
   healthMonitor = new CountryHealthMonitor({
-    getNodes: () => store.getNodes(),
+    getNodes: () => getRuntimeNodes(),
     mergeNodes: (updatedById) => {
+      updateAssetsFromNodeMap(updatedById);
       const merged = store.getNodes().map((n) => updatedById.get(n.id) ?? n);
       store.setNodes(merged, true);
-      return merged;
+      return getRuntimeNodes();
     },
     getActiveTargets: () => {
       const tabNodeIds: string[] = [];
@@ -1168,7 +1212,7 @@ function initHealthMonitor(): void {
       }
       if (tunTargetChanged && singbox.getStatus().tunRunning) {
         await singbox
-          .reloadTun(store.getNodes(), store.getAppRules(), store.getTunSettings())
+          .reloadTun(getRuntimeNodes(), store.getAppRules(), store.getTunSettings())
           .catch(() => {});
       }
       broadcastState();
@@ -1377,8 +1421,8 @@ function isLikelySubscriptionUrl(line: string): boolean {
 }
 
 async function syncBrowserCoreAndTabs(): Promise<void> {
-  const nodes = store.getNodes();
-  await singbox.startBrowserCore(nodes);
+  const nodes = getRuntimeNodes();
+  await startBrowserCoreSafely();
   for (const ctx of windows.values()) {
     await ctx.tabManager.refreshProxiesForNodes();
   }
@@ -1388,6 +1432,1357 @@ async function syncBrowserCoreAndTabs(): Promise<void> {
   broadcastState();
 }
 
+// ---------------------------------------------------------------------------
+// Session restore, partitions & permissions (post-review feature work)
+// ---------------------------------------------------------------------------
+
+const pendingPermissionPrompts = new Map<string, { payload: PermissionRequestPayload; resolve: (allow: boolean, remember?: boolean) => void }>();
+let sessionPersistTimer: NodeJS.Timeout | null = null;
+
+function firstWindowContext(): WindowContext | undefined {
+  for (const ctx of windows.values()) {
+    if (!ctx.win.isDestroyed()) return ctx;
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Proxy assets: user-owned proxies materialized as extra runtime nodes
+// ---------------------------------------------------------------------------
+
+let runtimeNodesMemo: { signature: string; assetNodes: ProxyNode[] } | null = null;
+
+/**
+ * Nodes visible to the routing layer: subscription nodes plus every *usable*
+ * proxy asset, materialized as `asset_<id>` runtime nodes.
+ */
+function getRuntimeNodes(): ProxyNode[] {
+  if (!store) return [];
+  const storeNodes = store.getNodes();
+  const assets = store.getProxyAssets();
+  if (assets.length === 0) {
+    runtimeNodesMemo = null;
+    return storeNodes;
+  }
+  const signature = `${storeNodes.map((n) => `${n.id}:${n.localPort}`).join(',')}|${assets
+    .map(
+      (a) =>
+        `${a.id}:${a.updatedAt ?? 0}:${a.status}:${a.sessionTemplate ?? ''}:${a.sessionId ?? ''}:${a.localPort ?? 0}:${a.health?.lastCheckedAt ?? 0}`,
+    )
+    .join(',')}`;
+  if (runtimeNodesMemo?.signature === signature) {
+    return [...storeNodes, ...runtimeNodesMemo.assetNodes];
+  }
+
+  const { nodes, portAssignments } = buildAssetNodes(assets, storeNodes);
+  if (portAssignments.length > 0) {
+    const ports = new Map(portAssignments.map((item) => [item.id, item.localPort]));
+    store.setProxyAssets(
+      assets.map((asset) =>
+        ports.has(asset.id) ? { ...asset, localPort: ports.get(asset.id)! } : asset,
+      ),
+      false,
+    );
+    store.schedulePersist(800);
+  }
+  runtimeNodesMemo = { signature, assetNodes: nodes };
+  return [...storeNodes, ...nodes];
+}
+
+/** Looks up an asset by its runtime node id (`asset_<id>`). */
+function findAssetByRuntimeId(nodeId: string | undefined | null): ProxyAsset | undefined {
+  if (!nodeId || !isAssetNodeId(nodeId)) return undefined;
+  const assetId = nodeId.slice('asset_'.length);
+  return store.getProxyAssets().find((asset) => asset.id === assetId);
+}
+
+function invalidateRuntimeNodes(): void {
+  runtimeNodesMemo = null;
+}
+
+/** Counts open tabs (across windows) bound to a given node/asset id. */
+function countTabsForNodeId(nodeId: string): number {
+  let count = 0;
+  for (const ctx of windows.values()) {
+    if (ctx.win.isDestroyed()) continue;
+    for (const tab of ctx.tabManager.getTabsState().tabs) {
+      if (tab.nodeId === nodeId) count += 1;
+    }
+  }
+  return count;
+}
+
+/** Throws when an asset has reached its configured concurrency limit. */
+function assertAssetConcurrency(nodeId: string | undefined): void {
+  const asset = findAssetByRuntimeId(nodeId);
+  if (!asset || !asset.maxConcurrency) return;
+  const used = countTabsForNodeId(nodeId!);
+  if (used >= asset.maxConcurrency) {
+    throw new Error(
+      `代理资产「${asset.name}」已达到并发上限 ${asset.maxConcurrency}（当前 ${used} 个标签页），请先关闭部分标签页或调高上限`,
+    );
+  }
+}
+
+function touchAsset(assetId: string, patch: Partial<ProxyAsset>): ProxyAsset | undefined {
+  const assets = store.getProxyAssets();
+  let updated: ProxyAsset | undefined;
+  const next = assets.map((asset) => {
+    if (asset.id !== assetId) return asset;
+    updated = { ...asset, ...patch, updatedAt: Date.now() };
+    return updated;
+  });
+  if (updated) {
+    store.setProxyAssets(next, true);
+    invalidateRuntimeNodes();
+    broadcastState();
+  }
+  return updated;
+}
+
+/** Folds probe results from a materialized node back into its asset health record. */
+function applyNodeHealthToAsset(asset: ProxyAsset, node: ProxyNode): ProxyAsset {
+  const failed = Boolean(node.testError);
+  const failures = failed ? (asset.health?.consecutiveFailures ?? 0) + 1 : 0;
+  const health = {
+    ...(asset.health ?? {}),
+    ...(typeof node.latencyMs === 'number' ? { latencyMs: node.latencyMs } : {}),
+    ...(node.exitIp ? { exitIp: node.exitIp } : {}),
+    ...(node.exitLocation ? { exitLocation: node.exitLocation } : {}),
+    ...(typeof node.lastTestedAt === 'number' ? { lastCheckedAt: node.lastTestedAt } : {}),
+    ...(failed && node.testError ? { lastError: node.testError } : { lastError: undefined }),
+    consecutiveFailures: failures,
+  } as ProxyAsset['health'];
+  if (health && !failed) delete (health as { lastError?: string }).lastError;
+
+  const nextStatus: ProxyAsset['status'] =
+    failures >= 3 && asset.status === 'active'
+      ? 'dead'
+      : !failed && asset.status === 'dead'
+        ? 'active'
+        : asset.status;
+
+  return {
+    ...asset,
+    ...(health ? { health } : {}),
+    status: nextStatus,
+    updatedAt: Date.now(),
+  };
+}
+
+/** Applies materialized-node results (test-all / health monitor) back onto assets. */
+function updateAssetsFromNodeMap(nodeMap: Map<string, ProxyNode>): void {
+  const assets = store.getProxyAssets();
+  if (assets.length === 0) return;
+  let changed = false;
+  const next = assets.map((asset) => {
+    const node = nodeMap.get(assetRuntimeNodeId(asset.id));
+    if (!node) return asset;
+    changed = true;
+    return applyNodeHealthToAsset(asset, node);
+  });
+  if (changed) {
+    store.setProxyAssets(next, false);
+    invalidateRuntimeNodes();
+  }
+}
+
+/** Appends a proxy-asset audit entry (also broadcasts so the UI updates live). */
+function recordAssetAudit(
+  asset: Pick<ProxyAsset, 'id' | 'name'>,
+  action: AssetAuditAction,
+  extra: {
+    ok?: boolean;
+    profileId?: string;
+    profileName?: string;
+    tabId?: string;
+    detail?: string;
+    /** Skip the state broadcast (batch callers broadcast once themselves). */
+    silent?: boolean;
+  } = {},
+): void {
+  try {
+    store.appendAssetAudit({
+      at: Date.now(),
+      assetId: asset.id,
+      assetName: asset.name,
+      action,
+      ok: extra.ok !== false,
+      ...(extra.profileId ? { profileId: extra.profileId } : {}),
+      ...(extra.profileName ? { profileName: extra.profileName } : {}),
+      ...(extra.tabId ? { tabId: extra.tabId } : {}),
+      ...(extra.detail ? { detail: extra.detail.slice(0, 300) } : {}),
+    });
+    if (!extra.silent) broadcastState();
+  } catch {
+    // Audit must never break the operation it describes.
+  }
+}
+
+/**
+ * Rotates one asset (manual / scheduled / failure-driven) and records an audit
+ * entry. Does NOT restart the core — callers batch that via
+ * {@link rotateAssetsAndRestart}.
+ */
+async function rotateAssetInternal(
+  assetId: string,
+  reason: 'manual' | 'auto' | 'failure',
+): Promise<ProxyAsset> {
+  const asset = store.getProxyAssets().find((item) => item.id === assetId);
+  if (!asset) throw new Error('未找到该代理资产');
+  const auditAction: AssetAuditAction =
+    reason === 'manual' ? 'rotate' : reason === 'auto' ? 'auto-rotate' : 'failure-rotate';
+
+  try {
+    if (asset.extractUrl) {
+      const payload = await fetchSubscriptionPayload(asset.extractUrl);
+      const parsed = parseAssetImport(payload, { defaultProtocol: 'socks' });
+      const fresh = parsed.assets[0];
+      if (!fresh) {
+        throw new Error(`提取链接未返回可用代理：${parsed.errors[0] ?? '格式无法识别'}`);
+      }
+      const updated = touchAsset(asset.id, {
+        // Credentials are replaced wholesale: an extract URL may switch the same asset
+        // between credential auth and IP-whitelist mode, and stale user:pass would then
+        // be sent to a proxy that no longer accepts it.
+        ...buildExtractedAssetPatch(fresh),
+        sessionSeq: (asset.sessionSeq ?? 0) + 1,
+        sessionId: makeAssetSessionId((asset.sessionSeq ?? 0) + 1),
+        status: 'active',
+        lastRotatedAt: Date.now(),
+      });
+      recordAssetAudit(updated ?? asset, auditAction, {
+        ok: true,
+        detail: `提取链接换新 IP → ${fresh.server}:${fresh.port}`,
+      });
+      appendAppLog('info', `代理资产「${asset.name}」已从提取链接换新 IP (${fresh.server}:${fresh.port})`);
+      return updated ?? asset;
+    }
+
+    if (!asset.sessionTemplate) {
+      throw new Error(
+        '该资产没有配置粘性会话模板或供应商提取链接，无法自动换 IP；请先在资产设置里填写',
+      );
+    }
+    const seq = (asset.sessionSeq ?? 0) + 1;
+    const sid = makeAssetSessionId(seq);
+    const updated = touchAsset(asset.id, {
+      sessionId: sid,
+      sessionSeq: seq,
+      lastRotatedAt: Date.now(),
+    });
+    recordAssetAudit(updated ?? asset, auditAction, { ok: true, detail: `粘性会话 → sid=${sid}` });
+    appendAppLog('info', `代理资产「${asset.name}」已切换粘性会话 (sid=${sid})`);
+    return updated ?? asset;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    recordAssetAudit(asset, 'rotate-failed', { ok: false, detail: message });
+    throw error;
+  }
+}
+
+/** Rotates a batch of assets, then restarts the browser core once. */
+async function rotateAssetsAndRestart(
+  assetIds: string[],
+  reason: 'manual' | 'auto' | 'failure',
+): Promise<ProxyAsset[]> {
+  const rotated: ProxyAsset[] = [];
+  for (const assetId of assetIds) {
+    try {
+      rotated.push(await rotateAssetInternal(assetId, reason));
+    } catch {
+      // Individual failures are already audited; keep the batch going.
+    }
+  }
+  if (rotated.length > 0) {
+    invalidateRuntimeNodes();
+    await syncBrowserCoreAndTabs();
+  }
+  return rotated;
+}
+
+let assetRotationTimer: NodeJS.Timeout | null = null;
+let autoRotationInFlight = false;
+
+/**
+ * Marks expired assets so they disappear from the routing layer and raise an
+ * audit entry. Runs at startup and once a minute alongside the rotation sweep.
+ */
+function expireAssets(now = Date.now()): number {
+  const assets = store.getProxyAssets();
+  let changed = 0;
+  const next = assets.map((asset) => {
+    if (!shouldExpireAsset(asset, now)) return asset;
+    changed += 1;
+    recordAssetAudit(asset, 'expire', {
+      silent: true,
+      detail: typeof asset.expiresAt === 'number'
+        ? `到期时间 ${new Date(asset.expiresAt).toISOString().slice(0, 10)}`
+        : undefined,
+    });
+    return { ...asset, status: 'expired' as const, updatedAt: now };
+  });
+  if (changed > 0) {
+    store.setProxyAssets(next, false);
+    invalidateRuntimeNodes();
+    store.schedulePersist(500);
+    broadcastState();
+    appendAppLog('warn', `有 ${changed} 个代理资产已到期，已自动停用（续费后请手动启用）`);
+  }
+  return changed;
+}
+
+/** Failure-driven rotation, throttled by the cooldown in `shouldRotateAfterFailures`. */
+function maybeRotateAfterFailure(asset: ProxyAsset): void {
+  if (!shouldRotateAfterFailures(asset)) return;
+  void rotateAssetsAndRestart([asset.id], 'failure').catch(() => {});
+}
+
+async function runAssetAutoRotation(): Promise<void> {
+  if (autoRotationInFlight || isShuttingDown || !store) return;
+  expireAssets();
+  const due = selectAssetsDueForRotation(store.getProxyAssets());
+  if (due.length === 0) return;
+  autoRotationInFlight = true;
+  try {
+    const rotated = await rotateAssetsAndRestart(
+      due.slice(0, 5).map((asset) => asset.id),
+      'auto',
+    );
+    if (rotated.length > 0) {
+      appendAppLog('info', `已自动轮换 ${rotated.length} 个代理资产的粘性会话`);
+    }
+  } catch (error) {
+    appendAppLog(
+      'warn',
+      `自动轮换代理资产失败: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  } finally {
+    autoRotationInFlight = false;
+  }
+}
+
+function startAssetAutoRotation(): void {
+  stopAssetAutoRotation();
+  assetRotationTimer = setInterval(() => {
+    void runAssetAutoRotation();
+  }, 60_000);
+  assetRotationTimer.unref?.();
+}
+
+function stopAssetAutoRotation(): void {
+  if (assetRotationTimer) {
+    clearInterval(assetRotationTimer);
+    assetRotationTimer = null;
+  }
+}
+
+/** Snapshot of the primary window's tabs, used for restore-on-start / crash recovery. */
+function buildSessionSnapshot(ctx: WindowContext | undefined): SessionSnapshot | null {
+  if (!ctx || ctx.win.isDestroyed()) return null;
+  const state = ctx.tabManager.getTabsState();
+  const records: SessionTabRecord[] = [];
+  let activeIndex = 0;
+  for (const tab of state.tabs) {
+    if (tab.incognito || tab.url === HOME_URL) continue;
+    if (records.length >= 25) break;
+    if (tab.id === state.activeTabId) activeIndex = records.length;
+    records.push({
+      url: tab.url,
+      title: tab.title,
+      nodeId: tab.nodeId,
+      ...(tab.partition ? { partition: tab.partition } : {}),
+      ...(typeof tab.fingerprintProtection === 'boolean'
+        ? { fingerprintProtection: tab.fingerprintProtection }
+        : {}),
+      ...(typeof tab.zoomFactor === 'number' ? { zoomFactor: tab.zoomFactor } : {}),
+      ...(tab.profileId ? { profileId: tab.profileId } : {}),
+    });
+  }
+  if (records.length === 0) return null;
+  return { tabs: records, activeIndex, savedAt: Date.now() };
+}
+
+function persistSessionSnapshot(): void {
+  if (!store) return;
+  const snapshot = buildSessionSnapshot(firstWindowContext());
+  store.setSession(snapshot, 'debounced');
+}
+
+/** Starts the browser core with a free-port pre-flight check. */
+async function startBrowserCoreSafely(): Promise<void> {
+  const prepared = await singbox.ensureBindableNodePorts(getRuntimeNodes());
+  if (prepared.changed > 0) {
+    const byId = new Map(prepared.nodes.map((node) => [node.id, node]));
+    store.setNodes(
+      store.getNodes().map((node) => {
+        const fixed = byId.get(node.id);
+        return fixed && fixed.localPort !== node.localPort
+          ? { ...node, localPort: fixed.localPort }
+          : node;
+      }),
+      false,
+    );
+    store.setProxyAssets(
+      store.getProxyAssets().map((asset) => {
+        const fixed = byId.get(assetRuntimeNodeId(asset.id));
+        return fixed && fixed.localPort !== asset.localPort
+          ? { ...asset, localPort: fixed.localPort, updatedAt: Date.now() }
+          : asset;
+      }),
+      false,
+    );
+    store.schedulePersist(500);
+    invalidateRuntimeNodes();
+  }
+  await singbox.startBrowserCore(prepared.nodes);
+  broadcastState();
+}
+
+function scheduleSessionSnapshot(): void {
+  if (sessionPersistTimer) return;
+  sessionPersistTimer = setTimeout(() => {
+    sessionPersistTimer = null;
+    persistSessionSnapshot();
+  }, 1200);
+  sessionPersistTimer.unref?.();
+}
+
+/** Deletes Chromium partitions no longer referenced by session / history / environments. */
+async function pruneStalePartitions(): Promise<void> {
+  try {
+    const userDataDir = app.getPath('userData');
+    const partitionRoot = path.join(userDataDir, 'Partitions');
+    const session = store.getSession();
+    const keep = collectKeepPartitions({
+      history: store.getHistory(),
+      profiles: store.getProfiles(),
+      sessionPartitions: (session?.tabs ?? []).map((tab) => tab.partition),
+    });
+    const plan = planPartitionGc({ partitionRoot, keep });
+    if (plan.remove.length === 0) return;
+
+    // Deleting thousands of cache files blocks the main process, so yield to the
+    // event loop between batches instead of freezing the UI on startup.
+    let removed = 0;
+    for (let index = 0; index < plan.remove.length; index += 1) {
+      try {
+        fs.rmSync(path.join(partitionRoot, plan.remove[index]), { recursive: true, force: true });
+        removed += 1;
+      } catch {
+        // A partition may be locked by a just-closed tab; it is retried next boot.
+      }
+      if (index % 4 === 3) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    }
+    if (removed > 0) {
+      appendAppLog(
+        'info',
+        `已清理 ${removed} 个未使用的标签页分区，释放约 ${(plan.reclaimBytes / 1024 / 1024).toFixed(1)} MB 磁盘空间`
+      );
+      broadcastState();
+    }
+  } catch (err) {
+    appendAppLog('warn', `清理标签页分区失败: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function resolveProfileForTab(profileId: string | undefined): BrowserProfile | undefined {
+  if (!profileId) return undefined;
+  return store.getProfiles().find((profile) => profile.id === profileId);
+}
+
+function makeProfileId(): string {
+  return `prof_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+function normalizeProfileName(raw: unknown): string {
+  const name = typeof raw === 'string' ? raw.trim() : '';
+  return (name || '新环境').slice(0, 80);
+}
+
+function cookieToRecord(cookie: Electron.Cookie): ProfileCookieRecord {
+  const domain = String(cookie.domain || '').replace(/^\./, '');
+  const protocol = cookie.secure ? 'https' : 'http';
+  const cookiePath = cookie.path || '/';
+  return {
+    url: `${protocol}://${domain}${cookiePath}`,
+    name: cookie.name,
+    value: cookie.value,
+    ...(cookie.domain ? { domain: cookie.domain } : {}),
+    ...(cookie.path ? { path: cookie.path } : {}),
+    ...(cookie.secure ? { secure: true } : {}),
+    ...(cookie.httpOnly ? { httpOnly: true } : {}),
+    ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
+    ...(typeof cookie.expirationDate === 'number'
+      ? { expirationDate: cookie.expirationDate }
+      : {}),
+  };
+}
+
+function isCookieRecord(value: unknown): value is ProfileCookieRecord {
+  if (!value || typeof value !== 'object') return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec['url'] === 'string' &&
+    /^https?:\/\//i.test(rec['url'].trim()) &&
+    typeof rec['name'] === 'string' &&
+    typeof rec['value'] === 'string' &&
+    rec['url'].length < 2048 &&
+    rec['name'].length < 256
+  );
+}
+
+const FINGERPRINT_REPORT_SCRIPT = `(() => {
+  const nav = navigator;
+  const canvas = document.createElement('canvas');
+  let canvasHash = 'unavailable';
+  try {
+    canvas.width = 220; canvas.height = 40;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#f60'; ctx.fillRect(0, 0, 220, 40);
+      ctx.fillStyle = '#069'; ctx.font = '15px Arial';
+      ctx.fillText('PrismX fingerprint probe', 4, 24);
+      const data = ctx.getImageData(0, 0, 220, 40).data;
+      let hash = 0;
+      for (let i = 0; i < data.length; i += 97) hash = (hash * 31 + data[i]) | 0;
+      canvasHash = String(hash);
+    }
+  } catch (err) { canvasHash = 'blocked'; }
+  let webglVendor = '';
+  let webglRenderer = '';
+  try {
+    const gl = document.createElement('canvas').getContext('webgl');
+    if (gl) {
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      webglVendor = ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR);
+      webglRenderer = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+    }
+  } catch (err) {}
+  return {
+    userAgent: nav.userAgent,
+    platform: nav.platform,
+    languages: (nav.languages || []).join(','),
+    hardwareConcurrency: nav.hardwareConcurrency,
+    deviceMemory: nav.deviceMemory === undefined ? null : nav.deviceMemory,
+    webdriver: Boolean(nav.webdriver),
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    webglVendor: String(webglVendor || ''),
+    webglRenderer: String(webglRenderer || ''),
+    screen: screen.width + 'x' + screen.height + '@' + (window.devicePixelRatio || 1),
+    canvasHash,
+    plugins: nav.plugins ? nav.plugins.length : 0,
+    chromeRuntime: Boolean(window.chrome && window.chrome.runtime),
+  };
+})()`;
+
+interface FingerprintReportRaw {
+  userAgent?: string;
+  platform?: string;
+  languages?: string;
+  hardwareConcurrency?: number;
+  deviceMemory?: number | null;
+  webdriver?: boolean;
+  timezone?: string;
+  webglVendor?: string;
+  webglRenderer?: string;
+  screen?: string;
+  canvasHash?: string;
+  plugins?: number;
+  chromeRuntime?: boolean;
+}
+
+function buildFingerprintChecks(raw: FingerprintReportRaw): Array<{
+  label: string;
+  actual: string;
+  expected?: string;
+  ok: boolean;
+}> {
+  const ua = String(raw.userAgent || '');
+  const renderer = String(raw.webglRenderer || '');
+  const languages = String(raw.languages || '');
+  return [
+    {
+      label: 'User-Agent 不含 Electron/Headless',
+      actual: ua,
+      ok: !/electron|headlesschrome|prismx/i.test(ua),
+    },
+    { label: 'navigator.webdriver = false', actual: String(Boolean(raw.webdriver)), ok: !raw.webdriver },
+    { label: '插件列表非空（PDF 插件）', actual: String(raw.plugins ?? 0), ok: (raw.plugins ?? 0) > 0 },
+    {
+      label: 'WebGL 渲染器非软件模拟',
+      actual: `${raw.webglVendor || '?'} / ${renderer || '?'}`,
+      ok: Boolean(renderer) && !/swiftshader|software|angle \(google/i.test(renderer),
+    },
+    { label: '时区已设置（随出口 IP）', actual: String(raw.timezone || ''), ok: Boolean(raw.timezone) },
+    {
+      label: '语言列表与 Accept-Language 一致',
+      actual: languages,
+      ok: languages.split(',').filter(Boolean).length > 0,
+    },
+    {
+      label: '硬件并发数合理 (2-32)',
+      actual: String(raw.hardwareConcurrency ?? ''),
+      ok: Number(raw.hardwareConcurrency) >= 2 && Number(raw.hardwareConcurrency) <= 32,
+    },
+    { label: 'window.chrome.runtime 存在', actual: String(Boolean(raw.chromeRuntime)), ok: Boolean(raw.chromeRuntime) },
+    { label: 'Canvas 指纹可读（噪声已注入）', actual: String(raw.canvasHash || ''), ok: Boolean(raw.canvasHash) && raw.canvasHash !== 'blocked' },
+  ];
+}
+
+function registerExtendedIpcHandlers(): void {
+  // ----- Permissions -------------------------------------------------------
+  ipcMain.handle('permissions:respond', (_event, id: string, allow: boolean, remember?: boolean) => {
+    const pending = pendingPermissionPrompts.get(String(id));
+    if (!pending) return;
+    pendingPermissionPrompts.delete(String(id));
+    pending.resolve(Boolean(allow), Boolean(remember));
+  });
+
+  // ----- Tabs: mute & fingerprint report ----------------------------------
+  ipcMain.handle('tabs:setMuted', (event, tabId: string, muted: boolean) => {
+    const ctx = getWindowContext(event);
+    if (!ctx || typeof tabId !== 'string') return;
+    ctx.tabManager.setTabMuted(tabId, Boolean(muted));
+  });
+
+  ipcMain.handle('tabs:fingerprintReport', async (event, tabId: string) => {
+    const ctx = getWindowContext(event);
+    if (!ctx) throw new Error('Browser window context not found');
+    const { wc } = requireTabWebContents(tabId);
+    const tab = ctx.tabManager.getTab(tabId);
+    const raw = (await wc.executeJavaScript(FINGERPRINT_REPORT_SCRIPT)) as FingerprintReportRaw;
+    const checks = buildFingerprintChecks(raw ?? {});
+    const passed = checks.filter((check) => check.ok).length;
+    const score = Math.round((passed / Math.max(1, checks.length)) * 100);
+    return {
+      url: tab?.url ?? wc.getURL(),
+      checks,
+      score,
+      raw,
+    };
+  });
+
+  // ----- History -----------------------------------------------------------
+  ipcMain.handle('history:remove', (_event, idOrUrl: string) => {
+    if (typeof idOrUrl !== 'string' || !idOrUrl) return;
+    if (store.removeHistoryEntry(idOrUrl)) broadcastState();
+  });
+
+  // ----- Bookmark import / export ------------------------------------------
+  ipcMain.handle('bookmarks:import', async (event) => {
+    const win = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
+    const options: Electron.OpenDialogOptions = {
+      title: '导入书签 (Chrome / Edge / Firefox HTML)',
+      properties: ['openFile'],
+      filters: [
+        { name: '书签 HTML', extensions: ['html', 'htm'] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    };
+    const res = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+    if (res.canceled || res.filePaths.length === 0) return { added: 0, canceled: true };
+    let html = '';
+    try {
+      html = fs.readFileSync(res.filePaths[0], 'utf8');
+    } catch (err) {
+      throw new Error(`读取书签文件失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const parsed = parseBookmarksHtml(html);
+    const existing = store.getBookmarks();
+    const seen = new Set(existing.map((item) => item.url));
+    const added: BookmarkItem[] = [];
+    for (const item of parsed) {
+      if (seen.has(item.url) || added.length >= 2000) continue;
+      seen.add(item.url);
+      added.push({
+        id: `bm_${crypto.randomBytes(5).toString('hex')}`,
+        title: item.title,
+        url: item.url,
+        createdAt: Date.now(),
+      });
+    }
+    if (added.length > 0) {
+      store.setBookmarks([...added, ...existing].slice(0, 5000));
+      broadcastState();
+      appendAppLog('info', `已导入 ${added.length} 个书签`);
+    }
+    return { added: added.length };
+  });
+
+  ipcMain.handle('bookmarks:export', async (event) => {
+    const win = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
+    const bookmarks = store.getBookmarks();
+    if (bookmarks.length === 0) return { count: 0, canceled: true };
+    const options: Electron.SaveDialogOptions = {
+      title: '导出书签',
+      defaultPath: `prismx-bookmarks-${new Date().toISOString().slice(0, 10)}.html`,
+      filters: [{ name: '书签 HTML', extensions: ['html'] }],
+    };
+    const res = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options);
+    if (res.canceled || !res.filePath) return { count: 0, canceled: true };
+    fs.writeFileSync(res.filePath, serializeBookmarksHtml(bookmarks), 'utf8');
+    return { count: bookmarks.length, savedPath: res.filePath };
+  });
+
+  // ----- Environments (profiles) ------------------------------------------
+  ipcMain.handle('profiles:create', (_event, input: unknown) => {
+    const rec = (input ?? {}) as Record<string, unknown>;
+    const nodeId = typeof rec['nodeId'] === 'string' && rec['nodeId'].trim() ? rec['nodeId'].trim() : 'direct';
+    const profile: BrowserProfile = {
+      id: makeProfileId(),
+      name: normalizeProfileName(rec['name']),
+      ...(typeof rec['group'] === 'string' && rec['group'].trim()
+        ? { group: rec['group'].trim().slice(0, 48) }
+        : {}),
+      ...(typeof rec['note'] === 'string' && rec['note'].trim()
+        ? { note: rec['note'].trim().slice(0, 400) }
+        : {}),
+      nodeId,
+      partition: '',
+      fingerprintProtection: rec['fingerprintProtection'] === true,
+      createdAt: Date.now(),
+      runCount: 0,
+    };
+    profile.partition = `persist:tab-${profile.id.replace(/^prof_/, '')}`;
+    store.setProfiles([profile, ...store.getProfiles()]);
+    broadcastState();
+    return profile;
+  });
+
+  ipcMain.handle('profiles:update', (_event, incoming: BrowserProfile) => {
+    const profiles = store.getProfiles();
+    const current = profiles.find((profile) => profile.id === incoming?.id);
+    if (!current) throw new Error('未找到该环境');
+    const next: BrowserProfile = {
+      ...current,
+      name: normalizeProfileName(incoming.name ?? current.name),
+      nodeId:
+        typeof incoming.nodeId === 'string' && incoming.nodeId.trim()
+          ? incoming.nodeId.trim()
+          : current.nodeId,
+      fingerprintProtection:
+        typeof incoming.fingerprintProtection === 'boolean'
+          ? incoming.fingerprintProtection
+          : current.fingerprintProtection,
+      ...(typeof incoming.group === 'string' ? { group: incoming.group.trim().slice(0, 48) } : {}),
+      ...(typeof incoming.note === 'string' ? { note: incoming.note.trim().slice(0, 400) } : {}),
+      ...(typeof incoming.zoomFactor === 'number' && Number.isFinite(incoming.zoomFactor)
+        ? { zoomFactor: Math.min(2, Math.max(0.5, Math.round(incoming.zoomFactor * 100) / 100)) }
+        : {}),
+      ...(incoming.fingerprint ? { fingerprint: incoming.fingerprint } : {}),
+    };
+    store.setProfiles(profiles.map((profile) => (profile.id === next.id ? next : profile)));
+    broadcastState();
+    return next;
+  });
+
+  ipcMain.handle('profiles:delete', (_event, profileId: string) => {
+    const next = store.getProfiles().filter((profile) => profile.id !== profileId);
+    if (next.length === store.getProfiles().length) return;
+    store.setProfiles(next);
+    broadcastState();
+  });
+
+  ipcMain.handle('profiles:launch', async (event, profileId: string, options?: { url?: string }) => {
+    const ctx = getWindowContext(event) ?? firstWindowContext();
+    if (!ctx) throw new Error('没有可用的浏览器窗口');
+    const profile = resolveProfileForTab(profileId);
+    if (!profile) throw new Error('未找到该环境');
+    assertAssetConcurrency(profile.nodeId);
+    const created = await ctx.tabManager.createTab({
+      url: options?.url ? options.url : 'about:home',
+      nodeId: profile.nodeId,
+      partition: profile.partition,
+      fingerprintProtection: profile.fingerprintProtection,
+      ...(typeof profile.zoomFactor === 'number' ? { zoomFactor: profile.zoomFactor } : {}),
+      ...(profile.fingerprint ? { fingerprint: profile.fingerprint } : {}),
+      profileId: profile.id,
+    });
+    const updated: BrowserProfile = {
+      ...profile,
+      lastUsedAt: Date.now(),
+      runCount: (profile.runCount ?? 0) + 1,
+    };
+    store.setProfiles(store.getProfiles().map((item) => (item.id === profile.id ? updated : item)));
+    const boundAsset = findAssetByRuntimeId(profile.nodeId);
+    if (boundAsset) {
+      recordAssetAudit(boundAsset, 'bind', {
+        profileId: profile.id,
+        profileName: profile.name,
+        tabId: created.id,
+        detail: `环境「${profile.name}」使用该出口`,
+      });
+    }
+    ensureTargetExitIpInBackground(profile.nodeId);
+    broadcastState();
+    return created;
+  });
+
+  ipcMain.handle('profiles:exportCookies', async (event, profileId: string): Promise<ProfileCookieTransferResult> => {
+    const profile = resolveProfileForTab(profileId);
+    if (!profile) throw new Error('未找到该环境');
+    const win = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
+    const ses = session.fromPartition(profile.partition);
+    const cookies = await ses.cookies.get({});
+    const records = cookies.map(cookieToRecord);
+    const options: Electron.SaveDialogOptions = {
+      title: `导出环境 Cookie · ${profile.name}`,
+      defaultPath: `prismx-cookies-${profile.name.replace(/[\\/:*?"<>|]/g, '_')}.json`,
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    };
+    const res = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options);
+    if (res.canceled || !res.filePath) return { count: records.length, canceled: true };
+    fs.writeFileSync(
+      res.filePath,
+      JSON.stringify({ file: 'prismx-cookies', version: 1, profile: profile.name, cookies: records }, null, 2),
+      'utf8'
+    );
+    return { count: records.length, savedPath: res.filePath };
+  });
+
+  ipcMain.handle('profiles:importCookies', async (event, profileId: string): Promise<ProfileCookieTransferResult> => {
+    const profile = resolveProfileForTab(profileId);
+    if (!profile) throw new Error('未找到该环境');
+    const win = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
+    const options: Electron.OpenDialogOptions = {
+      title: `导入环境 Cookie · ${profile.name}`,
+      properties: ['openFile'],
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    };
+    const res = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+    if (res.canceled || res.filePaths.length === 0) return { count: 0, canceled: true };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf8'));
+    } catch (err) {
+      throw new Error(`Cookie 文件不是合法 JSON: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const rawList = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray((parsed as { cookies?: unknown[] })?.cookies)
+        ? (parsed as { cookies: unknown[] }).cookies
+        : [];
+    const ses = session.fromPartition(profile.partition);
+    let imported = 0;
+    for (const entry of rawList) {
+      if (!isCookieRecord(entry)) continue;
+      try {
+        await ses.cookies.set({
+          url: entry.url,
+          name: entry.name,
+          value: entry.value,
+          ...(entry.domain ? { domain: entry.domain } : {}),
+          ...(entry.path ? { path: entry.path } : {}),
+          ...(typeof entry.secure === 'boolean' ? { secure: entry.secure } : {}),
+          ...(typeof entry.httpOnly === 'boolean' ? { httpOnly: entry.httpOnly } : {}),
+          ...(entry.sameSite ? { sameSite: entry.sameSite } : {}),
+          ...(typeof entry.expirationDate === 'number'
+            ? { expirationDate: entry.expirationDate }
+            : {}),
+        });
+        imported += 1;
+      } catch {
+        // A single rejected cookie must not abort the import.
+      }
+      if (imported >= 5000) break;
+    }
+    appendAppLog('info', `已向环境「${profile.name}」导入 ${imported} 条 Cookie`);
+    return { count: imported };
+  });
+
+  ipcMain.handle('profiles:export', async (event) => {
+    const win = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
+    const profiles = store.getProfiles();
+    const options: Electron.SaveDialogOptions = {
+      title: '导出环境配置',
+      defaultPath: `prismx-profiles-${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    };
+    const res = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options);
+    if (res.canceled || !res.filePath) return { count: 0, canceled: true };
+    fs.writeFileSync(
+      res.filePath,
+      JSON.stringify({ file: 'prismx-profiles', version: 1, exportedAt: Date.now(), profiles }, null, 2),
+      'utf8'
+    );
+    return { count: profiles.length, savedPath: res.filePath };
+  });
+
+  ipcMain.handle('profiles:import', async (event, mode?: 'merge' | 'replace') => {
+    const win = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
+    const options: Electron.OpenDialogOptions = {
+      title: '导入环境配置',
+      properties: ['openFile'],
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    };
+    const res = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+    if (res.canceled || res.filePaths.length === 0) return { added: 0, updated: 0, canceled: true };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf8'));
+    } catch (err) {
+      throw new Error(`环境文件不是合法 JSON: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const rawList: unknown[] = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray((parsed as { profiles?: unknown[] })?.profiles)
+        ? (parsed as { profiles: unknown[] }).profiles
+        : [];
+    const incoming: BrowserProfile[] = [];
+    for (const entry of rawList) {
+      if (!entry || typeof entry !== 'object') continue;
+      const rec = entry as Partial<BrowserProfile>;
+      const id = typeof rec.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(rec.id) ? rec.id : makeProfileId();
+      incoming.push({
+        id,
+        name: normalizeProfileName(rec.name),
+        ...(typeof rec.group === 'string' && rec.group.trim() ? { group: rec.group.trim().slice(0, 48) } : {}),
+        ...(typeof rec.note === 'string' && rec.note.trim() ? { note: rec.note.trim().slice(0, 400) } : {}),
+        nodeId: typeof rec.nodeId === 'string' && rec.nodeId.trim() ? rec.nodeId.trim() : 'direct',
+        partition:
+          typeof rec.partition === 'string' && /^persist:tab-[A-Za-z0-9_-]{1,80}$/.test(rec.partition)
+            ? rec.partition
+            : `persist:tab-${id.replace(/^prof_/, '')}`,
+        fingerprintProtection: Boolean(rec.fingerprintProtection),
+        ...(typeof rec.zoomFactor === 'number' ? { zoomFactor: rec.zoomFactor } : {}),
+        ...(rec.fingerprint && typeof rec.fingerprint === 'object' ? { fingerprint: rec.fingerprint } : {}),
+        createdAt: typeof rec.createdAt === 'number' ? rec.createdAt : Date.now(),
+        ...(typeof rec.lastUsedAt === 'number' ? { lastUsedAt: rec.lastUsedAt } : {}),
+        runCount: 0,
+      });
+      if (incoming.length >= 500) break;
+    }
+    const existing = mode === 'replace' ? [] : store.getProfiles();
+    const byId = new Map(existing.map((profile) => [profile.id, profile]));
+    let added = 0;
+    let updated = 0;
+    for (const profile of incoming) {
+      if (byId.has(profile.id)) {
+        byId.set(profile.id, { ...byId.get(profile.id)!, ...profile });
+        updated += 1;
+      } else {
+        byId.set(profile.id, profile);
+        added += 1;
+      }
+    }
+    store.setProfiles([...byId.values()]);
+    broadcastState();
+    return { added, updated };
+  });
+
+  // ----- Proxy assets ------------------------------------------------------
+  ipcMain.handle(
+    'assets:import',
+    async (
+      _event,
+      input: {
+        text: string;
+        defaultProtocol?: 'socks' | 'http';
+        namePrefix?: string;
+        region?: string;
+        stickyMinutes?: number;
+        sessionTemplate?: string;
+        maxConcurrency?: number;
+        extractUrl?: string;
+      }
+    ): Promise<{ added: number; skipped: number; errors: string[] }> => {
+      const parsed = parseAssetImport(String(input?.text ?? ''), {
+        defaultProtocol: input?.defaultProtocol,
+        namePrefix: input?.namePrefix,
+      });
+      if (parsed.assets.length === 0) {
+        return {
+          added: 0,
+          skipped: 0,
+          errors: parsed.errors.length > 0 ? parsed.errors : ['没有解析到可导入的代理'],
+        };
+      }
+      const existing = store.getProxyAssets();
+      const seen = new Set(
+        existing.map((asset) => `${asset.server}:${asset.port}:${asset.username ?? ''}`),
+      );
+      const now = Date.now();
+      const created: ProxyAsset[] = [];
+      let skipped = 0;
+
+      for (const draft of parsed.assets) {
+        const key = `${draft.server}:${draft.port}:${draft.username ?? ''}`;
+        if (seen.has(key)) {
+          skipped += 1;
+          continue;
+        }
+        seen.add(key);
+        created.push({
+          id: `pa_${crypto.randomBytes(6).toString('hex')}`,
+          name: draft.name,
+          protocol: draft.protocol,
+          server: draft.server,
+          port: draft.port,
+          ...(draft.username ? { username: draft.username } : {}),
+          ...(draft.password ? { password: draft.password } : {}),
+          ...(draft.rawUri ? { rawUri: draft.rawUri } : {}),
+          ...(input?.sessionTemplate
+            ? {
+                sessionTemplate: input.sessionTemplate.trim().slice(0, 512),
+                sessionId: makeAssetSessionId(1),
+                sessionSeq: 1,
+              }
+            : {}),
+          ...(typeof input?.region === 'string' && /^[A-Za-z]{2}$/.test(input.region.trim())
+            ? { region: input.region.trim().toUpperCase() }
+            : {}),
+          ...(typeof input?.stickyMinutes === 'number' && input.stickyMinutes > 0
+            ? { stickyMinutes: Math.round(input.stickyMinutes) }
+            : {}),
+          ...(typeof input?.maxConcurrency === 'number' && input.maxConcurrency > 0
+            ? { maxConcurrency: Math.min(64, Math.round(input.maxConcurrency)) }
+            : {}),
+          ...(typeof input?.extractUrl === 'string' && /^https?:\/\//i.test(input.extractUrl.trim())
+            ? { extractUrl: input.extractUrl.trim().slice(0, 2048) }
+            : {}),
+          status: 'active',
+          createdAt: now,
+        });
+        if (created.length >= 2000) break;
+      }
+
+      if (created.length > 0) {
+        store.setProxyAssets([...existing, ...created], true);
+        invalidateRuntimeNodes();
+        if (singbox.getStatus().browserCoreRunning) {
+          await syncBrowserCoreAndTabs();
+        } else {
+          broadcastState();
+        }
+        for (const asset of created.slice(0, 30)) {
+          recordAssetAudit(asset, 'create', {
+            silent: true,
+            detail: `${asset.server}:${asset.port}`,
+          });
+        }
+        broadcastState();
+        appendAppLog('info', `已导入 ${created.length} 个代理资产`);
+      } else {
+        broadcastState();
+      }
+      return { added: created.length, skipped, errors: parsed.errors };
+    }
+  );
+
+  ipcMain.handle('assets:update', (_event, incoming: ProxyAsset) => {
+    const assets = store.getProxyAssets();
+    const current = assets.find((asset) => asset.id === incoming?.id);
+    if (!current) throw new Error('未找到该代理资产');
+    const text = (value: unknown, fallback: string): string =>
+      typeof value === 'string' && value.trim() ? value.trim() : fallback;
+    let nextExtractPatch: { extractUrl?: string } = {};
+    if (typeof incoming.extractUrl === 'string') {
+      const cleaned = incoming.extractUrl.trim().slice(0, 2048);
+      if (cleaned && !/^https?:\/\//i.test(cleaned)) {
+        throw new Error('提取链接必须以 http:// 或 https:// 开头');
+      }
+      nextExtractPatch = { extractUrl: cleaned || undefined };
+    }
+    const next: ProxyAsset = {
+      ...current,
+      name: text(incoming.name, current.name).slice(0, 120),
+      ...(typeof incoming.sessionTemplate === 'string'
+        ? { sessionTemplate: incoming.sessionTemplate.trim().slice(0, 512) || undefined }
+        : {}),
+      ...nextExtractPatch,
+      ...(typeof incoming.maxConcurrency === 'number' && incoming.maxConcurrency > 0
+        ? { maxConcurrency: Math.min(64, Math.round(incoming.maxConcurrency)) }
+        : {}),
+      ...(typeof incoming.stickyMinutes === 'number' && incoming.stickyMinutes > 0
+        ? { stickyMinutes: Math.min(24 * 60, Math.round(incoming.stickyMinutes)) }
+        : {}),
+      ...(typeof incoming.region === 'string' && /^[A-Za-z]{2}$/.test(incoming.region.trim())
+        ? { region: incoming.region.trim().toUpperCase() }
+        : {}),
+      ...(typeof incoming.expiresAt === 'number' && incoming.expiresAt > 0
+        ? { expiresAt: incoming.expiresAt }
+        : {}),
+      ...(typeof incoming.costLabel === 'string'
+        ? { costLabel: incoming.costLabel.trim().slice(0, 80) || undefined }
+        : {}),
+      ...(typeof incoming.note === 'string'
+        ? { note: incoming.note.trim().slice(0, 400) || undefined }
+        : {}),
+      ...(incoming.status === 'active' ||
+      incoming.status === 'paused' ||
+      incoming.status === 'dead' ||
+      incoming.status === 'expired'
+        ? { status: incoming.status }
+        : {}),
+      updatedAt: Date.now(),
+    };
+    store.setProxyAssets(assets.map((asset) => (asset.id === next.id ? next : asset)), true);
+    if (current.status !== next.status) {
+      if (next.status === 'paused') recordAssetAudit(next, 'pause');
+      else if (next.status === 'active') recordAssetAudit(next, 'resume');
+    }
+    invalidateRuntimeNodes();
+    if (singbox.getStatus().browserCoreRunning) {
+      void syncBrowserCoreAndTabs().catch(() => {});
+    } else {
+      broadcastState();
+    }
+    return next;
+  });
+
+  ipcMain.handle('assets:delete', async (_event, assetId: string) => {
+    const assets = store.getProxyAssets();
+    const next = assets.filter((asset) => asset.id !== assetId);
+    if (next.length === assets.length) return;
+    const removedAsset = assets.find((asset) => asset.id === assetId);
+    store.setProxyAssets(next, true);
+    if (removedAsset) recordAssetAudit(removedAsset, 'delete', { detail: '资产已删除' });
+    invalidateRuntimeNodes();
+    const nodeId = assetRuntimeNodeId(assetId);
+    for (const ctx of windows.values()) {
+      for (const tab of ctx.tabManager.getTabsState().tabs) {
+        if (tab.nodeId === nodeId) {
+          await ctx.tabManager.setTabNode(tab.id, 'direct', false);
+        }
+      }
+    }
+    if (singbox.getStatus().browserCoreRunning) {
+      await syncBrowserCoreAndTabs();
+    } else {
+      broadcastState();
+    }
+  });
+
+  ipcMain.handle('assets:test', async (_event, assetId: string) => {
+    const asset = store.getProxyAssets().find((item) => item.id === assetId);
+    if (!asset) throw new Error('未找到该代理资产');
+    invalidateRuntimeNodes();
+    const nodes = getRuntimeNodes();
+    const target = nodes.find((node) => node.id === assetRuntimeNodeId(asset.id));
+    if (!target) {
+      throw new Error(
+        isAssetUsable(asset) ? '该资产当前不可用（节点配置无效）' : '该资产已暂停或过期，无法测试',
+      );
+    }
+    if (!singbox.getStatus().browserCoreRunning) {
+      await singbox.startBrowserCore(nodes);
+    }
+    const updated = await testProxyNode(target);
+    const next = applyNodeHealthToAsset(asset, updated);
+    store.setProxyAssets(
+      store.getProxyAssets().map((item) => (item.id === asset.id ? next : item)),
+      true,
+    );
+    invalidateRuntimeNodes();
+    recordAssetAudit(next, 'test', {
+      ok: !updated.testError,
+      detail: updated.testError
+        ? updated.testError
+        : `${typeof updated.latencyMs === 'number' ? `${Math.round(updated.latencyMs)}ms` : 'ok'}${updated.exitIp ? ` · ${updated.exitIp}` : ''}`,
+    });
+    maybeRotateAfterFailure(next);
+    broadcastState();
+    return next;
+  });
+
+  ipcMain.handle('assets:testAll', async () => {
+    invalidateRuntimeNodes();
+    const nodes = getRuntimeNodes();
+    const assetNodes = nodes.filter((node) => isAssetNodeId(node.id));
+    if (assetNodes.length === 0) return { tested: 0, failed: 0 };
+    if (!singbox.getStatus().browserCoreRunning) {
+      await singbox.startBrowserCore(nodes);
+    }
+    broadcastTestProgress({ running: true, completed: 0, total: assetNodes.length });
+    let completed = 0;
+    const results = await testProxyNodes(assetNodes, {
+      concurrency: 16,
+      timeoutMs: 4500,
+      exitIpTimeoutMs: 3000,
+      lookupExitIp: true,
+      onProgress: (_node, done) => {
+        completed = done;
+        broadcastTestProgress({ running: true, completed: done, total: assetNodes.length });
+      },
+    }).finally(() =>
+      broadcastTestProgress({ running: false, completed, total: assetNodes.length }),
+    );
+
+    const byId = new Map(results.map((node) => [node.id, node]));
+    updateAssetsFromNodeMap(byId);
+    // Audit + failure-driven rotation only for assets that actually failed.
+    for (const asset of store.getProxyAssets()) {
+      const node = byId.get(assetRuntimeNodeId(asset.id));
+      if (!node?.testError) continue;
+      recordAssetAudit(asset, 'test', {
+        ok: false,
+        silent: true,
+        detail: node.testError,
+      });
+      maybeRotateAfterFailure(asset);
+    }
+    store.schedulePersist(500);
+    broadcastState();
+    return {
+      tested: results.length,
+      failed: results.filter((node) => Boolean(node.testError)).length,
+    };
+  });
+
+  ipcMain.handle('assets:rotate', async (_event, assetId: string) => {
+    const rotated = await rotateAssetsAndRestart([assetId], 'manual');
+    if (rotated.length === 0) {
+      const asset = store.getProxyAssets().find((item) => item.id === assetId);
+      throw new Error(asset ? '换 IP 失败，请查看审计日志' : '未找到该代理资产');
+    }
+    return rotated[0];
+  });
+
+  ipcMain.handle('assetAudit:clear', () => {
+    store.clearAssetAudit();
+    broadcastState();
+  });
+
+  ipcMain.handle(
+    'profiles:launchBatch',
+    async (event, profileIds: string[]): Promise<{ opened: number; errors: string[] }> => {
+      const ctx = getWindowContext(event) ?? firstWindowContext();
+      if (!ctx) throw new Error('没有可用的浏览器窗口');
+      const ids = Array.isArray(profileIds)
+        ? [...new Set(profileIds.filter((id) => typeof id === 'string' && id.trim()))].slice(0, 20)
+        : [];
+      if (ids.length === 0) return { opened: 0, errors: ['没有选择环境'] };
+
+      let opened = 0;
+      const errors: string[] = [];
+      const touched = new Set<string>();
+
+      for (const profileId of ids) {
+        const profile = resolveProfileForTab(profileId);
+        if (!profile) {
+          errors.push(`未找到环境 ${profileId.slice(0, 24)}`);
+          continue;
+        }
+        try {
+          assertAssetConcurrency(profile.nodeId);
+          const created = await ctx.tabManager.createTab({
+            url: 'about:home',
+            nodeId: profile.nodeId,
+            partition: profile.partition,
+            fingerprintProtection: profile.fingerprintProtection,
+            ...(typeof profile.zoomFactor === 'number' ? { zoomFactor: profile.zoomFactor } : {}),
+            ...(profile.fingerprint ? { fingerprint: profile.fingerprint } : {}),
+            profileId: profile.id,
+            background: true,
+          });
+          touched.add(profile.id);
+          const boundAsset = findAssetByRuntimeId(profile.nodeId);
+          if (boundAsset) {
+            recordAssetAudit(boundAsset, 'bind', {
+              silent: true,
+              profileId: profile.id,
+              profileName: profile.name,
+              tabId: created.id,
+              detail: '批量打开',
+            });
+          }
+          opened += 1;
+        } catch (error) {
+          errors.push(
+            `${profile.name}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+
+      if (touched.size > 0) {
+        store.setProfiles(
+          store.getProfiles().map((item) =>
+            touched.has(item.id)
+              ? { ...item, lastUsedAt: Date.now(), runCount: (item.runCount ?? 0) + 1 }
+              : item,
+          ),
+          true,
+        );
+      }
+      broadcastState();
+      if (opened > 0) {
+        appendAppLog('info', `已批量打开 ${opened} 个环境`);
+      }
+      return { opened, errors };
+    }
+  );
+
+  ipcMain.handle(
+    'profiles:createBatch',
+    (
+      _event,
+      input: {
+        count: number;
+        namePrefix: string;
+        nodeId?: string;
+        fingerprintProtection?: boolean;
+        group?: string;
+      }
+    ) => {
+      const count = Math.min(100, Math.max(1, Math.round(Number(input?.count) || 1)));
+      const prefix = (typeof input?.namePrefix === 'string' && input.namePrefix.trim()
+        ? input.namePrefix.trim()
+        : '环境'
+      ).slice(0, 60);
+      const nodeId =
+        typeof input?.nodeId === 'string' && input.nodeId.trim() ? input.nodeId.trim() : 'direct';
+      const group =
+        typeof input?.group === 'string' && input.group.trim()
+          ? input.group.trim().slice(0, 48)
+          : undefined;
+      const now = Date.now();
+      const created: BrowserProfile[] = [];
+      for (let index = 1; index <= count; index += 1) {
+        const id = makeProfileId();
+        created.push({
+          id,
+          name: `${prefix}-${String(index).padStart(2, '0')}`,
+          ...(group ? { group } : {}),
+          nodeId,
+          partition: `persist:tab-${id.replace(/^prof_/, '')}`,
+          fingerprintProtection: Boolean(input?.fingerprintProtection),
+          createdAt: now,
+          runCount: 0,
+        });
+      }
+      store.setProfiles([...created, ...store.getProfiles()]);
+      broadcastState();
+      appendAppLog('info', `已批量创建 ${created.length} 个环境（出口：${nodeId}）`);
+      return { created: created.length, profiles: created };
+    }
+  );
+
+  ipcMain.handle('assets:export', async (event) => {
+    const win = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
+    const assets = store.getProxyAssets();
+    const options: Electron.SaveDialogOptions = {
+      title: '导出代理资产',
+      defaultPath: `prismx-proxy-assets-${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    };
+    const res = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options);
+    if (res.canceled || !res.filePath) return { count: 0, canceled: true };
+    fs.writeFileSync(
+      res.filePath,
+      JSON.stringify(
+        { file: 'prismx-proxy-assets', version: 1, exportedAt: Date.now(), assets },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    return { count: assets.length, savedPath: res.filePath };
+  });
+}
+
 function registerIpcHandlers(): void {
   ipcMain.handle('app:getState', () => buildSnapshot());
   ipcMain.handle('app:getLogs', () => singbox.getLogs());
@@ -1395,18 +2790,17 @@ function registerIpcHandlers(): void {
     singbox.clearLogs();
   });
   ipcMain.handle('tun:getConfigPreview', () =>
-    singbox.getTunConfigPreview(store.getNodes(), store.getAppRules(), store.getTunSettings())
+    singbox.getTunConfigPreview(getRuntimeNodes(), store.getAppRules(), store.getTunSettings())
   );
   ipcMain.handle('core:restartBrowser', async () => {
-    await singbox.startBrowserCore(store.getNodes());
-    broadcastState();
+    await startBrowserCoreSafely();
     return singbox.getStatus();
   });
 
   ipcMain.handle(
     'nodes:import',
     async (_event, input: string, defaultBareProtocol?: 'socks' | 'http') => {
-      const existing = store.getNodes();
+      const existing = getRuntimeNodes();
       const usedPorts = new Set(existing.map((n) => n.localPort));
       const trimmed = input.trim();
 
@@ -1473,7 +2867,7 @@ function registerIpcHandlers(): void {
       }
 
       if (addedNodes.length > 0) {
-        store.setNodes([...existing, ...addedNodes]);
+        store.setNodes([...store.getNodes(), ...addedNodes]);
         await syncBrowserCoreAndTabs();
         appendAppLog('info', `共导入 ${addedNodes.length} 个代理节点`);
       } else {
@@ -1487,6 +2881,15 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('nodes:delete', async (_event, nodeId: string) => {
+    if (isAssetNodeId(nodeId)) {
+      const asset = findAssetByRuntimeId(nodeId);
+      if (asset) {
+        store.setProxyAssets(store.getProxyAssets().filter((item) => item.id !== asset.id), true);
+        invalidateRuntimeNodes();
+        await syncBrowserCoreAndTabs();
+      }
+      return;
+    }
     const nextNodes = store.getNodes().filter((n) => n.id !== nodeId);
     store.setNodes(nextNodes);
 
@@ -1520,7 +2923,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('nodes:testOne', async (_event, nodeId: string) => {
-    const nodes = store.getNodes();
+    const nodes = getRuntimeNodes();
     const target = nodes.find((n) => n.id === nodeId);
     if (!target) return null;
 
@@ -1533,8 +2936,16 @@ function registerIpcHandlers(): void {
     const beforeTunSig = computeResolvedTunSignature(nodes, appRules, tunSettings.defaultOutbound);
 
     const updated = await testProxyNode(target);
-    const merged = store.getNodes().map((n) => (n.id === nodeId ? updated : n));
-    store.setNodes(merged);
+    const asset = findAssetByRuntimeId(nodeId);
+    let merged = store.getNodes();
+    if (asset) {
+      const nextAsset = applyNodeHealthToAsset(asset, updated);
+      touchAsset(asset.id, { health: nextAsset.health, status: nextAsset.status });
+      merged = getRuntimeNodes();
+    } else {
+      merged = store.getNodes().map((n) => (n.id === nodeId ? updated : n));
+      store.setNodes(merged);
+    }
     const afterTunSig = computeResolvedTunSignature(merged, appRules, tunSettings.defaultOutbound);
     for (const ctx of windows.values()) {
       await ctx.tabManager.refreshProxiesForNodes();
@@ -1547,7 +2958,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('nodes:testSpeed', async (_event, nodeId: string) => {
-    const nodes = store.getNodes();
+    const nodes = getRuntimeNodes();
     const target = nodes.find((n) => n.id === nodeId);
     if (!target) return null;
 
@@ -1556,8 +2967,13 @@ function registerIpcHandlers(): void {
     }
 
     const updated = await measureNodeDownloadSpeed(target);
-    const merged = store.getNodes().map((n) => (n.id === nodeId ? updated : n));
-    store.setNodes(merged);
+    const asset = findAssetByRuntimeId(nodeId);
+    if (asset) {
+      const nextAsset = applyNodeHealthToAsset(asset, updated);
+      touchAsset(asset.id, { health: nextAsset.health, status: nextAsset.status });
+    } else {
+      store.setNodes(store.getNodes().map((n) => (n.id === nodeId ? updated : n)));
+    }
     for (const ctx of windows.values()) {
       await ctx.tabManager.refreshProxiesForNodes();
     }
@@ -1566,14 +2982,14 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('nodes:lookupExitIp', async (_event, nodeIdOrTarget: string) => {
-    const resolved = resolveTargetNode(store.getNodes(), nodeIdOrTarget);
+    const resolved = resolveTargetNode(getRuntimeNodes(), nodeIdOrTarget);
     if (!resolved) return null;
     if (resolved.exitIp) return resolved;
     return await lookupNodeExitIpDeduped(resolved.id);
   });
 
   ipcMain.handle('nodes:testAll', async () => {
-    const nodes = store.getNodes();
+    const nodes = getRuntimeNodes();
     if (nodes.length === 0) return [];
 
     if (activeTestAbort) {
@@ -1608,6 +3024,7 @@ function registerIpcHandlers(): void {
             lastBroadcastAt = now;
             const mergedSnapshot = store.getNodes().map((n) => nodeMap.get(n.id) ?? n);
             store.setNodes(mergedSnapshot, false);
+            updateAssetsFromNodeMap(nodeMap);
             broadcastState();
           }
         },
@@ -1616,11 +3033,13 @@ function registerIpcHandlers(): void {
       const resultMap = new Map(results.map((r) => [r.id, r]));
       const merged = store.getNodes().map((n) => resultMap.get(n.id) ?? n);
       store.setNodes(merged, true);
+      updateAssetsFromNodeMap(resultMap);
+      store.schedulePersist(500);
       for (const ctx of windows.values()) {
         await ctx.tabManager.refreshProxiesForNodes();
       }
       broadcastState();
-      return merged;
+      return getRuntimeNodes();
     } finally {
       if (activeTestAbort === controller) {
         activeTestAbort = null;
@@ -1650,7 +3069,7 @@ function registerIpcHandlers(): void {
 
     try {
       const payload = await fetchSubscriptionPayload(cleanUrl);
-      const existing = store.getNodes();
+      const existing = getRuntimeNodes();
       const usedPorts = new Set(existing.map((n) => n.localPort));
       const parsed = parseProxyInput(payload, usedPorts, subId);
 
@@ -1662,7 +3081,7 @@ function registerIpcHandlers(): void {
 
       store.setSubscriptions([...store.getSubscriptions(), sub]);
       if (parsed.nodes.length > 0) {
-        store.setNodes([...existing, ...parsed.nodes]);
+        store.setNodes([...store.getNodes(), ...parsed.nodes]);
         await syncBrowserCoreAndTabs();
       } else {
         broadcastState();
@@ -1747,6 +3166,7 @@ function registerIpcHandlers(): void {
         zoomFactor?: number;
         inheritFromTabId?: string;
         insertAfterTabId?: string;
+        profileId?: string;
       }
     ) => {
       const ctx = getWindowContext(event);
@@ -1770,6 +3190,12 @@ function registerIpcHandlers(): void {
         /^[a-zA-Z0-9_-]{1,64}$/.test(options.insertAfterTabId.trim())
           ? options.insertAfterTabId.trim()
           : undefined;
+      const safeProfileId =
+        typeof options?.profileId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(options.profileId.trim())
+          ? options.profileId.trim()
+          : undefined;
+      const profile = resolveProfileForTab(safeProfileId);
+      assertAssetConcurrency(options?.nodeId ?? profile?.nodeId);
       const created = await ctx.tabManager.createTab({
         url: options?.url,
         nodeId: options?.nodeId,
@@ -1782,6 +3208,8 @@ function registerIpcHandlers(): void {
         ...(typeof safeZoom === 'number' ? { zoomFactor: safeZoom } : {}),
         ...(safeInheritId ? { inheritFromTabId: safeInheritId } : {}),
         ...(safeInsertAfterId ? { insertAfterTabId: safeInsertAfterId } : {}),
+        ...(profile ? { profileId: profile.id } : {}),
+        ...(profile?.fingerprint ? { fingerprint: profile.fingerprint } : {}),
       });
       ensureTargetExitIpInBackground(created.nodeId);
       ensureTargetFreshInBackground(created.nodeId);
@@ -2278,7 +3706,10 @@ function registerIpcHandlers(): void {
     const status = agentServer ? agentServer.getStatus() : buildDefaultAgentStatus();
     return {
       serverScriptPath: resolveMcpServerScriptPath(),
-      nodePath: 'node',
+      // Reuse the Electron binary as a Node runtime: the packaged app does not
+      // ship `node`, and end users normally do not have it installed.
+      nodePath: process.execPath,
+      env: { ELECTRON_RUN_AS_NODE: '1' },
       apiUrl: status.url,
       requireAuth: ai.requireAuth,
       authToken: ai.authToken,
@@ -2404,6 +3835,16 @@ function registerIpcHandlers(): void {
             partitions.add(h.partition);
           }
         }
+        for (const profile of store.getProfiles()) {
+          if (profile.partition && /^persist:tab-[a-zA-Z0-9_-]{1,80}$/.test(profile.partition)) {
+            partitions.add(profile.partition);
+          }
+        }
+        for (const tab of store.getSession()?.tabs ?? []) {
+          if (tab.partition && /^persist:tab-[a-zA-Z0-9_-]{1,80}$/.test(tab.partition)) {
+            partitions.add(tab.partition);
+          }
+        }
         await Promise.all(
           [...partitions].map(async (partition) => {
             try {
@@ -2497,7 +3938,7 @@ function registerIpcHandlers(): void {
     };
     store.setAppRules([...store.getAppRules(), newRule]);
     if (singbox.getStatus().tunRunning) {
-      await singbox.reloadTun(store.getNodes(), store.getAppRules(), store.getTunSettings());
+      await singbox.reloadTun(getRuntimeNodes(), store.getAppRules(), store.getTunSettings());
     }
     ensureTargetFreshInBackground(newRule.targetNodeId);
     broadcastState();
@@ -2507,7 +3948,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('apps:updateRule', async (_event, rule: AppRouteRule) => {
     store.setAppRules(store.getAppRules().map((r) => (r.id === rule.id ? rule : r)));
     if (singbox.getStatus().tunRunning) {
-      await singbox.reloadTun(store.getNodes(), store.getAppRules(), store.getTunSettings());
+      await singbox.reloadTun(getRuntimeNodes(), store.getAppRules(), store.getTunSettings());
     }
     ensureTargetFreshInBackground(rule.targetNodeId);
     broadcastState();
@@ -2516,7 +3957,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('apps:deleteRule', async (_event, ruleId: string) => {
     store.setAppRules(store.getAppRules().filter((r) => r.id !== ruleId));
     if (singbox.getStatus().tunRunning) {
-      await singbox.reloadTun(store.getNodes(), store.getAppRules(), store.getTunSettings());
+      await singbox.reloadTun(getRuntimeNodes(), store.getAppRules(), store.getTunSettings());
     }
     broadcastState();
   });
@@ -2524,7 +3965,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('apps:exportRules', async (event) => {
     const win = getWindowContext(event)?.win ?? getFocusedOrAnyWindow();
     const rules = store.getAppRules();
-    const nodes = store.getNodes();
+    const nodes = getRuntimeNodes();
     const dialogOpts: Electron.SaveDialogOptions = {
       title: '导出软件分流规则',
       defaultPath: `prismx-app-rules-${new Date().toISOString().slice(0, 10)}.json`,
@@ -2555,10 +3996,10 @@ function registerIpcHandlers(): void {
       return { canceled: true, added: 0, updated: 0, skipped: 0, warnings: [] };
     }
     const rawJson = fs.readFileSync(res.filePaths[0], 'utf8');
-    const merged = parseAndMergeAppRules(rawJson, store.getAppRules(), store.getNodes(), mode);
+    const merged = parseAndMergeAppRules(rawJson, store.getAppRules(), getRuntimeNodes(), mode);
     store.setAppRules(merged.rules);
     if (singbox.getStatus().tunRunning) {
-      await singbox.reloadTun(store.getNodes(), store.getAppRules(), store.getTunSettings());
+      await singbox.reloadTun(getRuntimeNodes(), store.getAppRules(), store.getTunSettings());
     }
     broadcastState();
     appendAppLog(
@@ -2580,7 +4021,7 @@ function registerIpcHandlers(): void {
     return await clashApiClient.fetchSnapshot(
       singbox.getClashApiEndpoints(),
       store.getAppRules(),
-      store.getNodes()
+      getRuntimeNodes()
     );
   });
 
@@ -2605,7 +4046,7 @@ function registerIpcHandlers(): void {
       ensureTargetFreshInBackground(patch.defaultOutbound);
     }
     if (singbox.getStatus().tunRunning) {
-      await singbox.reloadTun(store.getNodes(), store.getAppRules(), next);
+      await singbox.reloadTun(getRuntimeNodes(), store.getAppRules(), next);
     }
     broadcastState();
     return next;
@@ -2617,7 +4058,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('tun:reload', async () => {
     const adoptCandidatePorts = await collectAdoptableProxyPorts();
     const status = await singbox.reloadTun(
-      store.getNodes(),
+      getRuntimeNodes(),
       store.getAppRules(),
       store.getTunSettings(),
       { adoptCandidatePorts }
@@ -2637,6 +4078,7 @@ function registerIpcHandlers(): void {
       const res = applyAutoLaunchSetting(app, {
         enabled: Boolean(next.autoLaunch),
         minimized: Boolean(next.autoLaunchMinimized),
+        systemVersion: process.getSystemVersion?.() ?? '',
       });
       if (!res.ok) {
         if (patch.autoLaunch !== undefined) {
@@ -2645,6 +4087,9 @@ function registerIpcHandlers(): void {
         appendAppLog('warn', `更新开机自启设置失败: ${res.error || '未知错误'}`);
         broadcastState();
         throw new Error(res.error || '更新开机自启设置失败');
+      }
+      if (res.warning) {
+        appendAppLog('warn', res.warning);
       }
       if (patch.autoLaunch !== undefined) {
         appendAppLog('info', next.autoLaunch ? '已开启开机自动启动' : '已关闭开机自动启动');
@@ -2721,6 +4166,8 @@ function registerIpcHandlers(): void {
     isForceQuitting = true;
     app.quit();
   });
+
+  registerExtendedIpcHandlers();
 }
 
 async function runSmokeTest(): Promise<void> {
@@ -2754,7 +4201,7 @@ async function runSmokeTest(): Promise<void> {
       },
     });
 
-    const smokeTabs = new TabManager(win, () => store.getNodes(), () => {});
+    const smokeTabs = new TabManager(win, () => getRuntimeNodes(), () => {});
     assert.equal(
       smokeTabs.normalizeUrl('chrome-extension://abcdef/popup.html'),
       'chrome-extension://abcdef/popup.html',
@@ -2829,7 +4276,7 @@ async function runSmokeTest(): Promise<void> {
       },
     });
     await win2.loadFile(rendererHtml);
-    const smokeTabs2 = new TabManager(win2, () => store.getNodes(), () => {});
+    const smokeTabs2 = new TabManager(win2, () => getRuntimeNodes(), () => {});
     const detached = smokeTabs.detachTab(tabB.id);
     assert.ok(detached, 'detachTab must return detached tab');
     const adopted = smokeTabs2.adoptTab(detached, true);
@@ -2879,7 +4326,7 @@ async function runSmokeTest(): Promise<void> {
         scroll: async () => ({ ok: true, scrollX: 0, scrollY: 0 }),
         wait: async () => ({ ok: true, matched: true }),
         eval: async () => null,
-        listNodes: () => store.getNodes(),
+        listNodes: () => getRuntimeNodes(),
         testNode: async () => null,
         listExtensions: () => [smokeExt],
         installExtensionZip: async () => smokeExt,
@@ -3038,7 +4485,7 @@ async function startTunRouting(): Promise<ReturnType<SingboxManager['getStatus']
   const adoptCandidatePorts = await collectAdoptableProxyPorts(sysProxyBefore);
   const settings = store.setTunSettings({ enabled: true });
   try {
-    const status = await singbox.startTun(store.getNodes(), store.getAppRules(), settings, {
+    const status = await singbox.startTun(getRuntimeNodes(), store.getAppRules(), settings, {
       adoptCandidatePorts,
     });
     broadcastState();
@@ -3417,6 +4864,8 @@ async function createBrowserWindow(options?: {
   initialTab?: { url?: string; nodeId?: string; incognito?: boolean };
   initialDetachedTab?: DetachedTab;
   show?: boolean;
+  /** Reopen these tabs instead of starting with a blank new tab. */
+  restoreSession?: SessionSnapshot | null;
 }): Promise<WindowContext> {
   const width = 1380;
   const height = 860;
@@ -3485,7 +4934,7 @@ async function createBrowserWindow(options?: {
     historyBroadcastTimer.unref?.();
   };
 
-  const tm = new TabManager(win, () => store.getNodes(), {
+  const tm = new TabManager(win, () => getRuntimeNodes(), {
     enableSpareTab: !isSmokeTest,
     getBrowserSettings: () => store.getBrowserSettings(),
     onProxyFallbackWarning: (requestedTargetId) => {
@@ -3499,6 +4948,21 @@ async function createBrowserWindow(options?: {
     },
     onTabsChanged: (payload) => {
       safeSend(win, 'events:tabsUpdated', payload);
+      scheduleSessionSnapshot();
+    },
+    onPermissionRequest: (handle) => {
+      pendingPermissionPrompts.set(handle.payload.id, handle);
+      safeSend(win, 'events:permissionRequest', handle.payload);
+      if (!win.isFocused()) {
+        appendAppLog('info', `网页请求权限：${handle.payload.origin} (${handle.payload.permission})`);
+      }
+    },
+    onSiteZoomChange: (origin, zoomFactor) => {
+      if (!store) return;
+      const current = store.getBrowserSettings();
+      store.setBrowserSettings({
+        siteZoom: { ...(current.siteZoom ?? {}), [origin]: zoomFactor },
+      });
     },
     onFullscreenChanged: (fullscreen) => {
       safeSend(win, 'events:windowFullscreen', fullscreen);
@@ -3599,6 +5063,51 @@ async function createBrowserWindow(options?: {
   if (options?.initialDetachedTab) {
     tm.adoptTab(options.initialDetachedTab, true);
     ensureTargetExitIpInBackground(options.initialDetachedTab.state.nodeId);
+  } else if (tm.getTabsState().tabs.length === 0 && (options?.restoreSession?.tabs.length ?? 0) > 0) {
+    // Restore the previous session (also covers crash recovery).
+    if (bootCoreTask) await bootCoreTask.catch(() => {});
+    const session = options!.restoreSession!;
+    const activeIndex = Math.min(Math.max(0, session.activeIndex), session.tabs.length - 1);
+    let activeId: string | null = null;
+    for (let index = 0; index < session.tabs.length; index += 1) {
+      const record = session.tabs[index];
+      const profile = resolveProfileForTab(record.profileId);
+      try {
+        const created = await tm.createTab({
+          url: record.url,
+          nodeId: record.nodeId,
+          ...(record.partition ? { partition: record.partition } : {}),
+          ...(typeof record.fingerprintProtection === 'boolean'
+            ? { fingerprintProtection: record.fingerprintProtection }
+            : {}),
+          ...(typeof record.zoomFactor === 'number' ? { zoomFactor: record.zoomFactor } : {}),
+          ...(profile?.fingerprint ? { fingerprint: profile.fingerprint } : {}),
+          ...(record.profileId ? { profileId: record.profileId } : {}),
+          background: index !== activeIndex,
+        });
+        if (record.profileId) {
+          store.setProfiles(
+            store.getProfiles().map((item) =>
+              item.id === record.profileId
+                ? { ...item, lastUsedAt: Date.now(), runCount: (item.runCount ?? 0) + 1 }
+                : item
+            ),
+            false
+          );
+        }
+        if (index === activeIndex) activeId = created.id;
+      } catch (err) {
+        appendAppLog(
+          'warn',
+          `恢复标签页失败 (${record.url}): ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+    if (activeId) tm.activateTab(activeId);
+    if (session.tabs.length > 0) {
+      appendAppLog('info', `已恢复上次会话的 ${session.tabs.length} 个标签页`);
+      store.setProfiles(store.getProfiles(), true);
+    }
   } else if (tm.getTabsState().tabs.length === 0) {
     const initial = options?.initialTab ?? { url: 'about:home', nodeId: 'direct' };
     const created = await tm.createTab(initial);
@@ -3681,30 +5190,50 @@ async function initApp(): Promise<void> {
     const res = applyAutoLaunchSetting(app, {
       enabled: true,
       minimized: Boolean(store.getBrowserSettings().autoLaunchMinimized),
+      systemVersion: process.getSystemVersion?.() ?? '',
     });
     if (!res.ok) {
       appendAppLog('warn', `同步开机自启配置失败: ${res.error || '未知错误'}`);
+    } else if (res.warning) {
+      appendAppLog('warn', res.warning);
     }
   }
   const startMinimized = !isSmokeTest && !capturePreviewDir && isLaunchedMinimized(process.argv, app);
+  const restoredSession =
+    store.getBrowserSettings().startupBehavior === 'new-tab' ? null : store.getSession();
+
+  // Start the proxy core before restoring tabs: restored tabs navigate immediately,
+  // and a proxy that is still binding would give them ERR_PROXY_CONNECTION_FAILED.
+  expireAssets();
+  if (getRuntimeNodes().length > 0) {
+    bootCoreTask = startBrowserCoreSafely().catch((err) => {
+      appendAppLog('error', `浏览器内核启动失败: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+
   const mainCtx = await createBrowserWindow({
     show: !startMinimized,
     initialTab: { url: 'about:home', nodeId: 'direct' },
+    restoreSession: restoredSession,
   });
   if (startMinimized && !mainCtx.win.isDestroyed()) {
     mainCtx.win.minimize();
   }
 
-  if (store.getNodes().length > 0) {
-    try {
-      await singbox.startBrowserCore(store.getNodes());
-    } catch (err) {
-      appendAppLog('error', `浏览器内核启动失败: ${err instanceof Error ? err.message : String(err)}`);
-    }
+  // Reclaim orphaned per-tab Chromium partitions (each tab owns a persisted
+  // profile directory, which otherwise grows without bound).
+  setTimeout(() => {
+    void pruneStalePartitions();
+  }, 4000).unref?.();
+
+  if (bootCoreTask) {
+    await bootCoreTask;
+    bootCoreTask = null;
   }
 
   initHealthMonitor();
   initSubscriptionAutoRefresher();
+  startAssetAutoRotation();
   initAppUpdater(userDataDir);
   if (!isSmokeTest && !capturePreviewDir) {
     const runScheduledCheck = () => {
@@ -3938,6 +5467,8 @@ app.on('before-quit', (event) => {
       appUpdater?.dispose();
       healthMonitor?.stop();
       subAutoRefresher?.stop();
+      stopAssetAutoRotation();
+      persistSessionSnapshot();
       store?.flush();
       for (const ctx of windows.values()) {
         ctx.tabManager.destroy();

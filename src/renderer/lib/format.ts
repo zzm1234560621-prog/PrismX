@@ -159,13 +159,25 @@ export function formatClock(timestamp: string): string {
 }
 
 export function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === 'string') return error;
-  try {
-    return JSON.stringify(error);
-  } catch {
-    return String(error);
-  }
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : (() => {
+            try {
+              return JSON.stringify(error);
+            } catch {
+              return String(error);
+            }
+          })();
+  // Electron wraps IPC rejections as
+  // `Error invoking remote method 'x': Error: <real message>` — surface only the
+  // real message so user-facing toasts stay readable.
+  return raw
+    .replace(/^Error invoking remote method '[^']*':\s*/, '')
+    .replace(/^Error:\s*/, '')
+    .trim();
 }
 
 /** An exit-IP summary line such as `1.2.3.4 · 日本 / 东京`. */

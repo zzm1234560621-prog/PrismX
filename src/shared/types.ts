@@ -84,6 +84,14 @@ export interface BrowserTabState {
   incognito?: boolean;
   zoomFactor?: number;
   fingerprintProtection?: boolean;
+  /** Set when the requested proxy target was unavailable and the tab fell back to direct. */
+  proxyFallback?: boolean;
+  /** Muted by the user (audio output suppressed). */
+  muted?: boolean;
+  /** Page is currently producing audio. */
+  audible?: boolean;
+  /** Environment (profile) this tab was opened from, when applicable. */
+  profileId?: string;
   createdAt: number;
 }
 
@@ -103,6 +111,203 @@ export interface HistoryItem {
   partition?: string;
   fingerprintProtection?: boolean;
   zoomFactor?: number;
+}
+
+/** One tab as persisted for session restore / crash recovery. */
+export interface SessionTabRecord {
+  url: string;
+  title: string;
+  nodeId: string;
+  partition?: string;
+  fingerprintProtection?: boolean;
+  zoomFactor?: number;
+  incognito?: boolean;
+  profileId?: string;
+}
+
+export interface SessionSnapshot {
+  tabs: SessionTabRecord[];
+  activeIndex: number;
+  savedAt: number;
+}
+
+export type ProfileWebrtcMode = 'proxy-only' | 'real';
+
+/** Manual fingerprint overrides for an environment (profile). */
+export interface ProfileFingerprintOverrides {
+  canvasNoise?: boolean;
+  webglVendor?: string;
+  webglRenderer?: string;
+  timezone?: string;
+  acceptLanguage?: string;
+  webrtc?: ProfileWebrtcMode;
+  hardwareConcurrency?: number;
+  deviceMemory?: number;
+}
+
+/** A named, reusable anti-detect environment backed by its own Chromium partition. */
+export interface BrowserProfile {
+  id: string;
+  name: string;
+  group?: string;
+  note?: string;
+  color?: string;
+  nodeId: string;
+  partition: string;
+  fingerprintProtection: boolean;
+  zoomFactor?: number;
+  fingerprint?: ProfileFingerprintOverrides;
+  createdAt: number;
+  lastUsedAt?: number;
+  runCount?: number;
+}
+
+export type ProxyAssetProtocol =
+  | 'socks'
+  | 'http'
+  | 'shadowsocks'
+  | 'vmess'
+  | 'vless'
+  | 'trojan'
+  | 'hysteria2';
+
+export type ProxyAssetStatus = 'active' | 'paused' | 'dead' | 'expired';
+
+export interface ProxyAssetHealth {
+  latencyMs?: number | null;
+  exitIp?: string;
+  exitLocation?: string;
+  lastCheckedAt?: number;
+  successRate?: number;
+  consecutiveFailures?: number;
+  lastError?: string;
+}
+
+/**
+ * A user-owned proxy *asset* (residential pool, static IP, own server).
+ *
+ * Unlike {@link ProxyNode} — which is a transient transport produced by a
+ * subscription and replaced on every refresh — an asset has a stable identity,
+ * its own lifecycle (expiry, rotation, health) and is what environments and tabs
+ * bind to.
+ */
+export interface ProxyAsset {
+  id: string;
+  name: string;
+  protocol: ProxyAssetProtocol;
+  server: string;
+  port: number;
+  username?: string;
+  password?: string;
+  /** Original non-socks/http URI (ss/vmess/vless/trojan/hysteria2) when imported as a URI. */
+  rawUri?: string;
+  /** Credentials template, `{sid}` is replaced with the rotating session id. */
+  sessionTemplate?: string;
+  /** Current rotating session id used by `sessionTemplate`. */
+  sessionId?: string;
+  sessionSeq?: number;
+  /** Country code used for exit validation / grouping (e.g. "US"). */
+  region?: string;
+  /** Vendor API endpoint that yields fresh proxy lines (rotation / refresh). */
+  extractUrl?: string;
+  /** Seconds a sticky session should live before the vendor rotates it. */
+  stickyMinutes?: number;
+  /** Automatically rotate when `stickyMinutes` elapses (default: true when a template/URL exists). */
+  autoRotate?: boolean;
+  /** Automatically rotate after repeated probe failures (default: true). */
+  rotateOnFailure?: boolean;
+  /** Last time this asset rotated (manual, scheduled or failure-driven). */
+  lastRotatedAt?: number;
+  /** Maximum simultaneous tabs allowed to use this asset (soft limit). */
+  maxConcurrency?: number;
+  expiresAt?: number;
+  costLabel?: string;
+  note?: string;
+  status: ProxyAssetStatus;
+  /** Loopback port of the materialized sing-box inbound (managed automatically). */
+  localPort?: number;
+  health?: ProxyAssetHealth;
+  createdAt: number;
+  updatedAt?: number;
+}
+
+export interface ProxyAssetImportResult {
+  added: number;
+  skipped: number;
+  errors: string[];
+}
+
+export interface ProxyAssetTestProgress {
+  running: boolean;
+  completed: number;
+  total: number;
+}
+
+export type AssetAuditAction =
+  | 'rotate'
+  | 'auto-rotate'
+  | 'failure-rotate'
+  | 'rotate-failed'
+  | 'test'
+  | 'bind'
+  | 'create'
+  | 'delete'
+  | 'pause'
+  | 'resume'
+  | 'expire';
+
+/** Append-only audit trail for proxy asset lifecycle events. */
+export interface AssetAuditEntry {
+  id: number;
+  at: number;
+  assetId: string;
+  assetName: string;
+  action: AssetAuditAction;
+  ok: boolean;
+  /** Environment (profile) the action was triggered for, when applicable. */
+  profileId?: string;
+  profileName?: string;
+  tabId?: string;
+  detail?: string;
+}
+
+/** Cookie record exchanged through environment import / export. */
+export interface ProfileCookieRecord {
+  url: string;
+  name: string;
+  value: string;
+  domain?: string;
+  path?: string;
+  secure?: boolean;
+  httpOnly?: boolean;
+  sameSite?: 'unspecified' | 'no_restriction' | 'lax' | 'strict';
+  expirationDate?: number;
+}
+
+export interface ProfileCookieTransferResult {
+  count: number;
+  canceled?: boolean;
+  savedPath?: string;
+}
+
+export type BrowserPermissionName =
+  | 'media'
+  | 'geolocation'
+  | 'notifications'
+  | 'clipboard-read'
+  | 'midi'
+  | 'midiSysex'
+  | 'display-capture'
+  | 'openExternal'
+  | 'other';
+
+export interface PermissionRequestPayload {
+  id: string;
+  tabId?: string;
+  origin: string;
+  permission: BrowserPermissionName;
+  rawPermission: string;
+  details?: string;
 }
 
 export interface DownloadItem {
@@ -357,6 +562,8 @@ export interface McpServerInfo {
   requireAuth: boolean;
   authToken: string;
   cdpUrl: string;
+  /** Extra environment variables the MCP client must pass to the runtime. */
+  env?: Record<string, string>;
 }
 
 export interface FindResultPayload {
@@ -536,6 +743,12 @@ export interface BrowserSettings {
   autoCheckUpdates?: boolean;
   autoDownloadUpdates?: boolean;
   keepRunningInBackground?: boolean;
+  /** 'restore' reopens the previous session (crash recovery); 'new-tab' starts blank. */
+  startupBehavior?: 'new-tab' | 'restore';
+  /** Per-origin zoom factors, applied automatically when a page loads. */
+  siteZoom?: Record<string, number>;
+  /** WebRTC policy applied to every tab session. */
+  webrtcMode?: 'proxy-only' | 'real';
 }
 
 export interface AppStateSnapshot {
@@ -554,6 +767,10 @@ export interface AppStateSnapshot {
   connectedAgents: ConnectedAgentInfo[];
   agentStatus: AgentServerStatus;
   coreStatus: CoreStatus;
+  profiles: BrowserProfile[];
+  proxyAssets: ProxyAsset[];
+  assetAudit: AssetAuditEntry[];
+  session: SessionSnapshot | null;
 }
 
 export interface ImportResult {
@@ -599,6 +816,57 @@ export interface ElectronAPI {
   closeTab: (tabId: string) => Promise<void>;
   reopenClosedTab: () => Promise<BrowserTabState | null>;
   activateTab: (tabId: string) => Promise<void>;
+  setTabMuted: (tabId: string, muted: boolean) => Promise<void>;
+  removeHistoryEntry: (idOrUrl: string) => Promise<void>;
+  importBookmarks: () => Promise<{ added: number; canceled?: boolean }>;
+  exportBookmarks: () => Promise<{ count: number; savedPath?: string; canceled?: boolean }>;
+  respondPermission: (id: string, allow: boolean, remember?: boolean) => Promise<void>;
+  fingerprintReport: (tabId: string) => Promise<{
+    url: string;
+    checks: Array<{ label: string; actual: string; expected?: string; ok: boolean }>;
+    score: number;
+  }>;
+  // Environments (profiles)
+  createProfile: (input: {
+    name: string;
+    nodeId?: string;
+    group?: string;
+    note?: string;
+    fingerprintProtection?: boolean;
+  }) => Promise<BrowserProfile>;
+  updateProfile: (profile: BrowserProfile) => Promise<BrowserProfile>;
+  deleteProfile: (profileId: string) => Promise<void>;
+  launchProfile: (profileId: string, options?: { url?: string }) => Promise<BrowserTabState>;
+  exportProfileCookies: (profileId: string) => Promise<ProfileCookieTransferResult>;
+  importProfileCookies: (profileId: string) => Promise<ProfileCookieTransferResult>;
+  exportProfiles: () => Promise<{ count: number; savedPath?: string; canceled?: boolean }>;
+  importProfiles: (mode?: 'merge' | 'replace') => Promise<{ added: number; updated: number; canceled?: boolean }>;
+  // Proxy assets
+  importAssets: (input: {
+    text: string;
+    defaultProtocol?: 'socks' | 'http';
+    namePrefix?: string;
+    region?: string;
+    stickyMinutes?: number;
+    sessionTemplate?: string;
+    maxConcurrency?: number;
+    extractUrl?: string;
+  }) => Promise<{ added: number; skipped: number; errors: string[] }>;
+  updateAsset: (asset: ProxyAsset) => Promise<ProxyAsset>;
+  deleteAsset: (assetId: string) => Promise<void>;
+  testAsset: (assetId: string) => Promise<ProxyAsset>;
+  testAllAssets: () => Promise<{ tested: number; failed: number }>;
+  rotateAsset: (assetId: string) => Promise<ProxyAsset>;
+  exportAssets: () => Promise<{ count: number; savedPath?: string; canceled?: boolean }>;
+  clearAssetAudit: () => Promise<void>;
+  launchProfilesBatch: (profileIds: string[]) => Promise<{ opened: number; errors: string[] }>;
+  createProfilesBatch: (input: {
+    count: number;
+    namePrefix: string;
+    nodeId?: string;
+    fingerprintProtection?: boolean;
+    group?: string;
+  }) => Promise<{ created: number; profiles: BrowserProfile[] }>;
   navigateTab: (tabId: string, urlOrQuery: string) => Promise<void>;
   goBack: (tabId: string) => Promise<void>;
   goForward: (tabId: string) => Promise<void>;
@@ -716,6 +984,7 @@ export interface ElectronAPI {
   onWindowFullscreen?: (cb: (fullscreen: boolean) => void) => () => void;
   onDownloadsUpdated: (cb: (items: DownloadItem[]) => void) => () => void;
   onFindResult: (cb: (result: FindResultPayload) => void) => () => void;
+  onPermissionRequest: (cb: (payload: PermissionRequestPayload) => void) => () => void;
   onAgentLogAppended: (cb: (entry: AgentActionLogEntry) => void) => () => void;
   onTabDropHighlight: (cb: (highlighted: boolean) => void) => () => void;
   onSubscriptionRefreshed: (cb: (notice: SubscriptionRefreshNotice) => void) => () => void;

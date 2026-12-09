@@ -2204,3 +2204,66 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 
 
+
+/* ---------------------------------------------------------------------------
+   Post-review additions: permission prompt, tab search helpers, tab badges
+   --------------------------------------------------------------------------- */
+.permission-bar {
+  position: fixed;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: min(760px, 92vw);
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--surface-1);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow);
+  font-size: 12.5px;
+}
+.permission-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.permission-origin { color: var(--text-muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; }
+.permission-remember { display: flex; align-items: center; gap: 5px; font-size: 11.5px; white-space: nowrap; }
+.permission-actions { display: flex; gap: 6px; }
+.tab-fallback-badge {
+  font-size: 9.5px;
+  line-height: 1.4;
+  padding: 1px 4px;
+  border-radius: 5px;
+  background: rgba(239, 68, 68, 0.16);
+  color: var(--red-text);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  white-space: nowrap;
+}
+.tab-mute {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  font-size: 10px;
+  line-height: 1;
+  padding: 1px 2px;
+  color: var(--text-muted);
+}
+.tab-mute:hover { color: var(--text); }
+.tab-mute.is-muted { color: var(--red-text); }
+.profile-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--surface-1);
+}
+.profile-card-head { display: flex; align-items: center; gap: 6px; }
+.profile-card-name { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-card-sub { font-size: 11px; color: var(--text-muted); }
+.profile-card-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.fp-report-row { display: flex; gap: 8px; align-items: flex-start; padding: 6px 0; border-bottom: 1px dashed var(--border); font-size: 12px; }
+.fp-report-row:last-child { border-bottom: 0; }
+.fp-report-ok { color: var(--green-text, #047857); font-weight: 700; }
+.fp-report-bad { color: var(--red-text); font-weight: 700; }

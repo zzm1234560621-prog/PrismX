@@ -14,26 +14,49 @@ concurrency:
 
 jobs:
   verify:
-    name: Build & Test (${{ matrix.os }})
+    name: Build & Test (${{ matrix.os }} / ${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
             platform: win32
+            arch: x64
             package_script: package:win
             artifact_path: release/PrismX-win-x64
             artifact_name: PrismX-win-x64
           - os: macos-15
             platform: darwin
+            arch: arm64
             package_script: package:mac
             artifact_path: release/PrismX-darwin-arm64
             artifact_name: PrismX-darwin-arm64
+          # Intel Macs are a supported target (README) and the in-app updater now matches
+          # release assets strictly by architecture, so an x64 DMG has to exist or those
+          # users can never update. `macos-15-intel` is the Intel macOS 15 image; check
+          # actions/runner-images for the currently supported Intel label before changing it.
+          - os: macos-15-intel
+            platform: darwin
+            arch: x64
+            package_script: package:mac
+            artifact_path: release/PrismX-darwin-x64
+            artifact_name: PrismX-darwin-x64
           - os: ubuntu-latest
             platform: linux
+            arch: x64
             package_script: package:linux
             artifact_path: release/PrismX-linux-x64
             artifact_name: PrismX-linux-x64
+          # Native arm64 runner: the Linux bundle embeds the Electron runtime from
+          # `node_modules/electron/dist`, so an arm64 build cannot be cross-packaged from
+          # the x64 runner. `package-lock.json` carries every platform's optional deps
+          # (@esbuild/*, @rollup/*), so `npm ci` resolves natively here.
+          - os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            package_script: package:linux
+            artifact_path: release/PrismX-linux-arm64
+            artifact_name: PrismX-linux-arm64
 
     runs-on: ${{ matrix.os }}
 
@@ -69,16 +92,18 @@ jobs:
 
       - name: Run Windows smoke test
         if: matrix.platform == 'win32'
-        run: .\release\PrismX-win-x64\PrismX.exe --smoke-test
+        run: |
+          $exe = "${{ matrix.artifact_path }}\PrismX.exe"
+          & $exe --smoke-test
 
       - name: Verify macOS bundle
         if: matrix.platform == 'darwin'
         run: |
-          APP="release/PrismX-darwin-arm64/PrismX.app"
+          APP="${{ matrix.artifact_path }}/PrismX.app"
           test -x "$APP/Contents/MacOS/PrismX"
           test -x "$APP/Contents/Resources/bin/sing-box"
           test -f "$APP/Contents/Frameworks/Electron Framework.framework/Electron Framework"
-          ./release/PrismX-darwin-arm64/PrismX.app/Contents/Resources/bin/sing-box version
+          "$APP/Contents/Resources/bin/sing-box" version
           ABS_LINKS=$(find "$APP" -type l -exec sh -c 'for l; do t=$(readlink "$l"); case "$t" in /*) echo "$l -> $t";; esac; done' _ {} +)
           if [ -n "$ABS_LINKS" ]; then
             echo "ERROR: Found absolute symlinks inside macOS bundle:"
@@ -86,10 +111,18 @@ jobs:
             exit 1
           fi
           codesign --verify --deep --strict "$APP"
+          # Prove the embedded runtime is really the architecture this leg claims to build;
+          # a mismatched Electron dist would otherwise ship a bundle that cannot launch.
+          ARCHS=$(lipo -archs "$APP/Contents/MacOS/PrismX")
+          echo "PrismX main binary architectures: $ARCHS"
+          case "${{ matrix.arch }}" in
+            arm64) echo "$ARCHS" | grep -qw arm64 ;;
+            *) echo "$ARCHS" | grep -qw x86_64 ;;
+          esac
           test -f "$APP/Contents/Resources/scripts/tun-helper.cjs"
           ELECTRON_RUN_AS_NODE=1 "$APP/Contents/MacOS/PrismX" -e "console.log('RUN_AS_NODE_OK', process.version)" | grep -q 'RUN_AS_NODE_OK'
           VERSION=$(node -p "require('./package.json').version")
-          DMG="release/PrismX-${VERSION}-darwin-arm64.dmg"
+          DMG="release/PrismX-${VERSION}-darwin-${{ matrix.arch }}.dmg"
           test -f "$DMG"
           MOUNT_DIR=$(mktemp -d /private/tmp/prismx-dmg-verify.XXXXXX)
           cleanup_dmg() {
@@ -123,12 +156,22 @@ jobs:
       - name: Verify Linux bundle
         if: matrix.platform == 'linux'
         run: |
-          test -x release/PrismX-linux-x64/prismx
-          test -x release/PrismX-linux-x64/prismx-launch.sh
-          bash -n release/PrismX-linux-x64/prismx-launch.sh
-          test -f release/PrismX-linux-x64/prismx.desktop
-          test -x release/PrismX-linux-x64/resources/bin/sing-box
-          ./release/PrismX-linux-x64/resources/bin/sing-box version
+          test -x "${{ matrix.artifact_path }}/prismx"
+          test -x "${{ matrix.artifact_path }}/prismx-launch.sh"
+          bash -n "${{ matrix.artifact_path }}/prismx-launch.sh"
+          test -f "${{ matrix.artifact_path }}/prismx.desktop"
+          test -x "${{ matrix.artifact_path }}/resources/bin/sing-box"
+          "${{ matrix.artifact_path }}/resources/bin/sing-box" version
+          test "$(node -p 'process.arch')" = "${{ matrix.arch }}"
+          # The bundled Electron runtime must match the declared target too.
+          case "${{ matrix.arch }}" in
+            arm64) EXPECT_ELF=aarch64 ;;
+            *) EXPECT_ELF=x86-64 ;;
+          esac
+          for binary in "${{ matrix.artifact_path }}/prismx" "${{ matrix.artifact_path }}/resources/bin/sing-box"; do
+            file "$binary" | grep -q "$EXPECT_ELF"
+            echo "arch OK ($EXPECT_ELF): $binary"
+          done
 
       - name: Build Windows installer & stage release assets
         if: matrix.platform == 'win32' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
@@ -155,11 +198,11 @@ jobs:
         run: |
           VERSION=$(node -p "require('./package.json').version")
           mkdir -p release/assets
-          DMG="release/PrismX-${VERSION}-darwin-arm64.dmg"
+          DMG="release/PrismX-${VERSION}-darwin-${{ matrix.arch }}.dmg"
           if [ -f "$DMG" ]; then
             cp "$DMG" release/assets/
           else
-            ditto -c -k --sequesterRsrc --keepParent release/PrismX-darwin-arm64/PrismX.app "release/assets/PrismX-${VERSION}-darwin-arm64.zip"
+            ditto -c -k --sequesterRsrc --keepParent "${{ matrix.artifact_path }}/PrismX.app" "release/assets/PrismX-${VERSION}-darwin-${{ matrix.arch }}.zip"
           fi
 
       - name: Stage Linux release assets
@@ -167,13 +210,13 @@ jobs:
         run: |
           VERSION=$(node -p "require('./package.json').version")
           mkdir -p release/assets
-          tar -czf "release/assets/PrismX-${VERSION}-linux-x64.tar.gz" -C release PrismX-linux-x64
+          tar -czf "release/assets/PrismX-${VERSION}-linux-${{ matrix.arch }}.tar.gz" -C release "PrismX-linux-${{ matrix.arch }}"
 
       - name: Upload release assets
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
         with:
-          name: release-assets-${{ matrix.platform }}
+          name: release-assets-${{ matrix.platform }}-${{ matrix.arch }}
           path: release/assets
           retention-days: 7
 
@@ -197,7 +240,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download 3-OS release assets
+      - name: Download release assets (5 targets)
         uses: actions/download-artifact@v4
         with:
           pattern: release-assets-*
@@ -223,12 +266,19 @@ jobs:
           ### Downloads / 下载说明
           - **Windows (x64 Installer / 推荐一键安装包)**: \`PrismX-Setup-$VERSION-x64.exe\`
           - **Windows (x64 Portable / 便携压缩包)**: \`PrismX-$VERSION-win-x64-portable.zip\`
-          - **macOS (Apple Silicon arm64)**: \`PrismX-$VERSION-darwin-arm64.dmg\`
+          - **macOS (Apple Silicon arm64 / M 系列芯片)**: \`PrismX-$VERSION-darwin-arm64.dmg\`
+          - **macOS (Intel x64 / Intel 芯片)**: \`PrismX-$VERSION-darwin-x64.dmg\`
             - **macOS 首次打开提示（未签名开源构建）**：拖入 \`Applications\` 后，若系统提示「已损坏 / 无法验证开发者」，在终端执行一次 \`xattr -cr /Applications/PrismX.app\` 即可正常打开。
           - **Linux (x64)**: \`PrismX-$VERSION-linux-x64.tar.gz\`
+          - **Linux (arm64 / ARM64 服务器与设备)**: \`PrismX-$VERSION-linux-arm64.tar.gz\`
           - **Checksums / 校验和**: \`SHA256SUMS.txt\`
+          - **自动更新**：内置更新器按架构严格匹配安装包，请下载与你的机器架构一致的版本，否则更新会被跳过并提示无可用安装包。
 
           ### Highlights / 更新亮点
+          - **Environments, Proxy Assets Auto-Rotation & Audit, Session Restore & 5-Target CI (v1.5.15 – v1.5.17)**:
+            - **Proxy Asset Auto-Rotation & Audit (v1.5.17)**: Scheduled \`stickyMinutes\` rotation (batched core restart), automatic failure-driven IP rotation with cooldown after 3 consecutive health failures, newest-first 500-entry audit log (\`assetAudit\`), and 1-click batch environment creation (up to 100 profiles).
+            - **Proxy Asset Layer (v1.5.16)**: Bulk import (\`host:port\`, \`host:port:user:pass\`, \`user:pass@host:port\`, \`socks5/http\`, raw proxy URIs), sticky-session \`{sid}\` templates, vendor extract URL fetching, \`maxConcurrency\` tab caps, expiration handling, health tracking, and encrypted passwords/raw URIs at rest.
+            - **Stability, Partition GC & Browser Foundations (v1.5.15)**: Conservative unused \`persist:tab-*\` partition garbage collection (7-day orphan grace + LRU cap), serialized browser/TUN core lifecycle queues, pre-flight port re-allocation, immediate secret config deletion after core startup, Windows PAC (\`AutoConfigURL\`) suspend/restore + IP forwarding rollback, session/crash restore, site permission prompt bar (with Remember option), built-in PDF viewer, Tab Search (\`Ctrl/Cmd+Shift+A\`), tab mute, per-site zoom, Netscape bookmarks HTML import/export, Environments (Profiles) with cookie/profile JSON transfer + fingerprint self-check, bundled \`ELECTRON_RUN_AS_NODE=1\` MCP config, and strict-arch 5-target CI builds (Win x64, macOS arm64/x64, Linux x64/arm64).
           - **Drag Selected Text to Tab Strip Search (v1.5.14)**:
             - **Search or Open Dragged Text in New Tab**: Dragging selected webpage text (such as \`Tor 洋葱站点\`) or bare domains onto the top tab strip / \`+\` button now opens a new inherited tab using your configured default search engine (or opens the domain directly), instead of ignoring non-URL plain text.
           - **Background TUN Tray & Quick Window Close Shortcuts (v1.5.13)**:

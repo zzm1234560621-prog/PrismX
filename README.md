@@ -157,7 +157,7 @@ npm.cmd start
 | :--- | :--- |
 | `npm.cmd run typecheck` | Run TypeScript type check across main, preload, MCP, renderer, and shared modules (`tsc --noEmit`). |
 | `npm.cmd run build` | Bundle `dist/main/index.cjs`, `dist/preload/index.cjs`, `dist/mcp/server.cjs`, and `dist/renderer/`. |
-| `npm.cmd test` | Run all **15 test suites (50+ checks)** covering proxy parsing (`?ed=`, Hysteria2 bw), security warnings, `safeStorage` encryption, `urltest`/`bypassCn`/QUIC config generation, real `sing-box check/run`, extensions, MCP/HTTP, failover, autostart & speed probing. |
+| `npm.cmd test` | Run all **20+ test suites (80+ checks)** covering proxy parsing (`?ed=`, Hysteria2 bw), security warnings, `safeStorage` encryption, `urltest`/`bypassCn`/QUIC config generation, real `sing-box check/run`, extensions, MCP/HTTP, failover, autostart, bookmark import/export & speed probing. |
 | `electron . --smoke-test` | Boot Electron headlessly to verify IPC registration, `TabManager`, `ExtensionManager`, and `sing-box` lifecycle (`SMOKE_TEST_OK`). |
 | `npm.cmd run package:win` | Package standalone portable Windows build into `release/PrismX-win-x64/PrismX.exe`. |
 | `npm.cmd run package:installer` | Package Windows build and compile `release/PrismX-Setup-<version>-x64.exe` + portable `.zip` + `SHA256SUMS.txt` via Inno Setup 6. |
@@ -176,8 +176,9 @@ In **PrismX AI Mode -> Interface Settings**, click **Copy MCP JSON** to copy you
 {
   "mcpServers": {
     "prismx": {
-      "command": "node",
-      "args": ["C:/path/to/PrismX/dist/mcp/server.cjs"]
+      "command": "C:/path/to/PrismX/PrismX.exe",
+      "args": ["C:/path/to/PrismX/resources/scripts/mcp-server.cjs"],
+      "env": { "ELECTRON_RUN_AS_NODE": "1" }
     }
   }
 }
@@ -297,3 +298,59 @@ PrismX/
 ## ⚠️ Disclaimer
 
 PrismX is built strictly for legitimate network engineering, multi-region QA testing, localization verification, isolated browser workspaces, and AI agent research. Users are solely responsible for complying with applicable local laws, network policies, and target service terms of use.
+
+---
+
+## 🩹 v1.5.15 — Hardening & browser fundamentals
+
+A full audit pass fixed the issues that made the app feel like a demo rather than a browser:
+
+**Storage & privacy**
+- **Partition GC**: every tab owns a `persist:tab-*` Chromium profile; orphaned ones are now reclaimed on startup (kept: session / history / environments; 7-day grace for in-flight tabs, LRU cap beyond that).
+- **No plaintext credentials on disk**: the generated `sing-box` configs are deleted as soon as the core has parsed them (browser core immediately, TUN core on stop) and purged on startup.
+- **Keychain failures never destroy data**: an undecryptable secret now keeps its ciphertext (with a loud warning) instead of being overwritten with an empty string.
+
+**Browser fundamentals**
+- **Session restore / crash recovery** (Settings → General → "On startup", default *restore*).
+- **Permission prompts** for camera / microphone / geolocation / notifications / clipboard / MIDI, with per-site "remember".
+- **Built-in PDF viewer**, **tab search** (`Ctrl/⌘+Shift+A`), **tab mute**, **per-site zoom**, **bookmark HTML import/export**, **history search + per-entry delete**, and translate now opens in a new tab instead of navigating away.
+
+**Environments (anti-detect workflow)**
+- New **environment (profile)** model: named, reusable identities backed by their own partition, exit node, zoom and fingerprint.
+- **Cookie import/export per environment**, environment JSON import/export.
+- Optional **fingerprint overrides** per environment: timezone, `Accept-Language`, WebGL renderer, canvas noise toggle, WebRTC mode (`proxy-only` / `real`).
+- **Fingerprint self-check**: one click scores the active tab (UA, webdriver, plugins, WebGL renderer, timezone, languages, hardware concurrency, canvas readability).
+
+**Reliability**
+- Core lifecycle (start / stop / reload) is now serialized — rapid toggles can no longer spawn two competing `sing-box` processes.
+- Free-port pre-flight before every browser-core start (auto re-allocates a node port that is already bound).
+- Windows IP-forwarding is rolled back when TUN fails to start, and **PAC (`AutoConfigURL`) is suspended/restored** alongside the fixed system proxy.
+- AI skill runs clean up the tabs they opened; MCP config now launches the bundled Electron binary as Node (`ELECTRON_RUN_AS_NODE=1`), so **no system Node.js is required**.
+
+**Platform**
+- Linux: `Exec=env VAR=… /path/app` and `sh -c "…"` desktop entries now resolve to the real binary (previously collapsed into a bogus `/usr/bin/env` entry).
+- macOS: bundle metadata is read with 8-way parallelism (first visit to App Routing is much faster); macOS 13+ limitation of "start hidden at login" is surfaced instead of silently ignored.
+
+### Proxy assets (v1.5.16)
+
+A **proxy asset** is a user-owned proxy (residential pool, static IP, your own server) that survives
+subscription refreshes. Assets are materialized as extra runtime nodes (`asset_<id>`) with a stable
+loopback port, so tabs, environments, app rules and TUN rules can bind them exactly like any node.
+
+- **Bulk import** one per line: `host:port`, `host:port:user:pass`, `user:pass@host:port`,
+  `socks5://user:pass@host:port#label`, or `ss/vmess/vless/trojan/hysteria2://` URIs.
+- **Sticky sessions**: set a credential template such as `user-session-{sid}`; *Rotate* bumps the
+  session id and restarts the core so the vendor hands out a new IP.
+- **Vendor extract URLs**: paste a provider API endpoint; *Rotate* pulls a fresh proxy line from it.
+- **Health**: per-asset latency / exit IP / consecutive failures (3 failures auto-mark it `dead`,
+  a successful probe revives it), plus "Test all" with progress.
+- **Concurrency guard**: `maxConcurrency` blocks opening more tabs than the plan allows.
+- **Lifecycle**: pause / enable / delete, expiry timestamp, region tag, cost label and notes.
+- Environments bind assets through the normal node picker; deleting an asset moves its tabs to direct.
+
+### Asset automation & audit (v1.5.17)
+
+- **Scheduled rotation**: set `stickyMinutes` on an asset; every minute PrismX rotates the ones whose sticky session expired (`autoRotate: false` opts out), batching up to 5 per pass and restarting the core once.
+- **Failure-driven rotation**: after 3 consecutive probe failures an asset rotates automatically (2-minute cooldown, `rotateOnFailure: false` opts out), which is what keeps residential pools from silently dying.
+- **Audit trail**: every rotate / failed rotate / probe / environment bind / pause / delete / import is recorded (newest first, capped at 500) with the environment name, so "why did every tab switch to a US IP today" is answerable from the UI.
+- **Batch environments**: create up to 100 environments at once with a name prefix, all bound to the selected node or asset.

@@ -54,17 +54,25 @@ import { aggregateTrafficSnapshot, createInitialTrafficRateState, matchConnectio
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { SubscriptionAutoRefresher, computeSubscriptionNodeDiff } from '../src/main/core/subscriptionRefresher.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { AUTOSTART_MINIMIZED_FLAG, applyLinuxAutostart, buildLinuxAutostartDesktopEntry, isLaunchedMinimized, resolveAutoLaunchExec } from '../src/main/system/autoLaunch.ts';
+import { AUTOSTART_MINIMIZED_FLAG, applyLinuxAutostart, buildLinuxAutostartDesktopEntry, isLaunchedMinimized, macAutoLaunchHiddenSupported, resolveAutoLaunchExec } from '../src/main/system/autoLaunch.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { allocateUniqueFilePath, sanitizeDownloadFilename } from '../src/shared/downloadFilename.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { formatShortcutLabel, matchShortcutInput } from '../src/shared/shortcuts.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { isMacSystemAppBundle } from '../src/main/system/processScanner.ts';
+import { isMacSystemAppBundle, parseLinuxDesktopEntry } from '../src/main/system/processScanner.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { AppUpdater, buildLinuxUpdateScript, buildMacUpdateScript, buildWindowsUpdateScript, compareSemver, parseSha256Sums, resolveMacAppBundlePath, selectReleaseAsset } from '../src/main/system/appUpdater.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { createTrayIconRgba, decideCloseShortcutBehavior, shouldHideLastWindowToBackground } from '../src/main/system/backgroundMode.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { applyPartitionGc, collectKeepPartitions, partitionDirName, planPartitionGc } from '../src/main/storage/partitionGc.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { parseBookmarksHtml, serializeBookmarksHtml } from '../src/shared/bookmarkHtml.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { applyAssetSession, assetIdFromRuntimeNodeId, assetRuntimeNodeId, buildExtractedAssetPatch, isAssetRotationDue, isAssetUsable, makeAssetSessionId, parseAssetImport, selectAssetsDueForRotation, shouldRotateAfterFailures } from '../src/shared/proxyAsset.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { buildAssetNodes, isAssetNodeId, materializeAssetNode, stripAssetNodes } from '../src/main/core/assetNodes.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildPosixShellLauncherScript, extractFailingOutboundFromSingboxError, parseMacScutilDirectDns } from '../src/main/core/singboxManager.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -4784,6 +4792,33 @@ describe('Built-in cross-platform auto-updater & download controls (v1.5.12)', (
       'PrismX-1.5.12-linux-x64.tar.gz',
     );
 
+    // Architecture must never be substituted: installing a foreign-arch build leaves the
+    // user with an app that no longer launches (Intel Mac vs arm64-only release, arm64
+    // Linux vs x64-only tarball).
+    assert.equal(
+      selectReleaseAsset(sampleAssets, { platform: 'darwin', arch: 'x64' }),
+      null,
+    );
+    assert.equal(
+      selectReleaseAsset(sampleAssets, { platform: 'linux', arch: 'arm64' }),
+      null,
+    );
+    // Universal macOS bundles legitimately cover both architectures.
+    assert.equal(
+      selectReleaseAsset(
+        [{ name: 'PrismX-1.5.12-darwin-universal.dmg', size: 140, browser_download_url: 'https://example.com/uni.dmg' }],
+        { platform: 'darwin', arch: 'x64' },
+      )?.name,
+      'PrismX-1.5.12-darwin-universal.dmg',
+    );
+    assert.equal(
+      selectReleaseAsset(
+        [{ name: 'PrismX-1.5.12-darwin-universal.dmg', size: 140, browser_download_url: 'https://example.com/uni.dmg' }],
+        { platform: 'darwin', arch: 'arm64' },
+      )?.name,
+      'PrismX-1.5.12-darwin-universal.dmg',
+    );
+
     assert.equal(resolveMacAppBundlePath('/Applications/PrismX.app/Contents/MacOS/PrismX'), '/Applications/PrismX.app');
     assert.equal(resolveMacAppBundlePath('/Volumes/PrismX/PrismX.app/Contents/MacOS/PrismX'), '/Applications/PrismX.app');
     assert.equal(
@@ -5079,3 +5114,509 @@ describe('Background TUN tray & window-close shortcuts (v1.5.13)', () => {
 function cryptoHashSha256(buf: Buffer): string {
   return crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
 }
+
+// ---------------------------------------------------------------------------
+// Post-review hardening: partition GC, bookmark import/export, session restore,
+// encrypted-secret failure handling, Linux Exec= unwrapping, macOS autostart
+// ---------------------------------------------------------------------------
+describe('Partition GC, bookmarks, session & platform hardening (v1.5.15)', () => {
+  test('partitionGc keeps referenced partitions and reclaims stale tab directories', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-gc-'));
+    const partitionsRoot = path.join(root, 'Partitions');
+    fs.mkdirSync(partitionsRoot, { recursive: true });
+    const now = Date.now();
+    const day = 86_400_000;
+
+    const make = (name: string, ageDays: number, bytes = 32): string => {
+      const dir = path.join(partitionsRoot, name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'Cache'), Buffer.alloc(bytes, 1));
+      const stamp = new Date(now - ageDays * day);
+      fs.utimesSync(dir, stamp, stamp);
+      return dir;
+    };
+
+    make('tab-keep-old', 400);
+    make('tab-keep-new', 1);
+    make('tab-orphan-old', 30);
+    make('tab-orphan-new', 1);
+    const unrelated = path.join(partitionsRoot, 'not-a-tab');
+    fs.mkdirSync(unrelated, { recursive: true });
+
+    const keep = collectKeepPartitions({
+      history: [
+        {
+          id: 'h1',
+          title: 'a',
+          url: 'https://a.test',
+          nodeId: 'direct',
+          visitedAt: now,
+          partition: 'persist:tab-keep-old',
+        },
+        {
+          id: 'h2',
+          title: 'b',
+          url: 'https://b.test',
+          nodeId: 'direct',
+          visitedAt: now,
+          partition: 'persist:tab-keep-new',
+        },
+      ],
+      profiles: [],
+      sessionPartitions: [],
+    });
+    assert.equal(partitionDirName('persist:tab-keep-old'), 'tab-keep-old');
+    assert.ok(keep.has('tab-keep-old'));
+
+    const plan = planPartitionGc({
+      partitionRoot: partitionsRoot,
+      keep,
+      now,
+      graceDays: 7,
+      maxAgeDays: 120,
+      maxKeep: 20,
+    });
+    assert.ok(plan.remove.includes('tab-orphan-old'));
+    assert.ok(plan.remove.includes('tab-orphan-new') === false, 'fresh orphan keeps its grace period');
+    assert.ok(plan.remove.includes('tab-keep-new') === false);
+    assert.ok(plan.reclaimBytes > 0);
+
+    const result = applyPartitionGc({
+      partitionRoot: partitionsRoot,
+      keep,
+      now,
+      graceDays: 7,
+      maxAgeDays: 120,
+      maxKeep: 20,
+    });
+    assert.ok(result.removed >= 1);
+    assert.equal(fs.existsSync(path.join(partitionsRoot, 'not-a-tab')), true, 'never touches unrelated dirs');
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  test('bookmark HTML round-trips through parseBookmarksHtml and skips unsafe schemes', () => {
+    const html = serializeBookmarksHtml(
+      [
+        { title: 'A & B', url: 'https://example.com/a?x=1&y=2' },
+        { title: 'Duplicate', url: 'https://example.com/a?x=1&y=2' },
+        { title: 'Bad', url: 'javascript:alert(1)' },
+      ],
+      { folderName: 'Test', now: 1_700_000_000_000 }
+    );
+    assert.ok(html.includes('NETSCAPE-Bookmark-file-1'));
+    const parsed = parseBookmarksHtml(html);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].title, 'A & B');
+    assert.equal(parsed[0].url, 'https://example.com/a?x=1&y=2');
+    assert.deepEqual(parseBookmarksHtml('javascript:alert(1)'), []);
+    assert.equal(parseBookmarksHtml('<a href="https://网.example/路径">中文</a>')[0].title, '中文');
+  });
+
+  test('StateStore keeps ciphertext when a stored secret cannot be decrypted', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-secret-'));
+    try {
+      const codec = {
+        encrypt: (value: string) => Buffer.from(value, 'utf8').toString('base64'),
+        decrypt: (value: string) => Buffer.from(value, 'base64').toString('utf8'),
+      };
+      const store = new StateStore(dir, { secretCodec: codec });
+      store.load();
+      store.setAiSettings({ authToken: 'super-secret-token' });
+      assert.ok(fs.readFileSync(path.join(dir, 'state.json'), 'utf8').includes('enc:v1:'));
+
+      // Simulate an OS keychain reset: the same ciphertext can no longer be decrypted.
+      const broken: import('../src/main/storage/store').StateSecretCodec = {
+        encrypt: codec.encrypt,
+        decrypt: () => {
+          throw new Error('keychain reset');
+        },
+      };
+      const warnings: string[] = [];
+      const reloaded = new StateStore(dir, { secretCodec: broken, onWarn: (m) => warnings.push(m) });
+      const state = reloaded.load();
+      assert.ok(warnings.some((w) => w.includes('decrypt')));
+      assert.ok(
+        state.aiSettings.authToken.startsWith('enc:v1:'),
+        'undecryptable secret must stay encrypted instead of being wiped'
+      );
+      // A later persist must not destroy it either.
+      reloaded.setBrowserSettings({ uiLanguage: 'en-US' });
+      const raw = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+      assert.ok(String(raw.aiSettings.authToken).startsWith('enc:v1:'));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('StateStore persists session snapshots, environments and per-site zoom', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-session-'));
+    try {
+      const store = new StateStore(dir);
+      store.load();
+      store.setBrowserSettings({
+        startupBehavior: 'restore',
+        siteZoom: { 'https://github.com': 1.25, 'javascript:alert(1)': 5 },
+      });
+      const profile = store.setProfiles([
+        {
+          id: 'prof_abc123',
+          name: 'Amazon US 01',
+          nodeId: 'country:US',
+          partition: 'persist:tab-abc123',
+          fingerprintProtection: true,
+          fingerprint: { timezone: 'America/Los_Angeles', canvasNoise: false, webrtc: 'proxy-only' },
+          createdAt: Date.now(),
+        },
+      ]);
+      assert.equal(profile.length, 1);
+      store.setSession(
+        {
+          tabs: [
+            { url: 'https://example.com', title: 'Example', nodeId: 'country:JP', partition: 'persist:tab-abc123' },
+            { url: 'javascript:alert(1)', title: 'bad', nodeId: 'direct' },
+          ],
+          activeIndex: 3,
+          savedAt: Date.now(),
+        },
+        'immediate'
+      );
+
+      const reloaded = new StateStore(dir).load();
+      assert.equal(reloaded.browserSettings.startupBehavior, 'restore');
+      assert.equal(reloaded.browserSettings.siteZoom?.['https://github.com'], 1.25);
+      assert.equal(reloaded.browserSettings.siteZoom?.['javascript:alert(1)'], undefined);
+      assert.equal(reloaded.profiles[0].fingerprint?.canvasNoise, false);
+      assert.equal(reloaded.session?.tabs.length, 1, 'unsafe URLs are dropped');
+      assert.equal(reloaded.session?.activeIndex, 0, 'active index is clamped');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Linux desktop entries unwrap env / sh -c launchers', () => {
+    const entry = (exec: string) =>
+      parseLinuxDesktopEntry(`[Desktop Entry]\nType=Application\nName=App\nExec=${exec}\n`);
+    assert.equal(entry('/usr/bin/code %F')?.execRaw, '/usr/bin/code');
+    assert.equal(
+      entry('env BAMF_DESKTOP_FILE_HINT=/var/lib/x.desktop /usr/bin/code %U')?.execRaw,
+      '/usr/bin/code'
+    );
+    assert.equal(entry('sh -c "/opt/My App/bin/app --flag %U"')?.execRaw, '/opt/My');
+  });
+
+  test('macAutoLaunchHiddenSupported flags macOS 13+ login-item limitation', () => {
+    assert.equal(macAutoLaunchHiddenSupported('12.7.4', 'darwin'), true);
+    assert.equal(macAutoLaunchHiddenSupported('13.6', 'darwin'), false);
+    assert.equal(macAutoLaunchHiddenSupported('14.2.1', 'darwin'), false);
+    assert.equal(macAutoLaunchHiddenSupported('unparsable', 'darwin'), true);
+    assert.equal(macAutoLaunchHiddenSupported('13.6', 'win32'), true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Proxy asset layer (v1.5.16): import formats, sticky sessions, materialization
+// ---------------------------------------------------------------------------
+describe('Proxy asset layer (v1.5.16)', () => {
+  const baseAsset = (over: Record<string, unknown> = {}) => ({
+    id: 'pa_test01',
+    name: 'Test asset',
+    protocol: 'socks' as const,
+    server: 'gate.example.com',
+    port: 8000,
+    username: 'user',
+    password: 'pass',
+    status: 'active' as const,
+    createdAt: 1,
+    ...over,
+  });
+
+  test('parseAssetImport understands the common bulk formats', () => {
+    const parsed = parseAssetImport(
+      [
+        '# comment line',
+        '1.2.3.4:1080',
+        'gate.example.com:8000:user:pass',
+        'user2:pass2@5.6.7.8:3128',
+        'socks5://u:p@9.9.9.9:1080#US-LA-01',
+        'http://u2:p2@proxy.example.net:8080',
+        'ss://YWVzLTEyOC1nY206cGFzcw==@10.0.0.1:8388#SS-Node',
+        'not a proxy line',
+      ].join('\n'),
+      { defaultProtocol: 'socks' },
+    );
+    assert.equal(parsed.assets.length, 6);
+    assert.equal(parsed.errors.length, 1);
+    assert.deepEqual(
+      { server: parsed.assets[0].server, port: parsed.assets[0].port },
+      { server: '1.2.3.4', port: 1080 },
+    );
+    assert.equal(parsed.assets[1].username, 'user');
+    assert.equal(parsed.assets[1].password, 'pass');
+    assert.equal(parsed.assets[2].server, '5.6.7.8');
+    assert.equal(parsed.assets[2].username, 'user2');
+    assert.equal(parsed.assets[3].protocol, 'socks');
+    assert.equal(parsed.assets[3].name, 'US-LA-01');
+    assert.equal(parsed.assets[4].protocol, 'http');
+    assert.equal(parsed.assets[5].protocol, 'shadowsocks');
+    assert.ok(parsed.assets[5].rawUri?.startsWith('ss://'));
+  });
+
+  test('vendor extract rotation replaces credentials instead of merging them', () => {
+    // Credential auth -> IP-whitelist: the old user:pass must disappear, otherwise the
+    // materialized outbound keeps authenticating against a proxy that ignores auth.
+    const before = baseAsset();
+    const afterWhitelist = { ...before, ...buildExtractedAssetPatch({
+      name: 'fresh',
+      protocol: 'socks' as const,
+      server: '2.2.2.2',
+      port: 9090,
+    }) };
+    assert.equal(afterWhitelist.server, '2.2.2.2');
+    assert.equal(afterWhitelist.port, 9090);
+    assert.equal(afterWhitelist.username, undefined);
+    assert.equal(afterWhitelist.password, undefined);
+    assert.ok(!JSON.stringify(afterWhitelist).includes('"username"'));
+    assert.ok(!JSON.stringify(afterWhitelist).includes('"password"'));
+
+    // Credential auth -> credential auth: the new credentials win.
+    const afterCreds = { ...before, ...buildExtractedAssetPatch({
+      name: 'fresh',
+      protocol: 'socks' as const,
+      server: '3.3.3.3',
+      port: 1080,
+      username: 'new-user',
+      password: 'new-pass',
+    }) };
+    assert.equal(afterCreds.username, 'new-user');
+    assert.equal(afterCreds.password, 'new-pass');
+
+    // rawUri assets keep the raw URI and drop the stale socks credentials.
+    const afterUri = { ...before, ...buildExtractedAssetPatch({
+      name: 'fresh',
+      protocol: 'shadowsocks' as const,
+      server: '4.4.4.4',
+      port: 8388,
+      rawUri: 'ss://YWVzLTEyOC1nY206cGFzcw==@4.4.4.4:8388',
+    }) };
+    assert.equal(afterUri.rawUri, 'ss://YWVzLTEyOC1nY206cGFzcw==@4.4.4.4:8388');
+    assert.equal(afterUri.username, undefined);
+    assert.equal(materializeAssetNode(afterWhitelist as never, 21002)?.localPort, 21002);
+  });
+
+  test('sticky session templates rotate only the {sid} placeholder', () => {    const session = applyAssetSession({
+      username: 'user-session-{sid}',
+      password: 'pass-{SID}',
+      sessionTemplate: 'user-session-{sid}',
+      sessionId: 'abcd',
+    });
+    assert.equal(session.username, 'user-session-abcd');
+    assert.equal(session.password, 'pass-abcd');
+    assert.equal(makeAssetSessionId(1).length, 4);
+    assert.notEqual(makeAssetSessionId(1), makeAssetSessionId(2));
+  });
+
+  test('materializeAssetNode builds socks/http outbounds and respects status', () => {
+    const socks = materializeAssetNode(baseAsset() as never, 21001);
+    assert.ok(socks);
+    assert.equal(socks.id, 'asset_pa_test01');
+    assert.equal(socks.singboxOutbound.type, 'socks');
+    assert.equal(socks.singboxOutbound.server, 'gate.example.com');
+    assert.equal(socks.singboxOutbound.username, 'user');
+
+    const http = materializeAssetNode(baseAsset({ protocol: 'http' }) as never, 21002);
+    assert.equal(http?.singboxOutbound.type, 'http');
+
+    assert.equal(materializeAssetNode(baseAsset({ status: 'paused' }) as never, 21003), null);
+    assert.equal(
+      materializeAssetNode(baseAsset({ expiresAt: Date.now() - 1000 }) as never, 21004),
+      null,
+    );
+    assert.equal(isAssetUsable(baseAsset({ status: 'dead' }) as never), false);
+  });
+
+  test('buildAssetNodes allocates collision-free loopback ports and strips cleanly', () => {
+    const existingNodes = [
+      {
+        id: 'node_a',
+        name: 'A',
+        protocol: 'socks' as const,
+        server: '127.0.0.1',
+        port: 1080,
+        singboxOutbound: { type: 'socks' },
+        localPort: 21001,
+        createdAt: 1,
+      },
+    ];
+    const assets = [
+      baseAsset({ id: 'pa_one', localPort: undefined }),
+      baseAsset({ id: 'pa_two', server: 'gate2.example.com', localPort: undefined }),
+      baseAsset({ id: 'pa_paused', status: 'paused' }),
+    ] as never[];
+    const built = buildAssetNodes(assets, existingNodes as never[]);
+    assert.equal(built.nodes.length, 2);
+    assert.equal(built.portAssignments.length, 2);
+    const ports = built.nodes.map((node) => node.localPort);
+    assert.equal(new Set(ports).size, 2);
+    assert.ok(!ports.includes(21001));
+    assert.ok(ports.every((port) => port >= 1024 && port <= 65535));
+
+    const merged = [...existingNodes, ...built.nodes] as never[];
+    assert.equal(stripAssetNodes(merged).length, 1);
+    assert.equal(isAssetNodeId('asset_pa_one'), true);
+    assert.equal(isAssetNodeId('node_a'), false);
+    assert.equal(assetRuntimeNodeId('pa_one'), 'asset_pa_one');
+    assert.equal(assetIdFromRuntimeNodeId('asset_pa_one'), 'pa_one');
+    assert.equal(assetIdFromRuntimeNodeId('node_a'), null);
+  });
+
+  test('StateStore persists proxy assets and drops malformed entries', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-assets-'));
+    try {
+      const store = new StateStore(dir);
+      store.load();
+      store.setProxyAssets([
+        baseAsset({
+          sessionTemplate: 'user-session-{sid}',
+          sessionId: 'a1b2',
+          region: 'us',
+          maxConcurrency: 8,
+          health: { latencyMs: 120, exitIp: '1.2.3.4' },
+        }) as never,
+        { id: 'bad', name: 'broken', protocol: 'socks', server: '', port: 0, status: 'active', createdAt: 1 } as never,
+      ]);
+      const reloaded = new StateStore(dir).load();
+      assert.equal(reloaded.proxyAssets.length, 1);
+      assert.equal(reloaded.proxyAssets[0].region, 'US');
+      assert.equal(reloaded.proxyAssets[0].maxConcurrency, 8);
+      assert.equal(reloaded.proxyAssets[0].health?.latencyMs, 120);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Proxy asset secrets at rest (v1.5.16)', () => {
+  test('asset passwords are encrypted in state.json and decrypted on load', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-asset-secret-'));
+    const codec = {
+      encrypt: (value: string) => `E:${Buffer.from(value, 'utf8').toString('base64')}`,
+      decrypt: (value: string) => Buffer.from(value.slice(2), 'base64').toString('utf8'),
+    };
+    try {
+      const store = new StateStore(dir, { secretCodec: codec });
+      store.load();
+      store.setProxyAssets([
+        {
+          id: 'pa_secret',
+          name: 'Secret asset',
+          protocol: 'socks',
+          server: 'gate.example.com',
+          port: 8000,
+          username: 'user',
+          password: 'super-secret',
+          status: 'active',
+          createdAt: 1,
+        } as never,
+      ]);
+      const raw = fs.readFileSync(path.join(dir, 'state.json'), 'utf8');
+      assert.ok(raw.includes('enc:v1:'), 'asset password must be encrypted');
+      assert.ok(!raw.includes('super-secret'), 'plaintext password must not be on disk');
+
+      const reloaded = new StateStore(dir, { secretCodec: codec }).load();
+      assert.equal(reloaded.proxyAssets[0].password, 'super-secret');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Proxy asset auto-rotation & audit (v1.5.17)', () => {
+  test('scheduled and failure-driven rotation decisions', () => {
+    const now = Date.now();
+    const base = {
+      id: 'pa_rot',
+      name: 'rot',
+      protocol: 'socks' as const,
+      server: 'gate.example.com',
+      port: 8000,
+      status: 'active' as const,
+      createdAt: now - 3_600_000,
+      sessionTemplate: 'user-session-{sid}',
+      sessionId: 'aaaa',
+      stickyMinutes: 10,
+    };
+    assert.equal(isAssetRotationDue(base as never, now), true);
+    assert.equal(isAssetRotationDue({ ...base, lastRotatedAt: now - 60_000 } as never, now), false);
+    assert.equal(isAssetRotationDue({ ...base, autoRotate: false } as never, now), false);
+    assert.equal(
+      isAssetRotationDue({ ...base, sessionTemplate: undefined } as never, now),
+      false,
+      'assets without template/extract URL cannot rotate',
+    );
+    assert.equal(selectAssetsDueForRotation([base as never], now).length, 1);
+
+    const failing = {
+      ...base,
+      lastRotatedAt: now - 10 * 60_000,
+      health: { consecutiveFailures: 3 },
+    };
+    assert.equal(shouldRotateAfterFailures(failing as never, now), true);
+    assert.equal(
+      shouldRotateAfterFailures({ ...failing, rotateOnFailure: false } as never, now),
+      false,
+    );
+    assert.equal(
+      shouldRotateAfterFailures(
+        { ...failing, health: { consecutiveFailures: 2 } } as never,
+        now,
+      ),
+      false,
+    );
+    assert.equal(
+      shouldRotateAfterFailures({ ...failing, lastRotatedAt: now - 30_000 } as never, now),
+      false,
+      'cooldown prevents rotation storms',
+    );
+  });
+
+  test('StateStore keeps a newest-first audit trail and clears it', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-audit-'));
+    try {
+      const store = new StateStore(dir);
+      store.load();
+      store.appendAssetAudit({
+        at: Date.now() - 2000,
+        assetId: 'pa_a',
+        assetName: 'A',
+        action: 'create',
+        ok: true,
+      });
+      store.appendAssetAudit({
+        at: Date.now(),
+        assetId: 'pa_a',
+        assetName: 'A',
+        action: 'rotate',
+        ok: false,
+        detail: 'vendor 502',
+        profileName: 'Amazon-US-01',
+      });
+      store.flush();
+      const reopened = new StateStore(dir);
+      const state = reopened.load();
+      assert.equal(state.assetAudit.length, 2);
+      assert.equal(state.assetAudit[0].action, 'rotate');
+      assert.equal(state.assetAudit[0].ok, false);
+      assert.equal(state.assetAudit[0].profileName, 'Amazon-US-01');
+      assert.equal(state.assetAudit[1].action, 'create');
+      reopened.clearAssetAudit();
+      assert.equal(new StateStore(dir).load().assetAudit.length, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

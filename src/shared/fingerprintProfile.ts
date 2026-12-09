@@ -44,6 +44,8 @@ export interface TabFingerprintProfile {
   latitude?: number;
   longitude?: number;
   accuracy?: number;
+  /** When explicitly `false` the canvas noise perturbation is skipped. */
+  canvasNoise?: boolean;
 }
 
 interface GpuProfile {
@@ -705,6 +707,7 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
   // Deterministic sparse canvas noise: at most 16 pixels, +/-1 on one channel.
   function perturbImageData(data, width, height) {
     try {
+      if (profile.canvasNoise === false) return;
       if (!data || !data.length || !width || !height) return;
       var pixelCount = width * height;
       if (!pixelCount) return;

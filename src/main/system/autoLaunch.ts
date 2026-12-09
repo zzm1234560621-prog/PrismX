@@ -127,12 +127,27 @@ export function applyLinuxAutostart(options: LinuxAutostartOptions): string {
 }
 
 /**
+ * macOS 13 (Ventura) replaced login items with SMAppService and Electron's
+ * `openAsHidden` / `wasOpenedAsHidden` are silently ignored there. Reporting this
+ * explicitly beats the old behaviour of pretending the setting took effect.
+ */
+export function macAutoLaunchHiddenSupported(
+  systemVersion: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform !== 'darwin') return true;
+  const major = Number.parseInt(String(systemVersion || '').split('.')[0] || '', 10);
+  if (!Number.isFinite(major) || major <= 0) return true;
+  return major < 13;
+}
+
+/**
  * Apply or remove the OS-level login autostart entry on Windows, macOS, or Linux.
  */
 export function applyAutoLaunchSetting(
   appLike: ElectronAutoLaunchAppLike,
-  options: { enabled: boolean; minimized?: boolean }
-): { ok: boolean; error?: string } {
+  options: { enabled: boolean; minimized?: boolean; systemVersion?: string }
+): { ok: boolean; error?: string; warning?: string } {
   const enabled = Boolean(options.enabled);
   const minimized = Boolean(enabled && options.minimized);
   const resolved = resolveAutoLaunchExec({
@@ -161,6 +176,13 @@ export function applyAutoLaunchSetting(
       path: resolved.path,
       args: resolved.args,
     });
+    if (minimized && !macAutoLaunchHiddenSupported(options.systemVersion)) {
+      return {
+        ok: true,
+        warning:
+          '当前 macOS 版本（13+）不再支持“开机隐藏启动”，应用会在登录后正常显示窗口；如需隐藏请改为手动启动后最小化。',
+      };
+    }
     return { ok: true };
   } catch (err) {
     return {

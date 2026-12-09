@@ -7,11 +7,21 @@ import type {
   AiTaskRecord,
   AiUsageStats,
   AppRouteRule,
+  AssetAuditAction,
+  AssetAuditEntry,
   BookmarkItem,
+  BrowserProfile,
   BrowserSettings,
   HistoryItem,
   InstalledExtension,
+  ProfileFingerprintOverrides,
+  ProxyAsset,
+  ProxyAssetHealth,
+  ProxyAssetProtocol,
+  ProxyAssetStatus,
   ProxyNode,
+  SessionSnapshot,
+  SessionTabRecord,
   StealthOsProfile,
   Subscription,
   TunSettings,
@@ -31,6 +41,10 @@ export interface PersistedState {
   aiSkills: AiSkill[];
   aiTasks: AiTaskRecord[];
   aiStats: AiUsageStats;
+  profiles: BrowserProfile[];
+  proxyAssets: ProxyAsset[];
+  assetAudit: AssetAuditEntry[];
+  session: SessionSnapshot | null;
 }
 
 export interface StateSecretCodec {
@@ -150,6 +164,9 @@ export function createDefaultBrowserSettings(): BrowserSettings {
     autoCheckUpdates: true,
     autoDownloadUpdates: false,
     keepRunningInBackground: true,
+    startupBehavior: 'restore',
+    siteZoom: {},
+    webrtcMode: 'proxy-only',
   };
 }
 
@@ -168,6 +185,10 @@ export function createDefaultState(): PersistedState {
     aiSkills: createDefaultAiSkills(),
     aiTasks: [],
     aiStats: createDefaultAiStats(),
+    profiles: [],
+    proxyAssets: [],
+    assetAudit: [],
+    session: null,
   };
 }
 
@@ -346,6 +367,26 @@ function sanitizeBrowserSettings(value: unknown): BrowserSettings {
     typeof value['keepRunningInBackground'] === 'boolean'
       ? value['keepRunningInBackground']
       : defaults.keepRunningInBackground;
+  const startupBehavior: BrowserSettings['startupBehavior'] =
+    value['startupBehavior'] === 'new-tab' || value['startupBehavior'] === 'restore'
+      ? value['startupBehavior']
+      : (defaults.startupBehavior ?? 'restore');
+  const webrtcMode: BrowserSettings['webrtcMode'] =
+    value['webrtcMode'] === 'real' || value['webrtcMode'] === 'proxy-only'
+      ? value['webrtcMode']
+      : (defaults.webrtcMode ?? 'proxy-only');
+  const siteZoom: Record<string, number> = {};
+  if (isRecord(value['siteZoom'])) {
+    let count = 0;
+    for (const [origin, raw] of Object.entries(value['siteZoom'])) {
+      if (count >= 300) break;
+      if (!origin || origin.length > 200 || !/^https?:\/\//i.test(origin)) continue;
+      const zoom = typeof raw === 'number' ? raw : Number(raw);
+      if (!Number.isFinite(zoom)) continue;
+      siteZoom[origin] = Math.min(2, Math.max(0.5, Math.round(zoom * 100) / 100));
+      count += 1;
+    }
+  }
   return {
     searchEngine,
     customSearchUrl,
@@ -360,6 +401,9 @@ function sanitizeBrowserSettings(value: unknown): BrowserSettings {
     autoCheckUpdates,
     autoDownloadUpdates,
     keepRunningInBackground,
+    startupBehavior,
+    siteZoom,
+    webrtcMode,
   };
 }
 
@@ -374,6 +418,310 @@ function sanitizeAiStats(value: unknown): AiUsageStats {
     tokensSaved: nonNeg(value['tokensSaved']),
     tokensUsed: nonNeg(value['tokensUsed']),
     secondsSaved: nonNeg(value['secondsSaved']),
+  };
+}
+
+const PROFILE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const PARTITION_RE = /^persist:tab-[A-Za-z0-9_-]{1,80}$/;
+const SESSION_DENY_URL_RE = /^(javascript|data|file|chrome):/i;
+
+const ASSET_PROTOCOLS = new Set<ProxyAssetProtocol>([
+  'socks',
+  'http',
+  'shadowsocks',
+  'vmess',
+  'vless',
+  'trojan',
+  'hysteria2',
+]);
+const ASSET_STATUSES = new Set<ProxyAssetStatus>(['active', 'paused', 'dead', 'expired']);
+
+function sanitizeAssetHealth(value: unknown): ProxyAssetHealth | undefined {
+  if (!isRecord(value)) return undefined;
+  const health: ProxyAssetHealth = {};
+  const latency = typeof value['latencyMs'] === 'number' ? value['latencyMs'] : NaN;
+  if (Number.isFinite(latency) && latency >= 0 && latency <= 600000) {
+    health.latencyMs = Math.round(latency);
+  }
+  const exitIp = typeof value['exitIp'] === 'string' ? value['exitIp'].trim() : '';
+  if (exitIp) health.exitIp = exitIp.slice(0, 64);
+  const exitLocation = typeof value['exitLocation'] === 'string' ? value['exitLocation'].trim() : '';
+  if (exitLocation) health.exitLocation = exitLocation.slice(0, 120);
+  if (typeof value['lastCheckedAt'] === 'number' && value['lastCheckedAt'] > 0) {
+    health.lastCheckedAt = value['lastCheckedAt'];
+  }
+  const successRate = typeof value['successRate'] === 'number' ? value['successRate'] : NaN;
+  if (Number.isFinite(successRate)) {
+    health.successRate = Math.min(100, Math.max(0, Math.round(successRate * 100) / 100));
+  }
+  const failures = typeof value['consecutiveFailures'] === 'number' ? value['consecutiveFailures'] : NaN;
+  if (Number.isFinite(failures) && failures >= 0) health.consecutiveFailures = Math.round(failures);
+  const lastError = typeof value['lastError'] === 'string' ? value['lastError'].trim() : '';
+  if (lastError) health.lastError = lastError.slice(0, 300);
+  return Object.keys(health).length > 0 ? health : undefined;
+}
+
+function sanitizeProxyAssets(value: unknown, warn: (message: string) => void): ProxyAsset[] {
+  const entries = sanitizeArray<ProxyAsset>(value, 'proxyAssets', warn);
+  const seen = new Set<string>();
+  const result: ProxyAsset[] = [];
+  let dropped = 0;
+
+  for (const entry of entries) {
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    const server = typeof entry.server === 'string' ? entry.server.trim().toLowerCase() : '';
+    const port = Number(entry.port);
+    const protocol = ASSET_PROTOCOLS.has(entry.protocol) ? entry.protocol : null;
+    if (
+      !PROFILE_ID_RE.test(id) ||
+      seen.has(id) ||
+      !protocol ||
+      !server ||
+      server.length > 255 ||
+      !Number.isInteger(port) ||
+      port <= 0 ||
+      port > 65535
+    ) {
+      dropped += 1;
+      continue;
+    }
+    seen.add(id);
+    const rawUri = typeof entry.rawUri === 'string' && entry.rawUri.length > 0
+      ? entry.rawUri.slice(0, 8192)
+      : undefined;
+    const status: ProxyAssetStatus = ASSET_STATUSES.has(entry.status) ? entry.status : 'active';
+    const localPort = Number(entry.localPort);
+    const sessionSeq = typeof entry.sessionSeq === 'number' && entry.sessionSeq >= 0
+      ? Math.round(entry.sessionSeq)
+      : 0;
+    const maxConcurrency = typeof entry.maxConcurrency === 'number' && entry.maxConcurrency > 0
+      ? Math.min(64, Math.round(entry.maxConcurrency))
+      : undefined;
+    const stickyMinutes = typeof entry.stickyMinutes === 'number' && entry.stickyMinutes > 0
+      ? Math.min(24 * 60, Math.round(entry.stickyMinutes))
+      : undefined;
+    result.push({
+      id,
+      name: (typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : id).slice(0, 120),
+      protocol,
+      server,
+      port,
+      ...(typeof entry.username === 'string' && entry.username
+        ? { username: entry.username.slice(0, 512) }
+        : {}),
+      ...(typeof entry.password === 'string' && entry.password
+        ? { password: entry.password.slice(0, 512) }
+        : {}),
+      ...(rawUri ? { rawUri } : {}),
+      ...(typeof entry.sessionTemplate === 'string' && entry.sessionTemplate.trim()
+        ? { sessionTemplate: entry.sessionTemplate.trim().slice(0, 512) }
+        : {}),
+      ...(typeof entry.sessionId === 'string' && entry.sessionId.trim()
+        ? { sessionId: entry.sessionId.trim().slice(0, 128) }
+        : {}),
+      sessionSeq,
+      ...(typeof entry.region === 'string' && /^[A-Za-z]{2}$/.test(entry.region.trim())
+        ? { region: entry.region.trim().toUpperCase() }
+        : {}),
+      ...(typeof entry.extractUrl === 'string' && /^https?:\/\//i.test(entry.extractUrl.trim())
+        ? { extractUrl: entry.extractUrl.trim().slice(0, 2048) }
+        : {}),
+      ...(stickyMinutes ? { stickyMinutes } : {}),
+      ...(typeof entry.autoRotate === 'boolean' ? { autoRotate: entry.autoRotate } : {}),
+      ...(typeof entry.rotateOnFailure === 'boolean'
+        ? { rotateOnFailure: entry.rotateOnFailure }
+        : {}),
+      ...(typeof entry.lastRotatedAt === 'number' && entry.lastRotatedAt > 0
+        ? { lastRotatedAt: entry.lastRotatedAt }
+        : {}),
+      ...(maxConcurrency ? { maxConcurrency } : {}),
+      ...(typeof entry.expiresAt === 'number' && entry.expiresAt > 0
+        ? { expiresAt: entry.expiresAt }
+        : {}),
+      ...(typeof entry.costLabel === 'string' && entry.costLabel.trim()
+        ? { costLabel: entry.costLabel.trim().slice(0, 80) }
+        : {}),
+      ...(typeof entry.note === 'string' && entry.note.trim()
+        ? { note: entry.note.trim().slice(0, 400) }
+        : {}),
+      status,
+      ...(Number.isInteger(localPort) && localPort >= 1024 && localPort <= 65535
+        ? { localPort }
+        : {}),
+      ...(sanitizeAssetHealth(entry.health) ? { health: sanitizeAssetHealth(entry.health) } : {}),
+      createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : Date.now(),
+      ...(typeof entry.updatedAt === 'number' ? { updatedAt: entry.updatedAt } : {}),
+    });
+    if (result.length >= 2000) break;
+  }
+
+  if (dropped > 0) {
+    warn(`Dropped ${dropped} malformed entr${dropped === 1 ? 'y' : 'ies'} from "proxyAssets".`);
+  }
+  return result;
+}
+
+const ASSET_AUDIT_ACTIONS = new Set<AssetAuditAction>([
+  'rotate',
+  'auto-rotate',
+  'failure-rotate',
+  'rotate-failed',
+  'test',
+  'bind',
+  'create',
+  'delete',
+  'pause',
+  'resume',
+  'expire',
+]);
+
+/** Keeps the newest 500 audit entries, dropping anything malformed. */
+function sanitizeAssetAudit(value: unknown): AssetAuditEntry[] {
+  if (!Array.isArray(value)) return [];
+  const out: AssetAuditEntry[] = [];
+  for (const raw of value) {
+    if (!isRecord(raw)) continue;
+    const assetId = typeof raw['assetId'] === 'string' ? raw['assetId'].trim() : '';
+    const action = ASSET_AUDIT_ACTIONS.has(raw['action'] as AssetAuditAction)
+      ? (raw['action'] as AssetAuditAction)
+      : null;
+    if (!assetId || !action) continue;
+    out.push({
+      id: typeof raw['id'] === 'number' && raw['id'] > 0 ? Math.round(raw['id']) : out.length + 1,
+      at: typeof raw['at'] === 'number' && raw['at'] > 0 ? raw['at'] : Date.now(),
+      assetId: assetId.slice(0, 64),
+      assetName:
+        typeof raw['assetName'] === 'string' && raw['assetName'].trim()
+          ? raw['assetName'].trim().slice(0, 120)
+          : assetId,
+      action,
+      ok: raw['ok'] !== false,
+      ...(typeof raw['profileId'] === 'string' ? { profileId: raw['profileId'].slice(0, 64) } : {}),
+      ...(typeof raw['profileName'] === 'string'
+        ? { profileName: raw['profileName'].slice(0, 120) }
+        : {}),
+      ...(typeof raw['tabId'] === 'string' ? { tabId: raw['tabId'].slice(0, 64) } : {}),
+      ...(typeof raw['detail'] === 'string' ? { detail: raw['detail'].slice(0, 300) } : {}),
+    });
+    if (out.length >= 500) break;
+  }
+  return out;
+}
+
+function sanitizeProfileFingerprint(value: unknown): ProfileFingerprintOverrides | undefined {
+  if (!isRecord(value)) return undefined;
+  const overrides: ProfileFingerprintOverrides = {};
+  if (typeof value['canvasNoise'] === 'boolean') overrides.canvasNoise = value['canvasNoise'];
+  const webglVendor = typeof value['webglVendor'] === 'string' ? value['webglVendor'].trim() : '';
+  if (webglVendor) overrides.webglVendor = webglVendor.slice(0, 160);
+  const webglRenderer = typeof value['webglRenderer'] === 'string' ? value['webglRenderer'].trim() : '';
+  if (webglRenderer) overrides.webglRenderer = webglRenderer.slice(0, 200);
+  const timezone = typeof value['timezone'] === 'string' ? value['timezone'].trim() : '';
+  if (timezone) overrides.timezone = timezone.slice(0, 64);
+  const acceptLanguage = typeof value['acceptLanguage'] === 'string'
+    ? value['acceptLanguage'].trim()
+    : '';
+  if (acceptLanguage) overrides.acceptLanguage = acceptLanguage.slice(0, 120);
+  if (value['webrtc'] === 'proxy-only' || value['webrtc'] === 'real') {
+    overrides.webrtc = value['webrtc'];
+  }
+  const hw = typeof value['hardwareConcurrency'] === 'number' ? value['hardwareConcurrency'] : NaN;
+  if (Number.isInteger(hw) && hw >= 2 && hw <= 32) overrides.hardwareConcurrency = hw;
+  const dm = typeof value['deviceMemory'] === 'number' ? value['deviceMemory'] : NaN;
+  if ([2, 4, 8, 16].includes(dm)) overrides.deviceMemory = dm;
+  return Object.keys(overrides).length > 0 ? overrides : undefined;
+}
+
+function sanitizeProfiles(value: unknown, warn: (message: string) => void): BrowserProfile[] {
+  const entries = sanitizeArray<BrowserProfile>(value, 'profiles', warn);
+  const seenIds = new Set<string>();
+  const result: BrowserProfile[] = [];
+  let dropped = 0;
+  for (const entry of entries) {
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    if (!PROFILE_ID_RE.test(id) || seenIds.has(id)) {
+      dropped += 1;
+      continue;
+    }
+    seenIds.add(id);
+    const partitionRaw = typeof entry.partition === 'string' ? entry.partition.trim() : '';
+    const partition = PARTITION_RE.test(partitionRaw)
+      ? partitionRaw
+      : `persist:tab-${id.replace(/^prof_/, '')}`;
+    const nodeId = typeof entry.nodeId === 'string' && entry.nodeId.trim()
+      ? entry.nodeId.trim().slice(0, 120)
+      : 'direct';
+    const zoom = typeof entry.zoomFactor === 'number' && Number.isFinite(entry.zoomFactor)
+      ? Math.min(2, Math.max(0.5, Math.round(entry.zoomFactor * 100) / 100))
+      : undefined;
+    const color = typeof entry.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(entry.color.trim())
+      ? entry.color.trim()
+      : undefined;
+    result.push({
+      id,
+      name: (typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : id).slice(0, 80),
+      ...(typeof entry.group === 'string' && entry.group.trim()
+        ? { group: entry.group.trim().slice(0, 48) }
+        : {}),
+      ...(typeof entry.note === 'string' && entry.note.trim()
+        ? { note: entry.note.trim().slice(0, 400) }
+        : {}),
+      ...(color ? { color } : {}),
+      nodeId,
+      partition,
+      fingerprintProtection: Boolean(entry.fingerprintProtection),
+      ...(zoom !== undefined ? { zoomFactor: zoom } : {}),
+      ...(sanitizeProfileFingerprint(entry.fingerprint)
+        ? { fingerprint: sanitizeProfileFingerprint(entry.fingerprint) }
+        : {}),
+      createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : Date.now(),
+      ...(typeof entry.lastUsedAt === 'number' ? { lastUsedAt: entry.lastUsedAt } : {}),
+      ...(typeof entry.runCount === 'number' && entry.runCount >= 0
+        ? { runCount: Math.round(entry.runCount) }
+        : {}),
+    });
+    if (result.length >= 500) break;
+  }
+  if (dropped > 0) warn(`Dropped ${dropped} malformed entr${dropped === 1 ? 'y' : 'ies'} from "profiles".`);
+  return result;
+}
+
+function sanitizeSession(value: unknown): SessionSnapshot | null {
+  if (!isRecord(value)) return null;
+  const rawTabs = Array.isArray(value['tabs']) ? value['tabs'] : [];
+  const tabs: SessionTabRecord[] = [];
+  for (const raw of rawTabs) {
+    if (!isRecord(raw)) continue;
+    const url = typeof raw['url'] === 'string' ? raw['url'].trim() : '';
+    if (!url || url.length > 4096) continue;
+    if (SESSION_DENY_URL_RE.test(url)) continue;
+    if (!/^(https?:\/\/|about:home$)/i.test(url)) continue;
+    const partitionRaw = typeof raw['partition'] === 'string' ? raw['partition'].trim() : '';
+    tabs.push({
+      url,
+      title: typeof raw['title'] === 'string' ? raw['title'].slice(0, 300) : url,
+      nodeId: typeof raw['nodeId'] === 'string' && raw['nodeId'].trim()
+        ? raw['nodeId'].trim().slice(0, 120)
+        : 'direct',
+      ...(PARTITION_RE.test(partitionRaw) ? { partition: partitionRaw } : {}),
+      ...(typeof raw['fingerprintProtection'] === 'boolean'
+        ? { fingerprintProtection: raw['fingerprintProtection'] }
+        : {}),
+      ...(typeof raw['zoomFactor'] === 'number' && Number.isFinite(raw['zoomFactor'])
+        ? { zoomFactor: Math.min(2, Math.max(0.5, Math.round(raw['zoomFactor'] * 100) / 100)) }
+        : {}),
+      ...(typeof raw['profileId'] === 'string' && PROFILE_ID_RE.test(raw['profileId'])
+        ? { profileId: raw['profileId'] }
+        : {}),
+    });
+    if (tabs.length >= 25) break;
+  }
+  if (tabs.length === 0) return null;
+  const rawIndex = typeof value['activeIndex'] === 'number' ? value['activeIndex'] : 0;
+  return {
+    tabs,
+    activeIndex: Math.min(Math.max(0, Math.round(rawIndex)), tabs.length - 1),
+    savedAt: typeof value['savedAt'] === 'number' ? value['savedAt'] : Date.now(),
   };
 }
 
@@ -429,8 +777,13 @@ function decryptSecretValue(
     }
     return plaintext;
   } catch (error) {
-    warn(`Failed to decrypt persisted secret (${errorMessage(error)})`);
-    return '';
+    // Never destroy data: keep the ciphertext so the next persist writes it back
+    // unchanged. Overwriting with '' would silently erase the user's credentials.
+    warn(
+      `Failed to decrypt persisted secret (${errorMessage(error)}); keeping the encrypted ` +
+        'value intact. Re-enter the affected credentials (node / subscription) if they stop working.'
+    );
+    return value;
   }
 }
 
@@ -482,6 +835,19 @@ function transformStateSecrets(
         if (isRecord(tls) && isRecord(tls['reality']) && typeof tls['reality']['public_key'] === 'string') {
           tls['reality']['public_key'] = fn(tls['reality']['public_key']);
         }
+      }
+    }
+  }
+  // Proxy assets hold the same kind of credentials as nodes (residential gateways
+  // embed user:pass in the URL), so they must be encrypted at rest as well.
+  if (Array.isArray(copy.proxyAssets)) {
+    for (const asset of copy.proxyAssets) {
+      if (!asset) continue;
+      if (typeof asset.password === 'string') {
+        asset.password = String(fn(asset.password) ?? '');
+      }
+      if (typeof asset.rawUri === 'string') {
+        asset.rawUri = String(fn(asset.rawUri) ?? '');
       }
     }
   }
@@ -606,6 +972,10 @@ export class StateStore {
       aiSkills: loadedSkills,
       aiTasks: sanitizeArray<AiTaskRecord>(parsed['aiTasks'], 'aiTasks', this.warn).slice(0, 100),
       aiStats: sanitizeAiStats(parsed['aiStats']),
+      profiles: sanitizeProfiles(parsed['profiles'], this.warn),
+      proxyAssets: sanitizeProxyAssets(parsed['proxyAssets'], this.warn),
+      assetAudit: sanitizeAssetAudit(parsed['assetAudit']),
+      session: sanitizeSession(parsed['session']),
     };
 
     if (this.secretCodec) {
@@ -655,6 +1025,18 @@ export class StateStore {
       if (partial.aiSkills !== undefined) this.state.aiSkills = partial.aiSkills;
       if (partial.aiTasks !== undefined) this.state.aiTasks = partial.aiTasks;
       if (partial.aiStats !== undefined) this.state.aiStats = sanitizeAiStats(partial.aiStats);
+      if (partial.profiles !== undefined) {
+        this.state.profiles = sanitizeProfiles(partial.profiles, this.warn);
+      }
+      if (partial.proxyAssets !== undefined) {
+        this.state.proxyAssets = sanitizeProxyAssets(partial.proxyAssets, this.warn);
+      }
+      if (partial.assetAudit !== undefined) {
+        this.state.assetAudit = sanitizeAssetAudit(partial.assetAudit);
+      }
+      if (partial.session !== undefined) {
+        this.state.session = partial.session === null ? null : sanitizeSession(partial.session);
+      }
     }
 
     this.persist();
@@ -768,6 +1150,70 @@ export class StateStore {
   clearHistory(persist = true): void {
     this.state.history = [];
     if (persist) this.persist();
+  }
+
+  /** Remove one history entry (or every entry pointing at the same URL). */
+  removeHistoryEntry(idOrUrl: string, persist = true): boolean {
+    const before = this.state.history.length;
+    this.state.history = this.state.history.filter(
+      (h) => h.id !== idOrUrl && h.url !== idOrUrl,
+    );
+    const changed = this.state.history.length !== before;
+    if (changed && persist) this.persist();
+    return changed;
+  }
+
+  getProfiles(): BrowserProfile[] {
+    return this.state.profiles;
+  }
+
+  getProxyAssets(): ProxyAsset[] {
+    return this.state.proxyAssets;
+  }
+
+  setProxyAssets(assets: ProxyAsset[], persist = true): ProxyAsset[] {
+    this.state.proxyAssets = assets;
+    if (persist) this.persist();
+    return this.state.proxyAssets;
+  }
+
+  getAssetAudit(): AssetAuditEntry[] {
+    return this.state.assetAudit;
+  }
+
+  /** Appends an audit entry (newest first, capped at 500) and debounces the write. */
+  appendAssetAudit(entry: Omit<AssetAuditEntry, 'id'>): AssetAuditEntry {
+    const nextId = this.state.assetAudit.reduce((max, item) => Math.max(max, item.id), 0) + 1;
+    const record: AssetAuditEntry = { ...entry, id: nextId };
+    this.state.assetAudit = [record, ...this.state.assetAudit].slice(0, 500);
+    this.schedulePersist(1200);
+    return record;
+  }
+
+  clearAssetAudit(persist = true): void {
+    this.state.assetAudit = [];
+    if (persist) this.persist();
+  }
+
+  setProfiles(profiles: BrowserProfile[], persist = true): BrowserProfile[] {
+    this.state.profiles = profiles;
+    if (persist) this.persist();
+    return this.state.profiles;
+  }
+
+  getSession(): SessionSnapshot | null {
+    return this.state.session;
+  }
+
+  /** Persist the tab session used for restore-on-start / crash recovery. */
+  setSession(
+    session: SessionSnapshot | null,
+    persist: 'debounced' | 'immediate' | 'none' = 'debounced',
+  ): SessionSnapshot | null {
+    this.state.session = session === null ? null : sanitizeSession(session);
+    if (persist === 'immediate') this.persist();
+    else if (persist === 'debounced') this.schedulePersist(1200);
+    return this.state.session;
   }
 
   getExtensions(): InstalledExtension[] {

@@ -29,9 +29,13 @@ import type {
   StealthOsProfile,
   TrafficSnapshot,
   ViewportBounds,
+  BrowserProfile,
+  ProxyAsset,
+  AssetAuditEntry,
 } from '../../shared/types';
 import { api, DIRECT_NODE_ID, HOME_URL } from '../lib/api';
 import { copyText } from '../lib/clipboard';
+import { assetDaysLeft, filterProxyAssets, isAssetExpiringSoon } from '../../shared/proxyAsset';
 import {
   errorMessage,
   formatBytes,
@@ -82,6 +86,8 @@ export type RightPanelMode =
   | 'downloads'
   | 'extensions'
   | 'ai'
+  | 'profiles'
+  | 'assets'
   | null;
 
 export interface BrowserWorkspaceProps {
@@ -93,6 +99,9 @@ export interface BrowserWorkspaceProps {
   history: HistoryItem[];
   downloads: DownloadItem[];
   extensions: InstalledExtension[];
+  profiles: BrowserProfile[];
+  proxyAssets: ProxyAsset[];
+  assetAudit: AssetAuditEntry[];
   browserSettings: BrowserSettings;
   aiSettings: AiAgentSettings;
   agentStatus: AgentServerStatus;
@@ -147,6 +156,39 @@ function measureRect(el: HTMLElement): ViewportBounds {
   };
 }
 
+/** Human labels for proxy-asset audit actions. */
+function assetActionLabel(
+  action: AssetAuditEntry['action'],
+  t: (zh: string, en: string) => string,
+): string {
+  switch (action) {
+    case 'rotate':
+      return t('手动换 IP', 'Manual rotate');
+    case 'auto-rotate':
+      return t('定时换 IP', 'Scheduled rotate');
+    case 'failure-rotate':
+      return t('失败自动换 IP', 'Failure rotate');
+    case 'rotate-failed':
+      return t('换 IP 失败', 'Rotate failed');
+    case 'test':
+      return t('测活', 'Probe');
+    case 'bind':
+      return t('环境绑定', 'Bound to environment');
+    case 'create':
+      return t('导入', 'Imported');
+    case 'delete':
+      return t('删除', 'Deleted');
+    case 'pause':
+      return t('暂停', 'Paused');
+    case 'resume':
+      return t('启用', 'Enabled');
+    case 'expire':
+      return t('过期', 'Expired');
+    default:
+      return action;
+  }
+}
+
 export default function BrowserWorkspace({
   activeTab,
   splitTab,
@@ -156,6 +198,9 @@ export default function BrowserWorkspace({
   history,
   downloads,
   extensions,
+  profiles,
+  proxyAssets,
+  assetAudit,
   browserSettings,
   aiSettings,
   agentStatus,
@@ -224,6 +269,57 @@ export default function BrowserWorkspace({
   const [hoverCard, setHoverCard] = useState<HoverCardState | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const [probingHoverIds, setProbingHoverIds] = useState<Record<string, boolean>>({});
+
+  const [newProfileName, setNewProfileName] = useState('');
+  const [newProfileNode, setNewProfileNode] = useState<string>(DIRECT_NODE_ID);
+  const [profileBusy, setProfileBusy] = useState<string | null>(null);
+  const [fpReport, setFpReport] = useState<
+    | {
+        url: string;
+        score: number;
+        checks: Array<{ label: string; actual: string; expected?: string; ok: boolean }>;
+      }
+    | null
+  >(null);
+  const profilesCount = profiles.length;
+  // Declared before the memos below: the dependency arrays are evaluated first,
+  // so referencing a later `const` would hit the temporal dead zone at render time.
+  const [assetQuery, setAssetQuery] = useState('');
+  const [assetStatusFilter, setAssetStatusFilter] = useState<
+    'all' | 'active' | 'paused' | 'dead' | 'expired'
+  >('all');
+  const [selectedProfiles, setSelectedProfiles] = useState<Record<string, boolean>>({});
+  const filteredAssets = useMemo(
+    () => filterProxyAssets(proxyAssets, assetQuery, assetStatusFilter),
+    [proxyAssets, assetQuery, assetStatusFilter],
+  );
+  const expiringAssetCount = useMemo(
+    () => proxyAssets.filter((asset) => isAssetExpiringSoon(asset)).length,
+    [proxyAssets],
+  );
+  const selectedProfileIds = useMemo(
+    () => Object.keys(selectedProfiles).filter((id) => selectedProfiles[id]),
+    [selectedProfiles],
+  );
+  const [profileDrafts, setProfileDrafts] = useState<Record<string, BrowserProfile>>({});
+  const [assetText, setAssetText] = useState('');
+  const [assetPrefix, setAssetPrefix] = useState('');
+  const [assetProtocol, setAssetProtocol] = useState<'socks' | 'http'>('socks');
+  const [assetTemplate, setAssetTemplate] = useState('');
+  const [assetRegion, setAssetRegion] = useState('');
+  const [assetMaxConc, setAssetMaxConc] = useState('');
+  const [assetExtract, setAssetExtract] = useState('');
+  const [assetBusy, setAssetBusy] = useState(false);
+  const [assetDrafts, setAssetDrafts] = useState<Record<string, ProxyAsset>>({});
+  const [assetAuditOpen, setAssetAuditOpen] = useState(false);
+  const [batchCount, setBatchCount] = useState('5');
+  const [batchPrefix, setBatchPrefix] = useState('');
+  const [historyQuery, setHistoryQuery] = useState('');
+  const filteredHistory = useMemo(() => {
+    const q = historyQuery.trim().toLowerCase();
+    if (!q) return history;
+    return history.filter((item) => `${item.title} ${item.url}`.toLowerCase().includes(q));
+  }, [history, historyQuery]);
 
   const isSplit = Boolean(splitTab && activeTab && splitTab.id !== activeTab.id);
   const isHome = !isSplit && (!activeTab || activeTab.url === HOME_URL);
@@ -1446,6 +1542,36 @@ export default function BrowserWorkspace({
                     <span className="edge-menu-kbd">.zip / .crx</span>
                   </button>
 
+                  <button
+                    type="button"
+                    data-nav="profiles"
+                    className="edge-menu-item"
+                    onClick={() => onSetRightPanel('profiles')}
+                  >
+                    <span className="edge-menu-left">
+                      <ShieldIcon size={15} />
+                      <span>{t(`环境 (Profile) 管理 (${profilesCount})`, `Environments (${profilesCount})`)}</span>
+                    </span>
+                    <span className="edge-menu-kbd">{t('多账号隔离', 'Isolated identities')}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-nav="assets"
+                    className="edge-menu-item"
+                    onClick={() => onSetRightPanel('assets')}
+                  >
+                    <span className="edge-menu-left">
+                      <LayersIcon size={15} />
+                      <span>{t(`代理资产 (${proxyAssets.length})`, `Proxy assets (${proxyAssets.length})`)}</span>
+                    </span>
+                    <span className="edge-menu-kbd">
+                      {expiringAssetCount > 0
+                        ? t(`${expiringAssetCount} 个即将到期`, `${expiringAssetCount} expiring`)
+                        : t('住宅 / 静态 IP', 'Residential / static')}
+                    </span>
+                  </button>
+
                   <div className="edge-menu-sep" />
 
                   <button
@@ -2278,6 +2404,7 @@ export default function BrowserWorkspace({
                                   command: mcpInfo.nodePath,
                                   args: [mcpInfo.serverScriptPath],
                                   env: {
+                                    ...(mcpInfo.env ?? {}),
                                     PRISMX_API_URL: mcpInfo.apiUrl,
                                     ...(mcpInfo.requireAuth && mcpInfo.authToken
                                       ? { PRISMX_API_TOKEN: mcpInfo.authToken }
@@ -2303,8 +2430,8 @@ curl ${mcpInfo.apiUrl}/api/v1/tabs/active/snapshot
 # Playwright / Puppeteer CDP
 chromium.connectOverCDP("${mcpInfo.cdpUrl}")
 
-# Built-in MCP Script
-node "${mcpInfo.serverScriptPath}"`}</pre>
+# Built-in MCP Script (无需安装 Node，Electron 自带运行时)
+ELECTRON_RUN_AS_NODE=1 "${mcpInfo.nodePath}" "${mcpInfo.serverScriptPath}"`}</pre>
                   </div>
                 ) : null}
 
@@ -2345,14 +2472,57 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
             <>
               <div className="drawer-head">
                 <h3>{t(`收藏夹 (${bookmarks.length})`, `Bookmarks (${bookmarks.length})`)}</h3>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  title={t('关闭', 'Close')}
-                  onClick={() => onSetRightPanel(null)}
-                >
-                  <CloseIcon size={15} />
-                </button>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    title={t('从 Chrome / Edge / Firefox 导入书签 HTML', 'Import bookmarks HTML from Chrome / Edge / Firefox')}
+                    onClick={() =>
+                      void api
+                        .importBookmarks()
+                        .then((res) => {
+                          void onStateRefresh();
+                          if (!res.canceled) {
+                            ui.notify(
+                              t(`已导入 ${res.added} 个书签`, `Imported ${res.added} bookmarks`),
+                              res.added > 0 ? 'success' : 'info'
+                            );
+                          }
+                        })
+                        .catch((err) => ui.notify(errorMessage(err), 'error'))
+                    }
+                  >
+                    {t('导入', 'Import')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={bookmarks.length === 0}
+                    title={t('导出为浏览器可导入的 HTML', 'Export as browser-importable HTML')}
+                    onClick={() =>
+                      void api
+                        .exportBookmarks()
+                        .then((res) => {
+                          if (res.canceled) return;
+                          ui.notify(
+                            t(`已导出 ${res.count} 个书签`, `Exported ${res.count} bookmarks`),
+                            'success'
+                          );
+                        })
+                        .catch((err) => ui.notify(errorMessage(err), 'error'))
+                    }
+                  >
+                    {t('导出', 'Export')}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title={t('关闭', 'Close')}
+                    onClick={() => onSetRightPanel(null)}
+                  >
+                    <CloseIcon size={15} />
+                  </button>
+                </div>
               </div>
               <div className="drawer-body">
                 {bookmarks.length === 0 ? (
@@ -2418,8 +2588,17 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
                 </div>
               </div>
               <div className="drawer-body">
+                <input
+                  className="input"
+                  placeholder={t('搜索历史记录…', 'Search history…')}
+                  value={historyQuery}
+                  onChange={(e) => setHistoryQuery(e.target.value)}
+                  style={{ marginBottom: 8 }}
+                />
                 {history.length === 0 ? (
                   <div className="empty-inline">{t('暂无浏览历史记录。', 'No browsing history yet.')}</div>
+                ) : filteredHistory.length === 0 ? (
+                  <div className="empty-inline">{t('没有匹配的历史记录。', 'No matching history entries.')}</div>
                 ) : (
                   <>
                     <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 8 }}>
@@ -2429,7 +2608,7 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
                       )}
                     </div>
                     <div className="drawer-list">
-                      {history.map((item) => {
+                      {filteredHistory.map((item) => {
                         const histCode = extractCountryCode(item.nodeId);
                         const histNode = resolveTargetNode(nodes, item.nodeId);
                         const routeBadge =
@@ -2475,11 +2654,939 @@ node "${mcpInfo.serverScriptPath}"`}</pre>
                             >
                               <PlusIcon size={13} />
                             </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title={t('删除这条历史记录', 'Remove this history entry')}
+                              onClick={() => void api.removeHistoryEntry(item.id).then(onStateRefresh)}
+                            >
+                              <TrashIcon size={13} />
+                            </button>
                           </div>
                         );
                       })}
                     </div>
                   </>
+                )}
+              </div>
+            </>
+          ) : rightPanel === 'assets' ? (
+            <>
+              <div className="drawer-head">
+                <h3>{t(`代理资产 (${proxyAssets.length})`, `Proxy assets (${proxyAssets.length})`)}</h3>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={proxyAssets.length === 0}
+                    onClick={() => {
+                      setAssetBusy(true);
+                      void api
+                        .testAllAssets()
+                        .then((res) => {
+                          void onStateRefresh();
+                          ui.notify(
+                            t(`测活完成：${res.tested - res.failed}/${res.tested} 可用`, `Tested: ${res.tested - res.failed}/${res.tested} healthy`),
+                            res.failed > 0 ? 'info' : 'success',
+                          );
+                        })
+                        .catch((err) => ui.notify(errorMessage(err), 'error'))
+                        .finally(() => setAssetBusy(false));
+                    }}
+                  >
+                    {assetBusy ? t('测活中…', 'Testing…') : t('全部测活', 'Test all')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={proxyAssets.length === 0}
+                    onClick={() =>
+                      void api
+                        .exportAssets()
+                        .then((res) => {
+                          if (res.canceled) return;
+                          ui.notify(t(`已导出 ${res.count} 个代理资产`, `Exported ${res.count} assets`), 'success');
+                        })
+                        .catch((err) => ui.notify(errorMessage(err), 'error'))
+                    }
+                  >
+                    {t('导出', 'Export')}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title={t('关闭', 'Close')}
+                    onClick={() => onSetRightPanel(null)}
+                  >
+                    <CloseIcon size={15} />
+                  </button>
+                </div>
+              </div>
+              <div className="drawer-body">
+                <div className="drawer-box" style={{ marginBottom: 10 }}>
+                  <div className="profile-card-sub" style={{ marginBottom: 6 }}>
+                    {t(
+                      '每行一条：host:port、host:port:user:pass、user:pass@host:port 或 socks5://user:pass@host:port。导入后即可在环境/标签页里选择。',
+                      'One per line: host:port, host:port:user:pass, user:pass@host:port or socks5://user:pass@host:port.',
+                    )}
+                  </div>
+                  <textarea
+                    className="input"
+                    rows={4}
+                    placeholder={'gate.provider.com:8000:user:pass\n1.2.3.4:1080\nsocks5://user:pass@5.6.7.8:1080#US-LA-01'}
+                    value={assetText}
+                    onChange={(e) => setAssetText(e.target.value)}
+                    style={{ fontFamily: 'monospace', fontSize: 11.5, marginBottom: 6 }}
+                  />
+                  <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      placeholder={t('名称前缀（可选）', 'Name prefix (optional)')}
+                      value={assetPrefix}
+                      onChange={(e) => setAssetPrefix(e.target.value)}
+                    />
+                    <select
+                      className="input"
+                      style={{ width: 110 }}
+                      value={assetProtocol}
+                      onChange={(e) => setAssetProtocol(e.target.value === 'http' ? 'http' : 'socks')}
+                    >
+                      <option value="socks">SOCKS5</option>
+                      <option value="http">HTTP</option>
+                    </select>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      placeholder={t('区域 (US/JP，可选)', 'Region (US/JP, optional)')}
+                      maxLength={2}
+                      value={assetRegion}
+                      onChange={(e) => setAssetRegion(e.target.value.toUpperCase())}
+                    />
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      placeholder={t('并发上限（可选）', 'Max concurrency (optional)')}
+                      value={assetMaxConc}
+                      onChange={(e) => setAssetMaxConc(e.target.value.replace(/[^0-9]/g, ''))}
+                    />
+                  </div>
+                  <input
+                    className="input"
+                    style={{ marginBottom: 6 }}
+                    placeholder={t('粘性会话模板，如 user-session-{sid}（可选）', 'Sticky session template, e.g. user-session-{sid}')}
+                    value={assetTemplate}
+                    onChange={(e) => setAssetTemplate(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    style={{ marginBottom: 6 }}
+                    placeholder={t('供应商提取链接（可选，用于一键换 IP）', 'Vendor extract URL (optional, for one-click rotation)')}
+                    value={assetExtract}
+                    onChange={(e) => setAssetExtract(e.target.value)}
+                  />
+                  <div className="drawer-btn-row">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={assetBusy || !assetText.trim()}
+                      onClick={() => {
+                        setAssetBusy(true);
+                        void api
+                          .importAssets({
+                            text: assetText,
+                            defaultProtocol: assetProtocol,
+                            namePrefix: assetPrefix.trim(),
+                            region: assetRegion.trim(),
+                            ...(assetMaxConc ? { maxConcurrency: Number(assetMaxConc) } : {}),
+                            ...(assetTemplate.trim() ? { sessionTemplate: assetTemplate.trim() } : {}),
+                            ...(assetExtract.trim() ? { extractUrl: assetExtract.trim() } : {}),
+                          })
+                          .then((res) => {
+                            void onStateRefresh();
+                            setAssetText('');
+                            ui.notify(
+                              t(
+                                `已导入 ${res.added} 个代理资产${res.skipped ? `，跳过重复 ${res.skipped} 条` : ''}${res.errors.length ? `，${res.errors.length} 条失败` : ''}`,
+                                `Imported ${res.added} assets${res.skipped ? `, ${res.skipped} duplicates skipped` : ''}${res.errors.length ? `, ${res.errors.length} failed` : ''}`,
+                              ),
+                              res.added > 0 ? 'success' : 'error',
+                            );
+                            if (res.errors.length > 0) {
+                              ui.notify(res.errors[0], 'error');
+                            }
+                          })
+                          .catch((err) => ui.notify(errorMessage(err), 'error'))
+                          .finally(() => setAssetBusy(false));
+                      }}
+                    >
+                      {t('导入代理', 'Import')}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="drawer-box" style={{ marginBottom: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setAssetAuditOpen((prev) => !prev)}
+                    >
+                      {assetAuditOpen
+                        ? t('收起审计日志', 'Hide audit log')
+                        : t(`审计日志 (${assetAudit.length})`, `Audit log (${assetAudit.length})`)}
+                    </button>
+                    {assetAuditOpen && assetAudit.length > 0 ? (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() =>
+                          void api
+                            .clearAssetAudit()
+                            .then(() => onStateRefresh())
+                            .catch((err) => ui.notify(errorMessage(err), 'error'))
+                        }
+                      >
+                        {t('清空', 'Clear')}
+                      </button>
+                    ) : null}
+                  </div>
+                  {assetAuditOpen ? (
+                    <div
+                      className="drawer-list"
+                      style={{ marginTop: 6, maxHeight: 220, overflowY: 'auto' }}
+                    >
+                      {assetAudit.length === 0 ? (
+                        <div className="empty-inline">
+                          {t('暂无审计记录', 'No audit entries yet')}
+                        </div>
+                      ) : (
+                        assetAudit.slice(0, 80).map((entry) => (
+                          <div key={entry.id} className="fp-report-row">
+                            <span className={entry.ok ? 'fp-report-ok' : 'fp-report-bad'}>
+                              {entry.ok ? '✓' : '✕'}
+                            </span>
+                            <span style={{ flex: 1, minWidth: 0 }}>
+                              <div>
+                                {truncate(entry.assetName, 22)} ·{' '}
+                                {assetActionLabel(entry.action, t)}
+                              </div>
+                              <div
+                                className="mono"
+                                style={{ fontSize: 10.5, color: 'var(--text-muted)' }}
+                              >
+                                {formatClock(new Date(entry.at).toISOString())}
+                                {entry.profileName ? ` · ${truncate(entry.profileName, 18)}` : ''}
+                                {entry.detail ? ` · ${truncate(entry.detail, 52)}` : ''}
+                              </div>
+                            </span>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+
+                {proxyAssets.length === 0 ? (
+                  <div className="empty-inline">
+                    {t(
+                      '还没有代理资产。导入住宅/静态代理后，环境与标签页就能直接绑定它们，且不会随订阅刷新消失。',
+                      'No proxy assets yet. Import residential/static proxies so environments and tabs can bind them permanently.',
+                    )}
+                  </div>
+                ) : (
+                  <div className="drawer-list">
+                    {proxyAssets.map((asset) => {
+                      const draft = assetDrafts[asset.id] ?? asset;
+                      const health = asset.health ?? {};
+                      const statusLabel =
+                        asset.status === 'active'
+                          ? t('可用', 'Active')
+                          : asset.status === 'paused'
+                            ? t('已暂停', 'Paused')
+                            : asset.status === 'expired'
+                              ? t('已过期', 'Expired')
+                              : t('已失效', 'Dead');
+                      const statusClass =
+                        asset.status === 'active' ? 'chip-ok' : asset.status === 'paused' ? '' : 'chip-warn';
+                      return (
+                        <div key={asset.id} className="profile-card">
+                          <div className="profile-card-head">
+                            <span className="tab-route-dot" style={{ background: nodeAccent(`asset_${asset.id}`).color }} />
+                            <span className="profile-card-name" style={{ flex: 1 }}>
+                              {asset.name}
+                            </span>
+                            <span className="cc-badge">{asset.protocol.toUpperCase()}</span>
+                            {asset.region ? <span className="cc-badge">{asset.region}</span> : null}
+                            <span className={`chip chip-tiny ${statusClass}`}>{statusLabel}</span>
+                          </div>
+                          <div className="profile-card-sub mono">
+                            {asset.server}:{asset.port}
+                            {health.latencyMs ? ` · ${formatLatency(health.latencyMs, lang)}` : ''}
+                            {health.exitIp ? ` · ${health.exitIp}${health.exitLocation ? ` (${health.exitLocation})` : ''}` : ''}
+                          </div>
+                          {health.lastError ? (
+                            <div className="profile-card-sub" style={{ color: 'var(--red-text)' }}>
+                              {truncate(health.lastError, 90)}
+                            </div>
+                          ) : null}
+                          <div className="profile-card-actions">
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() =>
+                                void onCreateTab(`asset_${asset.id}`).catch((err) =>
+                                  ui.notify(errorMessage(err), 'error'),
+                                )
+                              }
+                            >
+                              {t('开标签页', 'Open tab')}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() =>
+                                void api
+                                  .testAsset(asset.id)
+                                  .then(() => onStateRefresh())
+                                  .catch((err) => ui.notify(errorMessage(err), 'error'))
+                              }
+                            >
+                              {t('测活', 'Test')}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() =>
+                                void api
+                                  .rotateAsset(asset.id)
+                                  .then(() => onStateRefresh())
+                                  .then(() => ui.notify(t('已换 IP', 'IP rotated'), 'success'))
+                                  .catch((err) => ui.notify(errorMessage(err), 'error'))
+                              }
+                            >
+                              {t('换 IP', 'Rotate')}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() =>
+                                void api
+                                  .updateAsset({
+                                    ...asset,
+                                    status: asset.status === 'paused' ? 'active' : 'paused',
+                                  })
+                                  .then(() => onStateRefresh())
+                                  .catch((err) => ui.notify(errorMessage(err), 'error'))
+                              }
+                            >
+                              {asset.status === 'paused' ? t('启用', 'Enable') : t('暂停', 'Pause')}
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title={t('删除该资产', 'Delete asset')}
+                              onClick={() =>
+                                void api
+                                  .deleteAsset(asset.id)
+                                  .then(() => onStateRefresh())
+                                  .catch((err) => ui.notify(errorMessage(err), 'error'))
+                              }
+                            >
+                              <TrashIcon size={13} />
+                            </button>
+                          </div>
+                          <details>
+                            <summary style={{ cursor: 'pointer', fontSize: 11.5, color: 'var(--text-muted)' }}>
+                              {t('高级设置（粘性会话 / 提取链接 / 并发）', 'Advanced (sticky session / extract URL / concurrency)')}
+                            </summary>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 }}>
+                              <input
+                                className="input"
+                                placeholder={t('粘性会话模板，如 user-session-{sid}', 'Sticky template, e.g. user-session-{sid}')}
+                                value={draft.sessionTemplate ?? ''}
+                                onChange={(e) =>
+                                  setAssetDrafts((prev) => ({
+                                    ...prev,
+                                    [asset.id]: { ...draft, sessionTemplate: e.target.value },
+                                  }))
+                                }
+                              />
+                              <input
+                                className="input"
+                                placeholder={t('供应商提取链接', 'Vendor extract URL')}
+                                value={draft.extractUrl ?? ''}
+                                onChange={(e) =>
+                                  setAssetDrafts((prev) => ({
+                                    ...prev,
+                                    [asset.id]: { ...draft, extractUrl: e.target.value },
+                                  }))
+                                }
+                              />
+                              <div style={{ display: 'flex', gap: 6 }}>
+                                <input
+                                  className="input"
+                                  style={{ flex: 1 }}
+                                  placeholder={t('区域 (US/JP)', 'Region (US/JP)')}
+                                  maxLength={2}
+                                  value={draft.region ?? ''}
+                                  onChange={(e) =>
+                                    setAssetDrafts((prev) => ({
+                                      ...prev,
+                                      [asset.id]: { ...draft, region: e.target.value.toUpperCase() },
+                                    }))
+                                  }
+                                />
+                                <input
+                                  className="input"
+                                  style={{ flex: 1 }}
+                                  placeholder={t('并发上限', 'Max concurrency')}
+                                  value={draft.maxConcurrency ?? ''}
+                                  onChange={(e) =>
+                                    setAssetDrafts((prev) => ({
+                                      ...prev,
+                                      [asset.id]: {
+                                        ...draft,
+                                        maxConcurrency: e.target.value
+                                          ? Number(e.target.value.replace(/[^0-9]/g, ''))
+                                          : undefined,
+                                      },
+                                    }))
+                                  }
+                                />
+                                <input
+                                  className="input"
+                                  style={{ flex: 1 }}
+                                  placeholder={t('粘性分钟', 'Sticky minutes')}
+                                  value={draft.stickyMinutes ?? ''}
+                                  onChange={(e) =>
+                                    setAssetDrafts((prev) => ({
+                                      ...prev,
+                                      [asset.id]: {
+                                        ...draft,
+                                        stickyMinutes: e.target.value
+                                          ? Number(e.target.value.replace(/[^0-9]/g, ''))
+                                          : undefined,
+                                      },
+                                    }))
+                                  }
+                                />
+                              </div>
+                              <label className="drawer-toggle">
+                                <input
+                                  type="checkbox"
+                                  checked={draft.autoRotate !== false}
+                                  onChange={(e) =>
+                                    setAssetDrafts((prev) => ({
+                                      ...prev,
+                                      [asset.id]: { ...draft, autoRotate: e.target.checked },
+                                    }))
+                                  }
+                                />
+                                <span>{t('到期自动换 IP（需粘性分钟/提取链接）', 'Auto-rotate when sticky session expires')}</span>
+                              </label>
+                              <label className="drawer-toggle">
+                                <input
+                                  type="checkbox"
+                                  checked={draft.rotateOnFailure !== false}
+                                  onChange={(e) =>
+                                    setAssetDrafts((prev) => ({
+                                      ...prev,
+                                      [asset.id]: { ...draft, rotateOnFailure: e.target.checked },
+                                    }))
+                                  }
+                                />
+                                <span>{t('连续 3 次失败后自动换 IP', 'Auto-rotate after 3 consecutive failures')}</span>
+                              </label>
+                              <input
+                                className="input"
+                                placeholder={t('备注', 'Note')}
+                                value={draft.note ?? ''}
+                                onChange={(e) =>
+                                  setAssetDrafts((prev) => ({
+                                    ...prev,
+                                    [asset.id]: { ...draft, note: e.target.value },
+                                  }))
+                                }
+                              />
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() =>
+                                  void api
+                                    .updateAsset(draft)
+                                    .then(() => {
+                                      setAssetDrafts((prev) => {
+                                        const next = { ...prev };
+                                        delete next[asset.id];
+                                        return next;
+                                      });
+                                      return onStateRefresh();
+                                    })
+                                    .then(() => ui.notify(t('资产已更新', 'Asset updated'), 'success'))
+                                    .catch((err) => ui.notify(errorMessage(err), 'error'))
+                                }
+                              >
+                                {t('保存资产设置', 'Save asset')}
+                              </button>
+                            </div>
+                          </details>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : rightPanel === 'profiles' ? (
+            <>
+              <div className="drawer-head">
+                <h3>{t(`环境管理 (${profiles.length})`, `Environments (${profiles.length})`)}</h3>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    title={t('对当前标签页做指纹自检', 'Run a fingerprint self-check on the active tab')}
+                    onClick={() => {
+                      if (!activeTab) return;
+                      void api
+                        .fingerprintReport(activeTab.id)
+                        .then((report) => {
+                          setFpReport({
+                            url: report.url,
+                            score: report.score,
+                            checks: report.checks,
+                          });
+                        })
+                        .catch((err) => ui.notify(errorMessage(err), 'error'));
+                    }}
+                  >
+                    {t('指纹自检', 'Self-check')}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title={t('关闭', 'Close')}
+                    onClick={() => onSetRightPanel(null)}
+                  >
+                    <CloseIcon size={15} />
+                  </button>
+                </div>
+              </div>
+              <div className="drawer-body">
+                {fpReport ? (
+                  <div className="drawer-box" style={{ marginBottom: 10 }}>
+                    <div className="drawer-head" style={{ padding: 0, border: 0 }}>
+                      <h3>
+                        {t('指纹自检得分：', 'Fingerprint score: ')}
+                        <span className={fpReport.score >= 80 ? 'fp-report-ok' : 'fp-report-bad'}>
+                          {fpReport.score}
+                        </span>
+                      </h3>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title={t('关闭', 'Close')}
+                        onClick={() => setFpReport(null)}
+                      >
+                        <CloseIcon size={13} />
+                      </button>
+                    </div>
+                    <div className="profile-card-sub" style={{ marginBottom: 4 }}>
+                      {truncate(fpReport.url, 42)}
+                    </div>
+                    {fpReport.checks.map((check) => (
+                      <div key={check.label} className="fp-report-row">
+                        <span className={check.ok ? 'fp-report-ok' : 'fp-report-bad'}>
+                          {check.ok ? '✓' : '✕'}
+                        </span>
+                        <span style={{ flex: 1, minWidth: 0 }}>
+                          <div>{check.label}</div>
+                          <div
+                            className="mono"
+                            style={{ fontSize: 10.5, color: 'var(--text-muted)', wordBreak: 'break-all' }}
+                          >
+                            {truncate(check.actual, 90)}
+                          </div>
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+
+                <div className="drawer-box" style={{ marginBottom: 10 }}>
+                  <div className="profile-card-sub" style={{ marginBottom: 6 }}>
+                    {t(
+                      '环境 = 独立 Chromium 分区（独立 Cookie / 登录态）+ 独立出口 + 独立指纹，可反复复用',
+                      'An environment is its own Chromium partition (cookies / logins) plus its own exit and fingerprint.'
+                    )}
+                  </div>
+                  <input
+                    className="input"
+                    placeholder={t('新环境名称，如：亚马逊-美国-01', 'New environment name, e.g. Amazon-US-01')}
+                    value={newProfileName}
+                    onChange={(e) => setNewProfileName(e.target.value)}
+                    style={{ marginBottom: 6 }}
+                  />
+                  <select
+                    className="input"
+                    value={newProfileNode}
+                    onChange={(e) => setNewProfileNode(e.target.value)}
+                    style={{ marginBottom: 6 }}
+                  >
+                    <option value={DIRECT_NODE_ID}>{t('直连 (本机 IP)', 'Direct (local IP)')}</option>
+                    {countryGroups.map((group) => (
+                      <option key={group.code} value={`country:${group.code}`}>
+                        {group.code} · {countryName(group.code, group.name)}
+                      </option>
+                    ))}
+                    {nodes.map((node) => (
+                      <option key={node.id} value={node.id}>
+                        {truncate(node.name, 40)}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="drawer-btn-row">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={profileBusy === 'create'}
+                      onClick={() => {
+                        setProfileBusy('create');
+                        void api
+                          .createProfile({
+                            name: newProfileName.trim() || t('新环境', 'New environment'),
+                            nodeId: newProfileNode,
+                            fingerprintProtection: Boolean(browserSettings?.fingerprintProtectionByDefault),
+                          })
+                          .then(() => {
+                            setNewProfileName('');
+                            return onStateRefresh();
+                          })
+                          .then(() => ui.notify(t('环境已创建', 'Environment created'), 'success'))
+                          .catch((err) => ui.notify(errorMessage(err), 'error'))
+                          .finally(() => setProfileBusy(null));
+                      }}
+                    >
+                      {t('创建环境', 'Create')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() =>
+                        void api
+                          .importProfiles('merge')
+                          .then((res) => {
+                            void onStateRefresh();
+                            ui.notify(
+                              t(`已导入环境：新增 ${res.added} / 更新 ${res.updated}`, `Imported: +${res.added} / updated ${res.updated}`),
+                              'success'
+                            );
+                          })
+                          .catch((err) => ui.notify(errorMessage(err), 'error'))
+                      }
+                    >
+                      {t('导入环境', 'Import')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={profiles.length === 0}
+                      onClick={() =>
+                        void api
+                          .exportProfiles()
+                          .then((res) => {
+                            if (res.canceled) return;
+                            ui.notify(t(`已导出 ${res.count} 个环境`, `Exported ${res.count} environments`), 'success');
+                          })
+                          .catch((err) => ui.notify(errorMessage(err), 'error'))
+                      }
+                    >
+                      {t('导出环境', 'Export')}
+                    </button>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                    <input
+                      className="input"
+                      style={{ width: 64 }}
+                      value={batchCount}
+                      onChange={(e) => setBatchCount(e.target.value.replace(/[^0-9]/g, ''))}
+                      placeholder={t('数量', 'Count')}
+                    />
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      value={batchPrefix}
+                      onChange={(e) => setBatchPrefix(e.target.value)}
+                      placeholder={t('批量前缀，如 Amazon-US', 'Batch prefix, e.g. Amazon-US')}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        const count = Math.min(100, Math.max(1, Number(batchCount) || 1));
+                        void api
+                          .createProfilesBatch({
+                            count,
+                            namePrefix: batchPrefix.trim() || t('环境', 'Env'),
+                            nodeId: newProfileNode,
+                            fingerprintProtection: Boolean(
+                              browserSettings?.fingerprintProtectionByDefault,
+                            ),
+                          })
+                          .then((res) => {
+                            void onStateRefresh();
+                            ui.notify(
+                              t(`已批量创建 ${res.created} 个环境`, `Created ${res.created} environments`),
+                              'success',
+                            );
+                          })
+                          .catch((err) => ui.notify(errorMessage(err), 'error'));
+                      }}
+                    >
+                      {t('批量创建', 'Batch create')}
+                    </button>
+                  </div>
+                </div>
+
+                {profiles.length === 0 ? (
+                  <div className="empty-inline">
+                    {t(
+                      '还没有环境。创建后可为每个账号分配独立 IP、独立 Cookie 与独立指纹。',
+                      'No environments yet. Create one to give each account its own IP, cookies and fingerprint.'
+                    )}
+                  </div>
+                ) : (
+                  <div className="drawer-list">
+                    {profiles.map((profile) => {
+                      const draft = profileDrafts[profile.id] ?? profile;
+                      const resolved = resolveTargetNode(nodes, profile.nodeId);
+                      const groupCode = extractCountryCode(profile.nodeId);
+                      const routeLabel =
+                        profile.nodeId === DIRECT_NODE_ID
+                          ? t('直连', 'Direct')
+                          : groupCode
+                            ? `${groupCode} ${countryName(groupCode, getCountryInfoByCode(groupCode).name)}`
+                            : resolved
+                              ? truncate(resolved.name, 16)
+                              : t('节点失效', 'Node missing');
+                      return (
+                        <div key={profile.id} className="profile-card">
+                          <div className="profile-card-head">
+                            <span
+                              className="tab-route-dot"
+                              style={{
+                                background: profile.color || nodeAccent(profile.nodeId).color,
+                              }}
+                            />
+                            <span className="profile-card-name" style={{ flex: 1 }}>
+                              {profile.name}
+                            </span>
+                            <span className="cc-badge">{routeLabel}</span>
+                          </div>
+                          <div className="profile-card-sub">
+                            {groupCode || profile.nodeId === DIRECT_NODE_ID ? '' : ''}
+                            {profile.lastUsedAt
+                              ? t(
+                                  `上次使用 ${formatClock(new Date(profile.lastUsedAt).toISOString())} · 共 ${profile.runCount ?? 0} 次`,
+                                  `Last used ${formatClock(new Date(profile.lastUsedAt).toISOString())} · ${profile.runCount ?? 0} runs`
+                                )
+                              : t('尚未使用', 'Never used')}
+                            {profile.fingerprintProtection ? ' · 指纹伪装' : ''}
+                          </div>
+                          <div className="profile-card-actions">
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={profileBusy === profile.id}
+                              onClick={() => {
+                                setProfileBusy(profile.id);
+                                void api
+                                  .launchProfile(profile.id)
+                                  .then(() => onStateRefresh())
+                                  .catch((err) => ui.notify(errorMessage(err), 'error'))
+                                  .finally(() => setProfileBusy(null));
+                              }}
+                            >
+                              {t('打开', 'Launch')}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() =>
+                                void api
+                                  .exportProfileCookies(profile.id)
+                                  .then((res) => {
+                                    if (res.canceled) return;
+                                    ui.notify(
+                                      t(`已导出 ${res.count} 条 Cookie`, `Exported ${res.count} cookies`),
+                                      'success'
+                                    );
+                                  })
+                                  .catch((err) => ui.notify(errorMessage(err), 'error'))
+                              }
+                            >
+                              {t('导出 Cookie', 'Export cookies')}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() =>
+                                void api
+                                  .importProfileCookies(profile.id)
+                                  .then((res) => {
+                                    if (res.canceled) return;
+                                    ui.notify(
+                                      t(`已导入 ${res.count} 条 Cookie`, `Imported ${res.count} cookies`),
+                                      'success'
+                                    );
+                                  })
+                                  .catch((err) => ui.notify(errorMessage(err), 'error'))
+                              }
+                            >
+                              {t('导入 Cookie', 'Import cookies')}
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title={t('删除环境（不影响已打开的标签页）', 'Delete environment (open tabs keep running)')}
+                              onClick={() =>
+                                void api
+                                  .deleteProfile(profile.id)
+                                  .then(() => onStateRefresh())
+                                  .catch((err) => ui.notify(errorMessage(err), 'error'))
+                              }
+                            >
+                              <TrashIcon size={13} />
+                            </button>
+                          </div>
+                          <details>
+                            <summary style={{ cursor: 'pointer', fontSize: 11.5, color: 'var(--text-muted)' }}>
+                              {t('指纹与出口微调', 'Fingerprint & exit overrides')}
+                            </summary>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 }}>
+                              <label className="drawer-toggle">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(draft.fingerprintProtection)}
+                                  onChange={(e) =>
+                                    setProfileDrafts((prev) => ({
+                                      ...prev,
+                                      [profile.id]: { ...draft, fingerprintProtection: e.target.checked },
+                                    }))
+                                  }
+                                />
+                                <span>{t('启用指纹伪装', 'Enable fingerprint masking')}</span>
+                              </label>
+                              <input
+                                className="input"
+                                placeholder={t('时区，如 Asia/Tokyo（留空自动跟随出口）', 'Timezone, e.g. Asia/Tokyo (empty = follow exit)')}
+                                value={draft.fingerprint?.timezone ?? ''}
+                                onChange={(e) =>
+                                  setProfileDrafts((prev) => ({
+                                    ...prev,
+                                    [profile.id]: {
+                                      ...draft,
+                                      fingerprint: { ...(draft.fingerprint ?? {}), timezone: e.target.value },
+                                    },
+                                  }))
+                                }
+                              />
+                              <input
+                                className="input"
+                                placeholder={t('语言，如 ja-JP,ja;q=0.9', 'Languages, e.g. ja-JP,ja;q=0.9')}
+                                value={draft.fingerprint?.acceptLanguage ?? ''}
+                                onChange={(e) =>
+                                  setProfileDrafts((prev) => ({
+                                    ...prev,
+                                    [profile.id]: {
+                                      ...draft,
+                                      fingerprint: { ...(draft.fingerprint ?? {}), acceptLanguage: e.target.value },
+                                    },
+                                  }))
+                                }
+                              />
+                              <input
+                                className="input"
+                                placeholder={t('WebGL 渲染器，如 ANGLE (NVIDIA, RTX 3060)', 'WebGL renderer, e.g. ANGLE (NVIDIA, RTX 3060)')}
+                                value={draft.fingerprint?.webglRenderer ?? ''}
+                                onChange={(e) =>
+                                  setProfileDrafts((prev) => ({
+                                    ...prev,
+                                    [profile.id]: {
+                                      ...draft,
+                                      fingerprint: { ...(draft.fingerprint ?? {}), webglRenderer: e.target.value },
+                                    },
+                                  }))
+                                }
+                              />
+                              <label className="drawer-toggle">
+                                <input
+                                  type="checkbox"
+                                  checked={draft.fingerprint?.canvasNoise !== false}
+                                  onChange={(e) =>
+                                    setProfileDrafts((prev) => ({
+                                      ...prev,
+                                      [profile.id]: {
+                                        ...draft,
+                                        fingerprint: { ...(draft.fingerprint ?? {}), canvasNoise: e.target.checked },
+                                      },
+                                    }))
+                                  }
+                                />
+                                <span>{t('注入 Canvas 噪声', 'Inject canvas noise')}</span>
+                              </label>
+                              <select
+                                className="input"
+                                value={draft.fingerprint?.webrtc ?? 'proxy-only'}
+                                onChange={(e) =>
+                                  setProfileDrafts((prev) => ({
+                                    ...prev,
+                                    [profile.id]: {
+                                      ...draft,
+                                      fingerprint: {
+                                        ...(draft.fingerprint ?? {}),
+                                        webrtc: e.target.value === 'real' ? 'real' : 'proxy-only',
+                                      },
+                                    },
+                                  }))
+                                }
+                              >
+                                <option value="proxy-only">{t('WebRTC：仅代理（最安全）', 'WebRTC: proxy only')}</option>
+                                <option value="real">{t('WebRTC：真实网络', 'WebRTC: real network')}</option>
+                              </select>
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() =>
+                                  void api
+                                    .updateProfile({
+                                      ...draft,
+                                      name: draft.name,
+                                      nodeId: draft.nodeId,
+                                    })
+                                    .then(() => {
+                                      setProfileDrafts((prev) => {
+                                        const next = { ...prev };
+                                        delete next[profile.id];
+                                        return next;
+                                      });
+                                      return onStateRefresh();
+                                    })
+                                    .then(() => ui.notify(t('环境已更新', 'Environment updated'), 'success'))
+                                    .catch((err) => ui.notify(errorMessage(err), 'error'))
+                                }
+                              >
+                                {t('保存环境设置', 'Save environment')}
+                              </button>
+                            </div>
+                          </details>
+                        </div>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
             </>

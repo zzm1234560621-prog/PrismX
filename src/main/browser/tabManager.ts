@@ -4,10 +4,13 @@ import path from 'node:path';
 import { app, clipboard, Menu, session, WebContentsView } from 'electron';
 import type { BrowserWindow, NativeImage, NavigationHistory, Session, WebContents } from 'electron';
 import type {
+  BrowserPermissionName,
   BrowserSettings,
   BrowserTabState,
   DownloadItem,
   FindResultPayload,
+  PermissionRequestPayload,
+  ProfileFingerprintOverrides,
   ProxyNode,
   TabConsoleEntry,
   ViewportBounds,
@@ -76,6 +79,15 @@ export interface CreateTabOptions {
   zoomFactor?: number;
   inheritFromTabId?: string;
   insertAfterTabId?: string;
+  profileId?: string;
+  fingerprint?: ProfileFingerprintOverrides;
+}
+
+/** Resolved permission prompt handed to the host (index.ts) for the renderer UI. */
+export interface PermissionRequestHandle {
+  payload: PermissionRequestPayload;
+  /** Resolves the Chromium permission callback; `remember` persists the decision. */
+  resolve: (allow: boolean, remember?: boolean) => void;
 }
 
 export interface TabManagerCallbacks {
@@ -101,6 +113,10 @@ export interface TabManagerCallbacks {
   onShortcut?: (action: ShortcutAction) => void;
   getBrowserSettings?: () => BrowserSettings;
   enableSpareTab?: boolean;
+  /** Forwarded to the renderer as a permission prompt; default is deny when absent. */
+  onPermissionRequest?: (handle: PermissionRequestHandle) => void;
+  /** Persist a per-origin zoom factor the user picked for the current page. */
+  onSiteZoomChange?: (origin: string, zoomFactor: number) => void;
 }
 
 export interface DetachedTab {
@@ -132,6 +148,8 @@ interface ManagedTab {
   appliedTimezone?: string;
   pendingProxyPromise?: Promise<void>;
   hasLoadError?: boolean;
+  /** Per-environment fingerprint overrides (from a profile) applied on top of the derived profile. */
+  fingerprintOverrides?: ProfileFingerprintOverrides;
 }
 
 function splitHost(value: string): string {
@@ -201,6 +219,10 @@ export class TabManager {
     { item: Electron.DownloadItem; emitCurrent: (overrideSpeedBps?: number) => void }
   >();
   private readonly localeBoundSessions = new WeakSet<Session>();
+  private readonly permissionBoundSessions = new WeakSet<Session>();
+  /** Remembered permission decisions keyed by `<partition>|<origin>|<permission>`. */
+  private readonly permissionGrants = new Map<string, boolean>();
+  private permissionSeq = 0;
   private activeTabId: string | null = null;
   private splitTabId: string | null = null;
   private attachedTabIds = new Set<string>();
@@ -315,13 +337,15 @@ export class TabManager {
             contextIsolation: true,
             sandbox: true,
             nodeIntegration: false,
+            // Enables Chromium's built-in PDF viewer instead of downloading PDFs.
+            plugins: true,
             ...(this.stealthPreloadPath ? { preload: this.stealthPreloadPath } : {}),
           },
         });
         try {
           view.setBackgroundColor(this.backgroundColor);
         } catch {}
-        view.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+        view.webContents.setWebRTCIPHandlingPolicy(this.webrtcPolicy());
         this.spareView = { id, partition, ses, view };
       } catch {
         // Non-fatal; createTab creates views on demand.
@@ -411,6 +435,7 @@ export class TabManager {
 
     this.bindDownloadsForSession(ses);
     this.bindLocaleHeadersForSession(ses);
+    this.bindPermissionsForSession(ses, partition);
     void Promise.resolve(this.callbacks.onSessionCreated?.(ses)).catch((err) => {
       console.warn('[TabManager] background extension sync failed:', err);
     });
@@ -423,6 +448,7 @@ export class TabManager {
         console.warn('[TabManager] failed to apply proxy for new tab:', err);
       }
     }
+    const proxyFallback = nodeId !== DIRECT_NODE_ID && appliedPort === null;
 
     const view =
       spare?.view ??
@@ -432,6 +458,7 @@ export class TabManager {
           contextIsolation: true,
           sandbox: true,
           nodeIntegration: false,
+          plugins: true,
           ...(this.stealthPreloadPath ? { preload: this.stealthPreloadPath } : {}),
         },
       });
@@ -457,6 +484,8 @@ export class TabManager {
       incognito,
       zoomFactor,
       fingerprintProtection,
+      ...(proxyFallback ? { proxyFallback: true } : {}),
+      ...(options.profileId ? { profileId: options.profileId } : {}),
       createdAt: Date.now(),
     };
 
@@ -467,6 +496,7 @@ export class TabManager {
       appliedPort,
       consoleLogs: [],
       disposeListeners: () => {},
+      ...(options.fingerprint ? { fingerprintOverrides: options.fingerprint } : {}),
     };
     const insertAfterId = options.insertAfterTabId || options.inheritFromTabId;
     if (insertAfterId && this.tabs.has(insertAfterId)) {
@@ -482,7 +512,7 @@ export class TabManager {
     }
     tab.disposeListeners = this.wireTabEvents(tab);
 
-    view.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+    view.webContents.setWebRTCIPHandlingPolicy(this.webrtcPolicy());
     if (zoomFactor !== 1) {
       try {
         view.webContents.setZoomFactor(zoomFactor);
@@ -784,9 +814,11 @@ export class TabManager {
       } catch (err) {
         console.warn('[TabManager] failed to update proxy for tab:', err);
       }
+      tab.state.proxyFallback = nextNodeId !== DIRECT_NODE_ID && tab.appliedPort === null;
       for (const candidate of this.tabs.values()) {
         if (candidate !== tab && candidate.ses === tab.ses) {
           candidate.state.nodeId = nextNodeId;
+          candidate.state.proxyFallback = tab.state.proxyFallback;
           candidate.appliedPort = tab.appliedPort;
         }
       }
@@ -879,8 +911,34 @@ export class TabManager {
     if (!tab.view.webContents.isDestroyed()) {
       tab.view.webContents.setZoomFactor(clamped);
     }
+    // Remember the factor for this origin so other tabs (and future tabs) inherit it.
+    const origin = TabManager.originOf(tab.state.url);
+    if (origin) {
+      this.callbacks.onSiteZoomChange?.(origin, clamped);
+    }
     this.emitTabs();
     return clamped;
+  }
+
+  /** Mute / unmute a tab's audio output. */
+  setTabMuted(tabId: string, muted: boolean): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.view.webContents.isDestroyed()) return;
+    tab.view.webContents.setAudioMuted(Boolean(muted));
+    tab.state.muted = Boolean(muted);
+    this.emitTabs();
+  }
+
+  /** `https://host` origin for http(s) pages, otherwise `null`. */
+  static originOf(url: string): string | null {
+    if (!url || url === HOME_URL) return null;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      return parsed.origin;
+    } catch {
+      return null;
+    }
   }
 
   findInPage(tabId: string, text: string, options?: { forward?: boolean; findNext?: boolean }): void {
@@ -967,6 +1025,8 @@ export class TabManager {
       tabs.map(async (tab) => {
         try {
           const nextPort = await this.applyProxyToSession(tab.ses, tab.state.nodeId);
+          tab.state.proxyFallback =
+            tab.state.nodeId !== DIRECT_NODE_ID && nextPort === null;
           if (nextPort !== tab.appliedPort) {
             tab.appliedPort = nextPort;
             await tab.ses.closeAllConnections();
@@ -1047,14 +1107,171 @@ export class TabManager {
         clearTimeout(timer);
         if (!wc.isDestroyed()) {
           wc.removeListener('did-stop-loading', onStop);
-          wc.removeListener('did-fail-load', onStop);
+          wc.removeListener('did-fail-load', onFail);
         }
         resolve(ok);
+      };
+      // `did-fail-load` also fires for aborted loads (ERR_ABORTED = -3) caused by
+      // redirects / downloads, or for sub-frames; those must not be reported as a
+      // failed navigation. A main-frame hard failure resolves `false`.
+      const onFail = (
+        _event: Electron.Event,
+        errorCode: number,
+        errorDescription: string,
+        _validatedUrl: string,
+        isMainFrame?: boolean,
+      ) => {
+        const aborted = errorCode === -3 || /ERR_ABORTED/i.test(errorDescription || '');
+        if (isMainFrame === false) return;
+        if (aborted) {
+          done(true);
+          return;
+        }
+        found.hasLoadError = true;
+        done(false);
       };
       const onStop = () => done(true);
       const timer = setTimeout(() => done(false), Math.max(200, timeoutMs));
       wc.once('did-stop-loading', onStop);
-      wc.once('did-fail-load', onStop);
+      wc.once('did-fail-load', onFail);
+    });
+  }
+
+  /** WebRTC leak policy configured in browser settings (`proxy-only` by default). */
+  private webrtcPolicy(): 'disable_non_proxied_udp' | 'default' {
+    const mode = this.callbacks.getBrowserSettings?.().webrtcMode;
+    return mode === 'real' ? 'default' : 'disable_non_proxied_udp';
+  }
+
+  private permissionKey(partition: string, origin: string, permission: string): string {
+    return `${partition}|${origin}|${permission}`;
+  }
+
+  /** Map a Chromium permission name onto the coarse names the UI shows. */
+  private normalizePermissionName(raw: string): BrowserPermissionName {
+    const value = String(raw || '').toLowerCase();
+    if (value.startsWith('media')) return 'media';
+    if (value === 'geolocation') return 'geolocation';
+    if (value === 'notifications') return 'notifications';
+    if (value === 'clipboard-read') return 'clipboard-read';
+    if (value === 'midi') return 'midi';
+    if (value === 'midisysex') return 'midiSysex';
+    if (value === 'display-capture') return 'display-capture';
+    if (value === 'openexternal') return 'openExternal';
+    return 'other';
+  }
+
+  /** Applies a permission decision answered by the renderer. */
+  grantPermission(requestId: string, allow: boolean, remember = false): void {
+    const pending = this.pendingPermissions.get(requestId);
+    if (!pending) return;
+    this.pendingPermissions.delete(requestId);
+    if (remember) {
+      this.permissionGrants.set(
+        this.permissionKey(pending.partition, pending.origin, pending.permission),
+        allow,
+      );
+    }
+    pending.resolve(allow);
+  }
+
+  private readonly pendingPermissions = new Map<
+    string,
+    { partition: string; origin: string; permission: string; resolve: (allow: boolean) => void }
+  >();
+
+  /**
+   * Installs a permission request handler so pages can never silently obtain
+   * camera / microphone / geolocation / notification access. Decisions are
+   * remembered per partition + origin when the user ticks "remember".
+   */
+  private bindPermissionsForSession(ses: Session, partition: string): void {
+    if (this.permissionBoundSessions.has(ses)) return;
+    this.permissionBoundSessions.add(ses);
+
+    ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      const rawPermission = String(permission);
+      const origin = (() => {
+        try {
+          return new URL(details?.requestingUrl || webContents.getURL() || '').origin;
+        } catch {
+          return details?.requestingUrl || '未知来源';
+        }
+      })();
+
+      // Non-privileged permissions are always allowed; anything that can expose
+      // the user, their devices or their location goes through the prompt.
+      const coarse = this.normalizePermissionName(rawPermission);
+      if (coarse === 'other') {
+        callback(true);
+        return;
+      }
+
+      const key = this.permissionKey(partition, origin, rawPermission);
+      const remembered = this.permissionGrants.get(key);
+      if (remembered !== undefined) {
+        callback(remembered);
+        return;
+      }
+
+      const tab = [...this.tabs.values()].find((candidate) => candidate.ses === ses);
+      const id = `perm_${Date.now().toString(36)}_${(this.permissionSeq += 1)}`;
+      let settled = false;
+      const finish = (allow: boolean) => {
+        if (settled) return;
+        settled = true;
+        this.pendingPermissions.delete(id);
+        try {
+          callback(allow);
+        } catch {
+          // The requesting frame may already be gone.
+        }
+      };
+      this.pendingPermissions.set(id, {
+        partition,
+        origin,
+        permission: rawPermission,
+        resolve: finish,
+      });
+
+      const mediaTypes =
+        coarse === 'media' && 'mediaTypes' in details && Array.isArray(details.mediaTypes)
+          ? details.mediaTypes.join(', ')
+          : '';
+      const payload = {
+        id,
+        ...(tab ? { tabId: tab.state.id } : {}),
+        origin,
+        permission: coarse,
+        rawPermission,
+        ...(mediaTypes ? { details: mediaTypes } : {}),
+      };
+      const resolveWithRemember = (allow: boolean, remember = false) => {
+        if (remember) this.permissionGrants.set(key, allow);
+        finish(allow);
+      };
+      if (this.callbacks.onPermissionRequest) {
+        this.callbacks.onPermissionRequest({ payload, resolve: resolveWithRemember });
+      } else {
+        finish(false);
+      }
+      // Never leave a page hanging forever waiting for the answer.
+      const timer = setTimeout(() => finish(false), 60_000);
+      timer.unref?.();
+    });
+
+    ses.setPermissionCheckHandler((_webContents, permission, requestingOrigin, details) => {
+      const rawPermission = String(permission);
+      const coarse = this.normalizePermissionName(rawPermission);
+      if (coarse === 'other') return true;
+      const origin = (() => {
+        try {
+          return new URL(details?.requestingUrl || requestingOrigin || '').origin;
+        } catch {
+          return requestingOrigin || '';
+        }
+      })();
+      return this.permissionGrants.get(this.permissionKey(partition, origin, rawPermission)) === true;
     });
   }
 
@@ -1514,10 +1731,45 @@ export class TabManager {
           : 'host'
         : stealthOs;
 
-    return deriveFingerprintProfile(tab.state.partition, localeProfile, process.platform, {
+    const base = deriveFingerprintProfile(tab.state.partition, localeProfile, process.platform, {
       osOverride,
       ultimateStealth,
     });
+
+    const overrides = tab.fingerprintOverrides;
+    if (!overrides) return base;
+    return {
+      ...base,
+      ...(typeof overrides.hardwareConcurrency === 'number'
+        ? { hardwareConcurrency: overrides.hardwareConcurrency }
+        : {}),
+      ...(typeof overrides.deviceMemory === 'number' ? { deviceMemory: overrides.deviceMemory } : {}),
+      ...(overrides.webglVendor ? { webglVendor: overrides.webglVendor } : {}),
+      ...(overrides.webglRenderer ? { webglRenderer: overrides.webglRenderer } : {}),
+      ...(overrides.acceptLanguage ? { acceptLanguage: overrides.acceptLanguage } : {}),
+      ...(overrides.acceptLanguage
+        ? { locale: overrides.acceptLanguage.split(',')[0].split(';')[0].trim() }
+        : {}),
+      ...(overrides.timezone ? { timezone: overrides.timezone } : {}),
+      ...(overrides.canvasNoise === false ? { canvasNoise: false } : {}),
+    };
+  }
+
+  /** Re-applies a user-chosen per-origin zoom factor after a navigation commit. */
+  private applyStoredSiteZoom(tab: ManagedTab): void {
+    if (tab.state.url === HOME_URL) return;
+    const origin = TabManager.originOf(tab.state.url);
+    if (!origin) return;
+    const zoom = this.callbacks.getBrowserSettings?.().siteZoom?.[origin];
+    if (typeof zoom !== 'number' || !Number.isFinite(zoom)) return;
+    if (tab.view.webContents.isDestroyed()) return;
+    const clamped = Math.min(2, Math.max(0.5, Math.round(zoom * 100) / 100));
+    try {
+      tab.view.webContents.setZoomFactor(clamped);
+      tab.state.zoomFactor = clamped;
+    } catch {
+      // webContents may be tearing down
+    }
   }
 
   private bindLocaleHeadersForSession(ses: Session): void {
@@ -2306,6 +2558,7 @@ export class TabManager {
       tab.hasLoadError = false;
       if (url) tab.state.url = url;
       tab.state.isLoading = false;
+      this.applyStoredSiteZoom(tab);
       this.syncHistory(tab);
       this.emitTabs();
       this.syncViewAttachment();
@@ -2319,6 +2572,16 @@ export class TabManager {
       this.syncHistory(tab);
       this.scheduleEmitTabs();
       recordHistory(url);
+    };
+
+    const onAudioStateChanged = () => {
+      if (!this.isLive(tab)) return;
+      try {
+        tab.state.audible = wc.isCurrentlyAudible();
+      } catch {
+        tab.state.audible = false;
+      }
+      this.scheduleEmitTabs();
     };
 
     const onFaviconUpdated = (_event: Electron.Event, favicons: string[]) => {
@@ -2420,6 +2683,8 @@ export class TabManager {
     wc.on('did-navigate-in-page', onDidNavigateInPage);
     wc.on('page-favicon-updated', onFaviconUpdated);
     wc.on('did-fail-load', onDidFailLoad);
+    wc.on('media-started-playing', onAudioStateChanged);
+    wc.on('media-paused', onAudioStateChanged);
     wc.on('console-message', onConsoleMessage);
 
     return () => {
@@ -2436,6 +2701,8 @@ export class TabManager {
       wc.removeListener('did-navigate-in-page', onDidNavigateInPage);
       wc.removeListener('page-favicon-updated', onFaviconUpdated);
       wc.removeListener('did-fail-load', onDidFailLoad);
+      wc.removeListener('media-started-playing', onAudioStateChanged);
+      wc.removeListener('media-paused', onAudioStateChanged);
       wc.removeListener('console-message', onConsoleMessage);
     };
   }

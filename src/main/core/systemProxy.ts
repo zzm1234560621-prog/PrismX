@@ -12,6 +12,8 @@ const GSETTINGS_PROXY_SCHEMA = 'org.gnome.system.proxy';
 interface SavedProxyState {
   enabled: boolean;
   server: string;
+  /** PAC script URL that was configured before we disabled the system proxy. */
+  autoConfigUrl?: string;
 }
 
 let savedProxy: SavedProxyState | null = null;
@@ -157,35 +159,46 @@ function psSingleQuote(value: string): string {
 // Windows — Registry + WinINet notification (unchanged behaviour)
 // ---------------------------------------------------------------------------
 
-async function readWindowsProxy(): Promise<{ enabled: boolean; server: string }> {
+async function readWindowsProxy(): Promise<{ enabled: boolean; server: string; autoConfigUrl: string }> {
   if (process.platform !== 'win32') {
-    return { enabled: false, server: '' };
+    return { enabled: false, server: '', autoConfigUrl: '' };
   }
   const script = [
     `$p = Get-ItemProperty -Path ${psSingleQuote(INTERNET_SETTINGS_KEY)} -ErrorAction SilentlyContinue`,
     '$en = if ($p -and $p.ProxyEnable -eq 1) { $true } else { $false }',
     '$srv = if ($p -and $p.ProxyServer) { [string]$p.ProxyServer } else { "" }',
-    '[PSCustomObject]@{ enabled = $en; server = $srv } | ConvertTo-Json -Compress',
+    '$pac = if ($p -and $p.AutoConfigURL) { [string]$p.AutoConfigURL } else { "" }',
+    '[PSCustomObject]@{ enabled = $en; server = $srv; pac = $pac } | ConvertTo-Json -Compress',
   ].join('; ');
 
   try {
     const out = (await runPowerShell(script)).trim();
-    if (!out) return { enabled: false, server: '' };
-    const parsed = JSON.parse(out) as { enabled?: unknown; server?: unknown };
+    if (!out) return { enabled: false, server: '', autoConfigUrl: '' };
+    const parsed = JSON.parse(out) as { enabled?: unknown; server?: unknown; pac?: unknown };
     return {
       enabled: Boolean(parsed.enabled),
       server: typeof parsed.server === 'string' ? parsed.server : '',
+      autoConfigUrl: typeof parsed.pac === 'string' ? parsed.pac : '',
     };
   } catch {
-    return { enabled: false, server: '' };
+    return { enabled: false, server: '', autoConfigUrl: '' };
   }
 }
 
-async function writeWindowsProxy(enabled: boolean, server?: string): Promise<void> {
+async function writeWindowsProxy(
+  enabled: boolean,
+  server?: string,
+  pac?: { autoConfigUrl?: string; remove?: boolean },
+): Promise<void> {
   if (process.platform !== 'win32') return;
   const setServerLine =
     typeof server === 'string'
       ? `Set-ItemProperty -Path ${psSingleQuote(INTERNET_SETTINGS_KEY)} -Name 'ProxyServer' -Value ${psSingleQuote(server)} -ErrorAction SilentlyContinue`
+      : '';
+  const pacLine = pac?.remove
+    ? `Remove-ItemProperty -Path ${psSingleQuote(INTERNET_SETTINGS_KEY)} -Name 'AutoConfigURL' -ErrorAction SilentlyContinue`
+    : typeof pac?.autoConfigUrl === 'string' && pac.autoConfigUrl
+      ? `Set-ItemProperty -Path ${psSingleQuote(INTERNET_SETTINGS_KEY)} -Name 'AutoConfigURL' -Value ${psSingleQuote(pac.autoConfigUrl)} -ErrorAction SilentlyContinue`
       : '';
   const notifyCode =
     'Add-Type -Namespace WinInet -Name Native -MemberDefinition \'[System.Runtime.InteropServices.DllImport("wininet.dll", SetLastError=true)] public static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);\' -ErrorAction SilentlyContinue; ' +
@@ -196,6 +209,7 @@ async function writeWindowsProxy(enabled: boolean, server?: string): Promise<voi
     `$val = ${enabled ? 1 : 0}`,
     `Set-ItemProperty -Path ${psSingleQuote(INTERNET_SETTINGS_KEY)} -Name 'ProxyEnable' -Value $val -Type DWord -ErrorAction Stop`,
     setServerLine,
+    pacLine,
     notifyCode,
   ]
     .filter(Boolean)
@@ -530,9 +544,9 @@ export async function getSystemProxyStatus(): Promise<SystemProxyStatus> {
     readWindowsEnvProxies(),
   ]);
   return {
-    enabled: current.enabled,
-    server: current.server,
-    disabledByApp: savedProxy !== null && !current.enabled,
+    enabled: current.enabled || Boolean(current.autoConfigUrl),
+    server: current.server || current.autoConfigUrl,
+    disabledByApp: savedProxy !== null && !current.enabled && !current.autoConfigUrl,
     envProxies,
   };
 }
@@ -543,7 +557,7 @@ export async function disableSystemProxy(): Promise<SystemProxyStatus> {
   if (process.platform === 'linux') return disableLinuxSystemProxy();
 
   const current = await readWindowsProxy();
-  if (!current.enabled) {
+  if (!current.enabled && !current.autoConfigUrl) {
     return {
       enabled: false,
       server: current.server,
@@ -552,9 +566,15 @@ export async function disableSystemProxy(): Promise<SystemProxyStatus> {
     };
   }
 
-  savedProxy = { enabled: true, server: current.server };
+  savedProxy = {
+    enabled: current.enabled,
+    server: current.server,
+    ...(current.autoConfigUrl ? { autoConfigUrl: current.autoConfigUrl } : {}),
+  };
   try {
-    await writeWindowsProxy(false);
+    // PAC scripts (`AutoConfigURL`) also bypass TUN routing, so they must be
+    // suspended together with the fixed WinINet proxy setting.
+    await writeWindowsProxy(false, undefined, { remove: Boolean(current.autoConfigUrl) });
   } catch {
     // Keep saved state cleared if disabling failed
     savedProxy = null;
@@ -573,7 +593,9 @@ export async function restoreSystemProxy(): Promise<SystemProxyStatus> {
   const previous = savedProxy;
   savedProxy = null;
   try {
-    await writeWindowsProxy(previous.enabled, previous.server);
+    await writeWindowsProxy(previous.enabled, previous.server, {
+      ...(previous.autoConfigUrl ? { autoConfigUrl: previous.autoConfigUrl } : {}),
+    });
   } catch {
     // Best effort only during shutdown / manual restore
   }
