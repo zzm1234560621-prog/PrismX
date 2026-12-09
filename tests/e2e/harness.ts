@@ -158,8 +158,18 @@ function buildChildEnv(): Record<string, string> {
   return env;
 }
 
+export interface CreateProfileOptions {
+  /**
+   * Seed `browserSettings.ultimateStealthMode`. With it on, every tab resolves a
+   * fingerprint profile and gets `buildFingerprintInjectionScript()` instead of
+   * the lightweight Chrome baseline -- i.e. the "伪装 / Ultimate Stealth" path
+   * the product actually sells, as opposed to the default-browsing path.
+   */
+  ultimateStealth?: boolean;
+}
+
 /** Creates an isolated profile whose boot AI settings use free ports + a known token. */
-export async function createProfile(): Promise<PrismXProfile> {
+export async function createProfile(options: CreateProfileOptions = {}): Promise<PrismXProfile> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-e2e-'));
   const userDataDir = path.join(dir, 'userdata');
   fs.mkdirSync(userDataDir, { recursive: true });
@@ -187,6 +197,7 @@ export async function createProfile(): Promise<PrismXProfile> {
           cdpPort,
           highlightActions: true,
         },
+        ...(options.ultimateStealth ? { browserSettings: { ultimateStealthMode: true } } : {}),
       },
       null,
       2
@@ -272,8 +283,8 @@ export async function waitForCdp(port: number, timeoutMs = 30_000): Promise<void
  * Boots PrismX against a temp profile, waits for the agent API and CDP, then
  * attaches Playwright over CDP so real tab pages can be inspected.
  */
-export async function launchPrismX(): Promise<PrismXSession> {
-  const profile = await createProfile();
+export async function launchPrismX(options: CreateProfileOptions = {}): Promise<PrismXSession> {
+  const profile = await createProfile(options);
   let app: ElectronApplication | undefined;
   let browser: Browser | undefined;
 

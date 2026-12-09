@@ -521,20 +521,27 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
     } catch (e) {}
     return fn;
   }
-  try {
-    var patchedToString = maskAsNative(function toString() {
-      if (nativeStrings && nativeStrings.has(this)) {
-        return nativeStrings.get(this);
-      }
-      return origFnToString.apply(this, arguments);
-    }, 'toString');
-    Object.defineProperty(Function.prototype, 'toString', {
-      configurable: true,
-      writable: true,
-      enumerable: false,
-      value: patchedToString,
-    });
-  } catch (e) {}
+  // Global Function.prototype.toString masking. Off by default for the same
+  // reason as in buildChromeBaselineScript(): it makes every *unrelated* API in
+  // the page look tampered with, so one global patch costs far more lies than
+  // it saves. Measured: 289 lies / 198 APIs with it on (see creepjs.spec.ts).
+  var MASK_NATIVE_STRINGS = false;
+  if (MASK_NATIVE_STRINGS) {
+    try {
+      var patchedToString = maskAsNative(function toString() {
+        if (nativeStrings && nativeStrings.has(this)) {
+          return nativeStrings.get(this);
+        }
+        return origFnToString.apply(this, arguments);
+      }, 'toString');
+      Object.defineProperty(Function.prototype, 'toString', {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: patchedToString,
+      });
+    } catch (e) {}
+  }
 
   function mulberry32(a) {
     return function () {

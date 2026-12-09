@@ -15,18 +15,31 @@ import { closePrismX, findPage, launchPrismX, type PrismXSession } from './harne
  * CreepJS builds did display one, so the extractor below supports both shapes.
  */
 
-// Measured against the live detector on this machine:
-//   before 2026-12-09: totalLies = 205, liedApiCount = 197 (top lies: Function.toString)
-//   after  the same day: totalLies = 0,   liedApiCount = 0
-// The 205 was manufactured almost entirely by `buildChromeBaselineScript()`
-// replacing Function.prototype.toString for every non-fingerprinted tab; with
-// that global patch removed the detector reports a clean browser.
+// Measured against the live detector on this machine (2026-12-09):
 //
-// The ceiling is kept well above zero to absorb font/GPU/network jitter, but
-// low enough that re-introducing a global prototype patch (tens to hundreds of
-// "failed toString" lies) fails the suite immediately instead of sliding back
-// in unnoticed.
+//   plain browsing tabs        totalLies 205 -> 0   (liedApiCount 197 -> 0)
+//   ultimate stealth mode on   totalLies 289 -> 94  (liedApiCount 198 -> 20)
+//
+// Both numbers used to be dominated by `Function.prototype.toString` being
+// replaced globally, which made every *unrelated* API in the page look tampered
+// with. Removing that global patch fixed the plain path completely and cut the
+// stealth path by two thirds.
+//
+// What is left in stealth mode is architectural, not a regression: CreepJS can
+// tell that enumerateDevices / getBattery / getImageData / getChannelData /
+// getBoundingClientRect are JavaScript wrappers rather than native code. No
+// amount of JS-level masking hides that -- the remaining path is to move the
+// emulation onto CDP (Emulation.setUserAgentOverride / setTimezoneOverride /
+// setLocaleOverride / setHardwareConcurrencyOverride / setDeviceMetricsOverride),
+// which is native and produces no lies at all, leaving only canvas/audio noise
+// as detectable.
 const MAX_TOTAL_LIES = 25;
+
+// Ceiling for the fingerprint-injection path. Today's measured floor with the
+// JS-wrapper architecture is ~94; the target is < 25 once the overrides above
+// live on CDP. Keeping a number here means the metric is tracked and a *new*
+// masked API family still trips the test.
+const MAX_STEALTH_LIES = 150;
 
 // Placeholder for builds that DO expose `window.Fingerprint.trustScore`.
 // Not exercised today (the live build has no such field), so this number is
@@ -60,8 +73,18 @@ test.afterEach(async () => {
   await closePrismX(activeSession);
 });
 
-test('CreepJS fingerprint honesty (trust score + lies) @creepjs', async () => {
-  session = await launchPrismX();
+test('CreepJS fingerprint honesty - plain browsing tabs @creepjs', async () => {
+  await measureCreepJs({ ultimateStealth: false });
+});
+
+test('CreepJS fingerprint honesty - ultimate stealth mode on @creepjs', async () => {
+  await measureCreepJs({ ultimateStealth: true });
+});
+
+async function measureCreepJs(options: { ultimateStealth: boolean }): Promise<void> {
+  const label = options.ultimateStealth ? 'ultimate stealth' : 'plain baseline';
+  const ceiling = options.ultimateStealth ? MAX_STEALTH_LIES : MAX_TOTAL_LIES;
+  session = await launchPrismX({ ultimateStealth: options.ultimateStealth });
 
   const created = await session.api.createTab({ url: CREEPJS_URL, nodeId: 'direct' });
   expect(created.tab.id).toBeTruthy();
@@ -164,6 +187,7 @@ test('CreepJS fingerprint honesty (trust score + lies) @creepjs', async () => {
 
   console.log('');
   console.log('================ CreepJS result ================');
+  console.log(`mode            : ${label}`);
   console.log(`page            : ${tabPage.url()}`);
   console.log(
     `trust score     : ${metrics.trustScore === null ? '(not exposed by this CreepJS build)' : metrics.trustScore}`
@@ -191,7 +215,7 @@ test('CreepJS fingerprint honesty (trust score + lies) @creepjs', async () => {
     // signal. Keep the baseline from regressing.
     expect(
       metrics.totalLies,
-      `CreepJS reported ${metrics.totalLies} lies (${metrics.liedApiCount} APIs), above the ${MAX_TOTAL_LIES} ceiling`
-    ).toBeLessThanOrEqual(MAX_TOTAL_LIES);
+      `[${label}] CreepJS reported ${metrics.totalLies} lies (${metrics.liedApiCount} APIs), above the ${ceiling} ceiling`
+    ).toBeLessThanOrEqual(ceiling);
   }
-});
+}
