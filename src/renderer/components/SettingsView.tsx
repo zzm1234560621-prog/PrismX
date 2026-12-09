@@ -7,7 +7,6 @@ import type {
   StealthOsProfile,
   UiLanguage,
 } from '../../shared/types';
-import { SEARCH_ENGINE_PRESETS } from '../../shared/searchEngines';
 import { api } from '../lib/api';
 import { errorMessage, formatBytes, formatClock, formatSpeed } from '../lib/format';
 import {

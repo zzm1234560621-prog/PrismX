@@ -502,7 +502,7 @@ export class AppUpdater {
   dispose(): void {
     try {
       this.activeAbort?.abort();
-    } catch {}
+    } catch { /* abort() on a finished controller is a no-op */ }
     this.activeAbort = null;
   }
 
@@ -755,7 +755,7 @@ export class AppUpdater {
         } catch (streamErr) {
           try {
             ws.destroy();
-          } catch {}
+          } catch { /* socket already failed; destroy is best-effort */ }
           fs.rmSync(partPath, { force: true });
           throw streamErr;
         }
@@ -854,7 +854,7 @@ export class AppUpdater {
     if (this.activeAbort) {
       try {
         this.activeAbort.abort();
-      } catch {}
+      } catch { /* abort() on a finished controller is a no-op */ }
     }
     if (this.status.stage === 'downloading' || this.status.stage === 'verifying') {
       return this.setStatus({

@@ -36,7 +36,6 @@ export const HOME_URL = 'about:home';
 export const HOME_TITLE = '新标签页';
 
 const DIRECT_NODE_ID = 'direct';
-const DEFAULT_ACCEPT_LANGUAGE = 'en-US,en;q=0.9';
 const MAX_ATTACHED_WEB_TABS = 6;
 const PORT_GEO_TTL_MS = 5 * 60 * 1000;
 
@@ -54,11 +53,11 @@ function resolveTabStealthPreloadPath(): string | undefined {
   ];
   try {
     candidates.splice(1, 0, path.join(app.getAppPath(), 'dist', 'preload', 'tab-stealth.cjs'));
-  } catch {}
+  } catch { /* app metadata is unavailable this early; static candidates cover it */ }
   for (const candidate of candidates) {
     try {
       if (fs.existsSync(candidate)) return candidate;
-    } catch {}
+    } catch { /* candidate is not readable; try the next one */ }
   }
   return undefined;
 }
@@ -318,13 +317,13 @@ export class TabManager {
       if (!tab.view.webContents.isDestroyed()) {
         try {
           tab.view.setBackgroundColor(color);
-        } catch {}
+        } catch { /* tab can be destroyed between the guard and this call; color is cosmetic */ }
       }
     }
     if (this.spareView && !this.spareView.view.webContents.isDestroyed()) {
       try {
         this.spareView.view.setBackgroundColor(color);
-      } catch {}
+      } catch { /* spare view is torn down concurrently; color is cosmetic */ }
     }
   }
 
@@ -353,7 +352,7 @@ export class TabManager {
         });
         try {
           view.setBackgroundColor(this.backgroundColor);
-        } catch {}
+        } catch { /* view can already be detached during rapid teardown */ }
         view.webContents.setWebRTCIPHandlingPolicy(this.webrtcPolicy());
         this.spareView = { id, partition, ses, view };
       } catch {
@@ -473,7 +472,7 @@ export class TabManager {
       });
     try {
       view.setBackgroundColor(this.backgroundColor);
-    } catch {}
+    } catch { /* view can already be detached during rapid teardown */ }
 
     const rawZoom = options.zoomFactor ?? sourceTab?.state.zoomFactor;
     const zoomFactor =
@@ -525,12 +524,12 @@ export class TabManager {
     if (zoomFactor !== 1) {
       try {
         view.webContents.setZoomFactor(zoomFactor);
-      } catch {}
+      } catch { /* zoom is cosmetic; the tab falls back to the default zoom */ }
       view.webContents.once('dom-ready', () => {
         if (!view.webContents.isDestroyed()) {
           try {
             view.webContents.setZoomFactor(tab.state.zoomFactor ?? zoomFactor);
-          } catch {}
+          } catch { /* restored zoom is cosmetic; re-applied on the next attach */ }
         }
       });
     }
@@ -540,7 +539,7 @@ export class TabManager {
     const initialBounds = this.viewportBounds ?? { x: 0, y: 80, width: 1280, height: 800 };
     try {
       view.setBounds(initialBounds);
-    } catch {}
+    } catch { /* view may already be detached; attach() re-applies bounds */ }
 
     if (!options.background || !this.activeTabId) {
       this.activeTabId = id;
@@ -699,10 +698,10 @@ export class TabManager {
       if (!wc.isDestroyed()) {
         try {
           wc.stop();
-        } catch {}
+        } catch { /* teardown can land between the guard and stop() */ }
         try {
           wc.navigationHistory.clear();
-        } catch {}
+        } catch { /* history clearing is best-effort on a dying webContents */ }
       }
       tab.hasLoadError = false;
       tab.state.url = HOME_URL;
@@ -1096,7 +1095,7 @@ export class TabManager {
       try {
         tab.view.setVisible(false);
         this.detachView(tab.view);
-      } catch {}
+      } catch { /* cleanup must never mask the awaited result in finally */ }
       this.syncViewAttachment();
     }
   }
@@ -1331,7 +1330,7 @@ export class TabManager {
 
     try {
       tab.view.setVisible(false);
-    } catch {}
+    } catch { /* tab may be destroyed while hiding; visibility is cosmetic */ }
     this.detachView(tab.view);
 
     if (wasActive) {
@@ -1386,7 +1385,7 @@ export class TabManager {
     if (!detached.view.webContents.isDestroyed()) {
       try {
         detached.view.webContents.setZoomFactor(detached.state.zoomFactor ?? 1);
-      } catch {}
+      } catch { /* detached tab may be gone already; zoom is cosmetic */ }
     }
 
     if (activate || !this.activeTabId) {
@@ -1404,7 +1403,7 @@ export class TabManager {
   destroy(): void {
     try {
       this.win.removeListener('resize', this.onWindowResizeBound);
-    } catch {}
+    } catch { /* window may already be destroyed; its listeners went with it */ }
     if (this.spareWarmupTimer) {
       clearTimeout(this.spareWarmupTimer);
       this.spareWarmupTimer = null;
@@ -1418,7 +1417,7 @@ export class TabManager {
         if (!this.spareView.view.webContents.isDestroyed()) {
           this.spareView.view.webContents.close();
         }
-      } catch {}
+      } catch { /* spare webContents is destroyed concurrently during teardown */ }
       this.spareView = null;
     }
 
@@ -1434,11 +1433,11 @@ export class TabManager {
       tab.disposeListeners();
       try {
         tab.view.setVisible(false);
-      } catch {}
+      } catch { /* tab may already be destroyed during window teardown */ }
       this.detachView(tab.view);
       try {
         if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
-      } catch {}
+      } catch { /* webContents can die between the guard and close() */ }
     }
   }
 
@@ -1520,7 +1519,7 @@ export class TabManager {
         if (keepAttached.has(oldId) && oldTab) {
           try {
             oldTab.view.setVisible(false);
-          } catch {}
+          } catch { /* old tab may already be destroyed during reconciliation */ }
         } else {
           this.hideAndDetach(oldTab);
           this.attachedTabIds.delete(oldId);
@@ -1540,11 +1539,11 @@ export class TabManager {
       }
       try {
         tab.view.setVisible(true);
-      } catch {}
+      } catch { /* tab may be closed by a concurrent tab-close right after attach */ }
       if (bounds && !tab.view.webContents.isDestroyed()) {
         try {
           tab.view.setBounds(bounds);
-        } catch {}
+        } catch { /* bounds are best-effort; re-applied on the next attach */ }
       }
     }
   }
@@ -1553,7 +1552,7 @@ export class TabManager {
     if (!tab) return;
     try {
       tab.view.setVisible(false);
-    } catch {}
+    } catch { /* tab may already be destroyed while detaching */ }
     this.detachView(tab.view);
   }
 
@@ -1561,7 +1560,7 @@ export class TabManager {
     if (this.win.isDestroyed()) return;
     try {
       this.win.contentView.removeChildView(view);
-    } catch {}
+    } catch { /* window can be destroyed between the guard and this call */ }
   }
 
   private historyOf(tab: ManagedTab): NavigationHistory | null {
@@ -1576,7 +1575,7 @@ export class TabManager {
     try {
       tab.state.canGoBack = history.canGoBack();
       tab.state.canGoForward = history.canGoForward();
-    } catch {}
+    } catch { /* history unavailable on a destroyed webContents; state stays stale */ }
   }
 
   private async loadInTab(tab: ManagedTab, url: string): Promise<void> {
@@ -1809,7 +1808,7 @@ export class TabManager {
             callback({ cancel: true });
             return;
           }
-        } catch {}
+        } catch { /* malformed/custom-scheme URL; the IPv6-literal check does not apply */ }
       }
       callback({});
     });
@@ -2140,7 +2139,7 @@ export class TabManager {
         tab.appliedTimezone = '';
         try {
           wc.debugger.detach();
-        } catch {}
+        } catch { /* detach throws when no debugger is attached; nothing left to clean */ }
       }
     } catch {
       // Debugger/emulation can fail if DevTools attaches concurrently or the
@@ -2197,7 +2196,7 @@ export class TabManager {
       const downloadsDir = app.getPath('downloads');
       try {
         fs.mkdirSync(downloadsDir, { recursive: true });
-      } catch {}
+      } catch { /* directory normally exists; a real save failure is warned below */ }
 
       const safeFilename = sanitizeDownloadFilename(item.getFilename() || 'download');
       const finalTargetPath = allocateUniqueFilePath(downloadsDir, safeFilename, (p) =>
@@ -2229,7 +2228,7 @@ export class TabManager {
         try {
           paused = item.isPaused();
           canResume = item.canResume();
-        } catch {}
+        } catch { /* item can be destroyed after completion; defaults stay false */ }
         this.callbacks.onDownloadUpdate?.({
           id,
           filename: overrides?.filename ?? path.basename(finalTargetPath),
@@ -2273,7 +2272,7 @@ export class TabManager {
         try {
           paused = item.isPaused();
           canResume = item.canResume();
-        } catch {}
+        } catch { /* item can be destroyed mid-update; defaults stay false */ }
         const received = item.getReceivedBytes();
         if (paused) {
           currentSpeedBps = 0;
@@ -2331,7 +2330,7 @@ export class TabManager {
             if (resolvedFinal && fs.existsSync(resolvedFinal)) {
               finalBytes = fs.statSync(resolvedFinal).size;
             }
-          } catch {}
+          } catch { /* stat failure falls back to the received-byte count */ }
 
           emitItem('completed', {
             filename: path.basename(resolvedFinal),
@@ -2351,7 +2350,7 @@ export class TabManager {
             if (fs.existsSync(actualTempPath)) {
               fs.rmSync(actualTempPath, { force: true });
             }
-          } catch {}
+          } catch { /* temp-file cleanup is best-effort */ }
         }
         emitItem(dlState === 'cancelled' ? 'cancelled' : 'interrupted', {
           savePath: '',

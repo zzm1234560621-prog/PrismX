@@ -622,11 +622,6 @@ function splitShellTokens(input: string): string[] {
   return tokens;
 }
 
-/** Reads the first whitespace-delimited token, honouring single/double quotes. */
-function firstShellToken(input: string): string {
-  return splitShellTokens(input)[0] ?? '';
-}
-
 /**
  * Resolves the executable for a desktop entry command: absolute/relative paths
  * are taken as-is when they exist, bare names are looked up on `$PATH`.

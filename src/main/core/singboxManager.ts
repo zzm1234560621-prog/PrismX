@@ -1848,7 +1848,6 @@ export class SingboxManager {
     return new Promise<T>((resolve, reject) => {
       const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), 'utf8');
       let settled = false;
-      let timer: NodeJS.Timeout | undefined;
 
       const finish = (run: () => void): void => {
         if (settled) return;
@@ -1904,7 +1903,7 @@ export class SingboxManager {
       request.on('error', (error) => finish(() => reject(error)));
       request.on('timeout', () => request.destroy(new Error(`TUN 助手请求超时 (${pathname})`)));
 
-      timer = setTimeout(() => {
+      const timer = setTimeout(() => {
         request.destroy(new Error(`TUN 助手请求超时 (${pathname})`));
       }, timeoutMs + 500);
       timer.unref?.();

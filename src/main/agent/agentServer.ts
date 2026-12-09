@@ -338,7 +338,7 @@ export class AgentControlServer {
       this.lastError = errorMessage(err);
       try {
         server.close();
-      } catch {}
+      } catch { /* error path is already recorded; close failure changes nothing */ }
       this.server = null;
       const status = this.getStatus();
       this.onStatusChange?.(status);
@@ -357,7 +357,7 @@ export class AgentControlServer {
     try {
       srv.closeAllConnections?.();
       await new Promise<void>((resolve) => srv.close(() => resolve()));
-    } catch {}
+    } catch { /* shutdown is best-effort; sockets die with the process */ }
     this.onStatusChange?.(this.getStatus());
   }
 
@@ -415,9 +415,12 @@ export class AgentControlServer {
       if (process.platform !== 'win32') {
         try {
           fs.chmodSync(file, 0o600);
+        // TODO(lint): swallowed error needs review — a failed chmod leaves the
+        // API-token endpoint file readable by other local users on POSIX.
+        // eslint-disable-next-line no-empty -- suspected bug, see report
         } catch {}
       }
-    } catch {}
+    } catch { /* endpoint file is a convenience; the server runs without it */ }
   }
 
   private removeEndpointFile(): void {
@@ -425,7 +428,7 @@ export class AgentControlServer {
     if (!file) return;
     try {
       if (fs.existsSync(file)) fs.unlinkSync(file);
-    } catch {}
+    } catch { /* stale endpoint-file cleanup is best-effort */ }
   }
 
   private resolveTabIdOrThrow(rawTabId: string): string {

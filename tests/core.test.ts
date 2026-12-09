@@ -2069,7 +2069,7 @@ describe('CountryHealthMonitor (auto-refresh & failover)', () => {
     ];
 
     let reloadSignals = 0;
-    let simulateMy1Dead = true;
+    const simulateMy1Dead = true;
 
     const monitor = new CountryHealthMonitor({
       getNodes: () => nodes,

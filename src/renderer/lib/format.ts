@@ -17,7 +17,6 @@ export const PROTOCOL_LABELS: Record<ProxyProtocol, string> = {
 
 /** Palette of hues used to color-code nodes. Kept in one place so tabs, badges and lists agree. */
 const NODE_HUES = [212, 268, 188, 152, 30, 338, 174, 118, 288, 48, 250, 8, 200, 328];
-const DIRECT_HUE = 210;
 
 function hashString(value: string): number {
   let hash = 5381;

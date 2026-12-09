@@ -99,8 +99,6 @@ export function proxyHttpGet(
     }
 
     let settled = false;
-    let timer: NodeJS.Timeout | undefined;
-    let request: http.ClientRequest | undefined;
 
     const onAbort = () => {
       const err = new Error('测速已取消');
@@ -126,7 +124,7 @@ export function proxyHttpGet(
     }
 
     const startedAt = Date.now();
-    request = http.request(
+    const request = http.request(
       {
         host: '127.0.0.1',
         port: localPort,
@@ -170,7 +168,7 @@ export function proxyHttpGet(
       request?.destroy(new Error(`请求超时 (${timeoutMs}ms)`));
     });
 
-    timer = setTimeout(() => {
+    const timer = setTimeout(() => {
       request?.destroy(new Error(`请求超时 (${timeoutMs}ms)`));
     }, timeoutMs + 250);
     timer.unref?.();
@@ -314,8 +312,6 @@ function sampleHttpDownloadThroughProxy(
   const { maxBytes, deadline, signal } = options;
   return new Promise((resolve) => {
     let settled = false;
-    let timer: NodeJS.Timeout | undefined;
-    let request: http.ClientRequest | undefined;
     let receivedBytes = 0;
     let firstByteAt: number | null = null;
 
@@ -353,7 +349,7 @@ function sampleHttpDownloadThroughProxy(
     };
 
     const remainingMs = Math.max(250, deadline - Date.now());
-    request = http.request(
+    const request = http.request(
       {
         host: '127.0.0.1',
         port: localPort,
@@ -390,7 +386,7 @@ function sampleHttpDownloadThroughProxy(
       request?.destroy();
       finish();
     });
-    timer = setTimeout(() => {
+    const timer = setTimeout(() => {
       request?.destroy();
       finish();
     }, remainingMs + 100);

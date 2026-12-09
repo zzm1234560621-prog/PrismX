@@ -622,7 +622,7 @@ export function registerSystemIpc(ctx: MainCtx): void {
             } else {
               anySes.removeExtension?.(refreshed.chromeId);
             }
-          } catch {}
+          } catch { /* extension may not be loaded in this session; sessions re-sync below */ }
         }
       }
     }

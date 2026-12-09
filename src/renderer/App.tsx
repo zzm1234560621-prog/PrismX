@@ -7,7 +7,7 @@ import {
   groupNodesByCountry,
   resolveTargetNode,
 } from '../shared/countryGroups';
-import { extractDroppedLinkUrl, resolveDroppedTabTarget } from '../shared/linkDrop';
+import { resolveDroppedTabTarget } from '../shared/linkDrop';
 import { getSearchEngineDisplay } from '../shared/searchEngines';
 import type {
   AgentActionLogEntry,
@@ -875,7 +875,7 @@ export default function App() {
       dragMovedRef.current = true;
       try {
         drag.el.setPointerCapture(drag.pointerId);
-      } catch {}
+      } catch { /* pointer can be released before capture; drag keeps tracking */ }
     }
 
     const detaching =
@@ -941,7 +941,7 @@ export default function App() {
           if (drag.el.hasPointerCapture(drag.pointerId)) {
             drag.el.releasePointerCapture(drag.pointerId);
           }
-        } catch {}
+        } catch { /* browser may have released the capture already */ }
         if (drag.detaching) {
           void api.detachTabToNewWindow(drag.tabId, e.screenX, e.screenY);
         }

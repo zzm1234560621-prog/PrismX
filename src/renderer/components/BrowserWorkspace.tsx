@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import type { CountryGroup } from '../../shared/countryGroups';
 import {
@@ -35,7 +35,7 @@ import type {
 } from '../../shared/types';
 import { api, DIRECT_NODE_ID, HOME_URL } from '../lib/api';
 import { copyText } from '../lib/clipboard';
-import { assetDaysLeft, filterProxyAssets, isAssetExpiringSoon } from '../../shared/proxyAsset';
+import { isAssetExpiringSoon } from '../../shared/proxyAsset';
 import {
   errorMessage,
   formatBytes,
@@ -284,24 +284,9 @@ export default function BrowserWorkspace({
     | null
   >(null);
   const profilesCount = profiles.length;
-  // Declared before the memos below: the dependency arrays are evaluated first,
-  // so referencing a later `const` would hit the temporal dead zone at render time.
-  const [assetQuery, setAssetQuery] = useState('');
-  const [assetStatusFilter, setAssetStatusFilter] = useState<
-    'all' | 'active' | 'paused' | 'dead' | 'expired'
-  >('all');
-  const [selectedProfiles, setSelectedProfiles] = useState<Record<string, boolean>>({});
-  const filteredAssets = useMemo(
-    () => filterProxyAssets(proxyAssets, assetQuery, assetStatusFilter),
-    [proxyAssets, assetQuery, assetStatusFilter],
-  );
   const expiringAssetCount = useMemo(
     () => proxyAssets.filter((asset) => isAssetExpiringSoon(asset)).length,
     [proxyAssets],
-  );
-  const selectedProfileIds = useMemo(
-    () => Object.keys(selectedProfiles).filter((id) => selectedProfiles[id]),
-    [selectedProfiles],
   );
   const [profileDrafts, setProfileDrafts] = useState<Record<string, BrowserProfile>>({});
   const [assetText, setAssetText] = useState('');

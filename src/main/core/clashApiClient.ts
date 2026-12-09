@@ -352,6 +352,10 @@ function requestClashApi(
 
   return new Promise((resolve) => {
     let settled = false;
+    // `finish(null)` runs from the catch block below *before* the single timer
+    // assignment when http.request throws, so hoisting the timer to `const`
+    // would create a temporal-dead-zone ReferenceError on that path.
+    // eslint-disable-next-line prefer-const
     let timer: NodeJS.Timeout | undefined;
     let request: http.ClientRequest | undefined;
 
