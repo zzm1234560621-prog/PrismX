@@ -8,129 +8,67 @@ import path from 'node:path';
 import {
   app,
   BrowserWindow,
-  clipboard,
   dialog,
-  ipcMain,
   Menu,
   nativeImage,
-  net,
   safeStorage,
   screen,
   session,
-  shell,
   Tray,
 } from 'electron';
 
-import { parseAndMergeAppRules, serializeAppRules } from '../shared/appRulesCodec';
-import { parseBookmarksHtml, serializeBookmarksHtml } from '../shared/bookmarkHtml';
 import { extractCountryCode, resolveTargetNode } from '../shared/countryGroups';
 import { sanitizeChromeUserAgent } from '../shared/fingerprintProfile';
 import { matchShortcutInput, type ShortcutAction } from '../shared/shortcuts';
-import {
-  assetRuntimeNodeId,
-  buildExtractedAssetPatch,
-  canRotateAsset,
-  isAssetUsable,
-  makeAssetSessionId,
-  parseAssetImport,
-  selectAssetsDueForRotation,
-  shouldExpireAsset,
-  shouldRotateAfterFailures,
-} from '../shared/proxyAsset';
 import type {
   AgentActionLogEntry,
-  AgentPageSnapshot,
   AgentServerStatus,
   AiAgentSettings,
-  AiSkill,
-  AiTaskRecord,
-  AppRouteRule,
   AppStateSnapshot,
-  AppUpdateStatus,
-  AssetAuditAction,
-  AssetAuditEntry,
   BatchTestProgress,
-  BookmarkItem,
   BrowserProfile,
-  BrowserSettings,
   ConnectedAgentInfo,
   DownloadItem,
-  InstalledAppInfo,
   InstalledExtension,
   LogEntry,
-  McpServerInfo,
   PermissionRequestPayload,
-  ProfileCookieRecord,
-  ProfileCookieTransferResult,
-  ProxyAsset,
-  ProxyNode,
   SecretStorageInfo,
   SessionSnapshot,
   SessionTabRecord,
-  SkillRunResult,
-  SkillRunTargetResult,
-  Subscription,
-  SubscriptionRefreshNotice,
-  SystemProxyStatus,
-  TunSettings,
-  ViewportBounds,
 } from '../shared/types';
 import { AgentControlServer } from './agent/agentServer';
-import type { AgentHostAdapter, AgentTabInfo } from './agent/agentServer';
+import type { AgentTabInfo } from './agent/agentServer';
 import {
-  captureTabScreenshotBase64,
   extractPageSnapshot,
-  extractPageText,
-  formatSnapshotAsMarkdown,
   performClick,
   performEval,
-  performPress,
-  performScroll,
-  performSelect,
   performType,
-  performWait,
 } from './agent/pageBridge';
 import { ExtensionManager } from './browser/extensionManager';
 import { HOME_URL, TabManager } from './browser/tabManager';
 import type { DetachedTab } from './browser/tabManager';
-import { ClashApiClient } from './core/clashApiClient';
-import {
-  CountryHealthMonitor,
-  computeResolvedTunSignature,
-} from './core/countryHealthMonitor';
-import { lookupNodeExitIp, measureNodeDownloadSpeed, testProxyNode, testProxyNodes } from './core/nodeTester';
+import { CountryHealthMonitor } from './core/countryHealthMonitor';
 import { SingboxManager } from './core/singboxManager';
-import {
-  SubscriptionAutoRefresher,
-  computeSubscriptionNodeDiff,
-} from './core/subscriptionRefresher';
-import {
-  clearProxyEnvVars,
-  disableSystemProxy,
-  extractLoopbackProxyPorts,
-  getSystemProxyStatus,
-  restoreSystemProxy,
-} from './core/systemProxy';
+import { SubscriptionAutoRefresher } from './core/subscriptionRefresher';
+import { restoreSystemProxy } from './core/systemProxy';
 import { parseProxyInput } from './parsers/proxyParser';
 import { createDefaultAiSettings, StateStore } from './storage/store';
 import { collectKeepPartitions, planPartitionGc } from './storage/partitionGc';
-import { buildAssetNodes, isAssetNodeId, stripAssetNodes } from './core/assetNodes';
 import { buildAgentHostAdapter, buildHomeSnapshot, registerAgentIpc } from './ipc/agent';
 import type { MainCtx, WindowContext } from './ipc/context';
 import { applyAutoLaunchSetting, isLaunchedMinimized } from './system/autoLaunch';
-import { AppUpdater } from './system/appUpdater';
 import {
   createTrayIconRgba,
   decideCloseShortcutBehavior,
   shouldHideLastWindowToBackground,
   type WindowViewId,
 } from './system/backgroundMode';
-import { listRunningProcesses, scanInstalledApps } from './system/processScanner';
 import { describeSecretStorage } from './system/secretStorage';
 import { getInstalledApps, registerAppsIpc } from './ipc/apps';
 import { disposeAppUpdater, initAppUpdater, registerSystemIpc, startUpdateScheduler, syncAllSessionsExtensions } from './ipc/system';
-import { assertAssetConcurrency, clearStartupHealthTimer, expireAssets, findAssetByRuntimeId, getRuntimeNodes, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, registerRouterIpc, startAssetAutoRotation, startBrowserCoreSafely, startTunRouting, stopAssetAutoRotation, stopTunRouting, touchAsset } from './ipc/router';
+import { assertAssetConcurrency, clearStartupHealthTimer, expireAssets, findAssetByRuntimeId, getRuntimeNodes, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, registerRouterIpc, startAssetAutoRotation, startBrowserCoreSafely, startTunRouting, stopAssetAutoRotation, stopTunRouting } from './ipc/router';
 import { closeTabInContext, detachTabToStandaloneWindow, registerBrowserIpc } from './ipc/browser';
+import { createBrowserWindow, destroyTray, hasTray, initSystemTray, persistSessionSnapshot, pruneStalePartitions, refreshSystemTray, resolveRendererHtml, restoreOrCreateMainWindow, setupApplicationMenu } from './system/appShell';
 
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
@@ -195,7 +133,7 @@ if (!hasSingleInstanceLock) {
   app.quit();
 } else if (!isSmokeTest && !capturePreviewDir) {
   app.on('second-instance', () => {
-    restoreOrCreateMainWindow();
+    restoreOrCreateMainWindow(mainCtx);
   });
 }
 
@@ -259,7 +197,7 @@ function readBootAiSettings(): AiAgentSettings {
 }
 
 const bootAiSettings = !isSmokeTest && !capturePreviewDir ? readBootAiSettings() : createDefaultAiSettings();
-let cdpBootState = {
+const cdpBootState = {
   enabled: bootAiSettings.cdpEnabled,
   port: bootAiSettings.cdpPort,
   active: false,
@@ -440,7 +378,7 @@ function sendToAllWindows(channel: string, payload: unknown): void {
 function broadcastState(): void {
   sendToAllWindows('events:stateUpdated', buildSnapshot());
   if (appTray) {
-    refreshSystemTray();
+    refreshSystemTray(mainCtx);
   }
 }
 
@@ -542,18 +480,6 @@ function appendAppLog(level: LogEntry['level'], message: string): void {
   broadcastLog(entry);
 }
 
-function resolveRendererHtml(): string {
-  const candidates = [
-    path.join(app.getAppPath(), 'dist', 'renderer', 'index.html'),
-    path.resolve(__dirname, '..', 'renderer', 'index.html'),
-    path.join(process.cwd(), 'dist', 'renderer', 'index.html'),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return candidates[0];
-}
-
 // ---------------------------------------------------------------------------
 // Session restore, partitions & permissions (post-review feature work)
 // ---------------------------------------------------------------------------
@@ -572,87 +498,6 @@ function firstWindowContext(): WindowContext | undefined {
 // ---------------------------------------------------------------------------
 
 
-
-/** Snapshot of the primary window's tabs, used for restore-on-start / crash recovery. */
-function buildSessionSnapshot(ctx: WindowContext | undefined): SessionSnapshot | null {
-  if (!ctx || ctx.win.isDestroyed()) return null;
-  const state = ctx.tabManager.getTabsState();
-  const records: SessionTabRecord[] = [];
-  let activeIndex = 0;
-  for (const tab of state.tabs) {
-    if (tab.incognito || tab.url === HOME_URL) continue;
-    if (records.length >= 25) break;
-    if (tab.id === state.activeTabId) activeIndex = records.length;
-    records.push({
-      url: tab.url,
-      title: tab.title,
-      nodeId: tab.nodeId,
-      ...(tab.partition ? { partition: tab.partition } : {}),
-      ...(typeof tab.fingerprintProtection === 'boolean'
-        ? { fingerprintProtection: tab.fingerprintProtection }
-        : {}),
-      ...(typeof tab.zoomFactor === 'number' ? { zoomFactor: tab.zoomFactor } : {}),
-      ...(tab.profileId ? { profileId: tab.profileId } : {}),
-    });
-  }
-  if (records.length === 0) return null;
-  return { tabs: records, activeIndex, savedAt: Date.now() };
-}
-
-function persistSessionSnapshot(): void {
-  if (!store) return;
-  const snapshot = buildSessionSnapshot(firstWindowContext());
-  store.setSession(snapshot, 'debounced');
-}
-
-function scheduleSessionSnapshot(): void {
-  if (sessionPersistTimer) return;
-  sessionPersistTimer = setTimeout(() => {
-    sessionPersistTimer = null;
-    persistSessionSnapshot();
-  }, 1200);
-  sessionPersistTimer.unref?.();
-}
-
-/** Deletes Chromium partitions no longer referenced by session / history / environments. */
-async function pruneStalePartitions(): Promise<void> {
-  try {
-    const userDataDir = app.getPath('userData');
-    const partitionRoot = path.join(userDataDir, 'Partitions');
-    const session = store.getSession();
-    const keep = collectKeepPartitions({
-      history: store.getHistory(),
-      profiles: store.getProfiles(),
-      sessionPartitions: (session?.tabs ?? []).map((tab) => tab.partition),
-    });
-    const plan = planPartitionGc({ partitionRoot, keep });
-    if (plan.remove.length === 0) return;
-
-    // Deleting thousands of cache files blocks the main process, so yield to the
-    // event loop between batches instead of freezing the UI on startup.
-    let removed = 0;
-    for (let index = 0; index < plan.remove.length; index += 1) {
-      try {
-        fs.rmSync(path.join(partitionRoot, plan.remove[index]), { recursive: true, force: true });
-        removed += 1;
-      } catch {
-        // A partition may be locked by a just-closed tab; it is retried next boot.
-      }
-      if (index % 4 === 3) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      }
-    }
-    if (removed > 0) {
-      appendAppLog(
-        'info',
-        `已清理 ${removed} 个未使用的标签页分区，释放约 ${(plan.reclaimBytes / 1024 / 1024).toFixed(1)} MB 磁盘空间`
-      );
-      broadcastState();
-    }
-  } catch (err) {
-    appendAppLog('warn', `清理标签页分区失败: ${err instanceof Error ? err.message : String(err)}`);
-  }
-}
 
 function resolveProfileForTab(profileId: string | undefined): BrowserProfile | undefined {
   if (!profileId) return undefined;
@@ -907,630 +752,7 @@ async function runSmokeTest(): Promise<void> {
   }
 }
 
-function createTrayNativeImage(): Electron.NativeImage {
-  if (process.platform === 'darwin') {
-    const rgba = createTrayIconRgba(32, true);
-    const img = nativeImage.createFromBitmap(rgba, { width: 32, height: 32, scaleFactor: 2 });
-    img.setTemplateImage(true);
-    return img;
-  }
-  const icoPath = resolveAppIconPath();
-  if (icoPath) {
-    const img = nativeImage.createFromPath(icoPath);
-    if (!img.isEmpty()) return img;
-  }
-  return nativeImage.createFromBitmap(createTrayIconRgba(32, false), { width: 32, height: 32 });
-}
-
-function restoreOrCreateMainWindow(targetView?: WindowViewId): void {
-  const existing = [...windows.values()].find((ctx) => !ctx.win.isDestroyed());
-  if (existing) {
-    if (existing.win.isMinimized()) existing.win.restore();
-    existing.win.show();
-    existing.win.focus();
-    if (existing.tabManager.getTabsState().tabs.length === 0) {
-      void existing.tabManager.createTab({ url: 'about:home', nodeId: 'direct' }).then((tab) => {
-        ensureTargetExitIpInBackground(tab.nodeId);
-      });
-    }
-    if (targetView === 'routing') {
-      safeSend(existing.win, 'events:shortcutAction', 'open-routing');
-    } else if (targetView === 'settings') {
-      safeSend(existing.win, 'events:shortcutAction', 'open-settings');
-    }
-    return;
-  }
-  if (app.isReady() && store) {
-    void createBrowserWindow({ initialTab: { url: 'about:home', nodeId: 'direct' } }).then((ctx) => {
-      if (targetView === 'routing') {
-        safeSend(ctx.win, 'events:shortcutAction', 'open-routing');
-      }
-    });
-  }
-}
-
-async function toggleTunFromTray(): Promise<void> {
-  if (!singbox || !store) return;
-  try {
-    if (singbox.getStatus().tunRunning) {
-      await stopTunRouting(mainCtx);
-    } else {
-      await startTunRouting(mainCtx);
-    }
-  } catch (err) {
-    appendAppLog('error', `托盘切换 TUN 失败: ${err instanceof Error ? err.message : String(err)}`);
-    restoreOrCreateMainWindow('routing');
-  }
-}
-
-function refreshSystemTray(): void {
-  if (!appTray || isShuttingDown) return;
-  const tunRunning = Boolean(singbox?.getStatus().tunRunning);
-  const keepBg = store ? store.getBrowserSettings().keepRunningInBackground !== false : true;
-  appTray.setToolTip(tunRunning ? 'PrismX — 软件分流 (TUN) 后台运行中' : 'PrismX');
-
-  const menu = Menu.buildFromTemplate([
-    { label: `PrismX v${app.getVersion()}`, enabled: false },
-    {
-      label: tunRunning ? '● 软件分流 (TUN)：运行中' : '○ 软件分流 (TUN)：未启动',
-      enabled: false,
-    },
-    { type: 'separator' },
-    { label: '显示主窗口', click: () => restoreOrCreateMainWindow() },
-    { label: '打开软件分流', click: () => restoreOrCreateMainWindow('routing') },
-    {
-      label: tunRunning ? '停止软件分流 (TUN)' : '启动软件分流 (TUN)',
-      click: () => void toggleTunFromTray(),
-    },
-    { type: 'separator' },
-    {
-      label: '关闭窗口时保持后台运行',
-      type: 'checkbox',
-      checked: keepBg,
-      click: (item) => {
-        if (!store) return;
-        store.setBrowserSettings({ keepRunningInBackground: Boolean(item.checked) });
-        broadcastState();
-      },
-    },
-    { type: 'separator' },
-    {
-      label: '彻底退出 PrismX',
-      click: () => {
-        isForceQuitting = true;
-        app.quit();
-      },
-    },
-  ]);
-  appTray.setContextMenu(menu);
-}
-
-function initSystemTray(): void {
-  if (isSmokeTest || capturePreviewDir || appTray) return;
-  try {
-    appTray = new Tray(createTrayNativeImage());
-    if (process.platform !== 'darwin') {
-      appTray.on('click', () => restoreOrCreateMainWindow());
-      appTray.on('double-click', () => restoreOrCreateMainWindow());
-    }
-    refreshSystemTray();
-  } catch (err) {
-    appendAppLog('warn', `创建系统托盘图标失败: ${err instanceof Error ? err.message : String(err)}`);
-    appTray = null;
-  }
-}
-
-function resolveAppIconPath(): string | undefined {
-  const candidates = [
-    path.join(process.resourcesPath || '', 'prismx.ico'),
-    path.join(path.dirname(process.execPath), 'PrismX.ico'),
-    path.join(app.getAppPath(), 'docs', 'assets', 'prismx.ico'),
-    path.join(process.cwd(), 'docs', 'assets', 'prismx.ico'),
-  ];
-  return candidates.find((p) => p && fs.existsSync(p));
-}
-
 const lastShortcutByWindow = new Map<number, { action: ShortcutAction; at: number }>();
-
-function dispatchWindowShortcut(ctx: WindowContext | undefined, action: ShortcutAction): void {
-  if (!ctx || ctx.win.isDestroyed()) return;
-
-  const now = Date.now();
-  const prev = lastShortcutByWindow.get(ctx.id);
-  if (prev && prev.action === action && now - prev.at < 40) {
-    return;
-  }
-  lastShortcutByWindow.set(ctx.id, { action, at: now });
-
-  const state = ctx.tabManager.getTabsState();
-  const activeId = state.activeTabId;
-
-  switch (action) {
-    case 'new-tab':
-      void ctx.tabManager.createTab({});
-      safeSend(ctx.win, 'events:shortcutAction', 'show-browser-view');
-      return;
-    case 'reopen-closed-tab':
-      void ctx.tabManager.reopenLastClosedTab().then((tab) => {
-        if (tab) {
-          ensureTargetExitIpInBackground(tab.nodeId);
-          safeSend(ctx.win, 'events:shortcutAction', 'show-browser-view');
-        }
-      });
-      return;
-    case 'close-tab': {
-      const behavior = decideCloseShortcutBehavior({
-        action: 'close-tab',
-        activeView: ctx.activeView,
-        tabCount: state.tabs.length,
-      });
-      if (behavior === 'close-window') {
-        ctx.win.close();
-        return;
-      }
-      if (behavior === 'close-tab-and-window') {
-        if (activeId) ctx.tabManager.closeTab(activeId);
-        ctx.win.close();
-        return;
-      }
-      if (activeId) closeTabInContext(mainCtx, ctx, activeId);
-      return;
-    }
-    case 'close-window':
-      ctx.win.close();
-      return;
-    case 'new-window':
-      void createBrowserWindow({ initialTab: { url: 'about:home', nodeId: 'direct' } });
-      return;
-    case 'new-incognito-tab':
-      void ctx.tabManager.createTab({ incognito: true });
-      safeSend(ctx.win, 'events:shortcutAction', 'show-browser-view');
-      return;
-    case 'detach-tab':
-      if (activeId) void detachTabToStandaloneWindow(mainCtx, ctx, activeId);
-      return;
-    case 'reload':
-      if (activeId) void ctx.tabManager.reload(activeId, false);
-      return;
-    case 'hard-reload':
-      if (activeId) void ctx.tabManager.reload(activeId, true);
-      return;
-    case 'go-back':
-      if (activeId) ctx.tabManager.goBack(activeId);
-      return;
-    case 'go-forward':
-      if (activeId) ctx.tabManager.goForward(activeId);
-      return;
-    case 'next-tab':
-      ctx.tabManager.switchTabByOffset(1);
-      safeSend(ctx.win, 'events:shortcutAction', 'show-browser-view');
-      return;
-    case 'prev-tab':
-      ctx.tabManager.switchTabByOffset(-1);
-      safeSend(ctx.win, 'events:shortcutAction', 'show-browser-view');
-      return;
-    case 'select-tab-1':
-    case 'select-tab-2':
-    case 'select-tab-3':
-    case 'select-tab-4':
-    case 'select-tab-5':
-    case 'select-tab-6':
-    case 'select-tab-7':
-    case 'select-tab-8': {
-      const idx = Number(action.slice('select-tab-'.length));
-      ctx.tabManager.activateTabByIndex(idx);
-      safeSend(ctx.win, 'events:shortcutAction', 'show-browser-view');
-      return;
-    }
-    case 'select-last-tab':
-      ctx.tabManager.activateTabByIndex(9);
-      safeSend(ctx.win, 'events:shortcutAction', 'show-browser-view');
-      return;
-    case 'zoom-in':
-      ctx.tabManager.adjustActiveZoom('in');
-      return;
-    case 'zoom-out':
-      ctx.tabManager.adjustActiveZoom('out');
-      return;
-    case 'zoom-reset':
-      ctx.tabManager.adjustActiveZoom('reset');
-      return;
-    case 'toggle-fullscreen':
-      ctx.win.setFullScreen(!ctx.win.isFullScreen());
-      return;
-    case 'toggle-devtools': {
-      const active = activeId ? state.tabs.find((t) => t.id === activeId) : undefined;
-      if (active && active.url !== HOME_URL) {
-        ctx.tabManager.toggleDevTools(active.id);
-      } else {
-        ctx.win.webContents.toggleDevTools();
-      }
-      return;
-    }
-    case 'focus-address':
-    case 'find-in-page':
-      ctx.win.webContents.focus();
-      safeSend(ctx.win, 'events:shortcutAction', action);
-      return;
-    default:
-      safeSend(ctx.win, 'events:shortcutAction', action);
-  }
-}
-
-function setupApplicationMenu(): void {
-  if (process.platform !== 'darwin') {
-    Menu.setApplicationMenu(null);
-    return;
-  }
-
-  const dispatchActive = (action: ShortcutAction) => {
-    dispatchWindowShortcut(getPreferredWindowContext(), action);
-  };
-
-  const template: Electron.MenuItemConstructorOptions[] = [
-    {
-      label: app.name || 'PrismX',
-      submenu: [
-        { role: 'about' },
-        { type: 'separator' },
-        {
-          label: 'Settings...',
-          accelerator: 'Cmd+,',
-          click: () => dispatchActive('open-settings'),
-        },
-        { type: 'separator' },
-        { role: 'services' },
-        { type: 'separator' },
-        { role: 'hide' },
-        { role: 'hideOthers' },
-        { role: 'unhide' },
-        { type: 'separator' },
-        { role: 'quit' },
-      ],
-    },
-    {
-      label: 'File',
-      submenu: [
-        { label: 'New Tab', accelerator: 'Cmd+T', click: () => dispatchActive('new-tab') },
-        {
-          label: 'Reopen Closed Tab',
-          accelerator: 'Shift+Cmd+T',
-          click: () => dispatchActive('reopen-closed-tab'),
-        },
-        { label: 'New Window', accelerator: 'Cmd+N', click: () => dispatchActive('new-window') },
-        {
-          label: 'New Private Tab',
-          accelerator: 'Shift+Cmd+N',
-          click: () => dispatchActive('new-incognito-tab'),
-        },
-        { type: 'separator' },
-        { label: 'Close Tab', accelerator: 'Cmd+W', click: () => dispatchActive('close-tab') },
-        { label: 'Close Window', accelerator: 'Shift+Cmd+W', click: () => dispatchActive('close-window') },
-        { type: 'separator' },
-        { label: 'Print...', accelerator: 'Cmd+P', click: () => dispatchActive('print-page') },
-      ],
-    },
-    {
-      label: 'Edit',
-      submenu: [
-        { role: 'undo' },
-        { role: 'redo' },
-        { type: 'separator' },
-        { role: 'cut' },
-        { role: 'copy' },
-        { role: 'paste' },
-        { role: 'pasteAndMatchStyle' },
-        { role: 'delete' },
-        { role: 'selectAll' },
-      ],
-    },
-    {
-      label: 'View',
-      submenu: [
-        { label: 'Reload', accelerator: 'Cmd+R', click: () => dispatchActive('reload') },
-        {
-          label: 'Force Reload',
-          accelerator: 'Shift+Cmd+R',
-          click: () => dispatchActive('hard-reload'),
-        },
-        { type: 'separator' },
-        { label: 'Actual Size', accelerator: 'Cmd+0', click: () => dispatchActive('zoom-reset') },
-        { label: 'Zoom In', accelerator: 'Cmd+Plus', click: () => dispatchActive('zoom-in') },
-        { label: 'Zoom Out', accelerator: 'Cmd+-', click: () => dispatchActive('zoom-out') },
-        { type: 'separator' },
-        {
-          label: 'Toggle Full Screen',
-          accelerator: 'Ctrl+Cmd+F',
-          click: () => dispatchActive('toggle-fullscreen'),
-        },
-        {
-          label: 'Developer Tools',
-          accelerator: 'Alt+Cmd+I',
-          click: () => dispatchActive('toggle-devtools'),
-        },
-      ],
-    },
-    {
-      label: 'History',
-      submenu: [
-        { label: 'Back', accelerator: 'Cmd+[', click: () => dispatchActive('go-back') },
-        { label: 'Forward', accelerator: 'Cmd+]', click: () => dispatchActive('go-forward') },
-        { type: 'separator' },
-        { label: 'Show History', accelerator: 'Cmd+Y', click: () => dispatchActive('toggle-history') },
-      ],
-    },
-    {
-      label: 'Window',
-      submenu: [
-        { role: 'minimize' },
-        { role: 'zoom' },
-        { type: 'separator' },
-        { role: 'front' },
-      ],
-    },
-  ];
-
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
-}
-
-async function createBrowserWindow(options?: {
-  x?: number;
-  y?: number;
-  initialTab?: { url?: string; nodeId?: string; incognito?: boolean };
-  initialDetachedTab?: DetachedTab;
-  show?: boolean;
-  /** Reopen these tabs instead of starting with a blank new tab. */
-  restoreSession?: SessionSnapshot | null;
-}): Promise<WindowContext> {
-  const width = 1380;
-  const height = 860;
-  let winX: number | undefined;
-  let winY: number | undefined;
-
-  if (typeof options?.x === 'number' && typeof options?.y === 'number') {
-    const workArea = screen.getDisplayNearestPoint({
-      x: Math.round(options.x),
-      y: Math.round(options.y),
-    }).workArea;
-    winX = Math.max(workArea.x, Math.min(Math.round(options.x), workArea.x + workArea.width - 360));
-    winY = Math.max(workArea.y, Math.min(Math.round(options.y), workArea.y + workArea.height - 200));
-  }
-
-  const iconPath = resolveAppIconPath();
-  const win = new BrowserWindow({
-    width,
-    height,
-    ...(typeof winX === 'number' && typeof winY === 'number' ? { x: winX, y: winY } : {}),
-    ...(iconPath ? { icon: iconPath } : {}),
-    minWidth: 980,
-    minHeight: 620,
-    show: options?.show ?? true,
-    ...(process.platform === 'darwin'
-      ? {
-          titleBarStyle: 'hiddenInset' as const,
-          trafficLightPosition: { x: 14, y: 12 },
-        }
-      : {
-          frame: false,
-        }),
-    backgroundColor: '#e8eaed',
-    title: 'PrismX — 棱镜工作台',
-    autoHideMenuBar: true,
-    webPreferences: {
-      preload: path.resolve(__dirname, '..', 'preload', 'index.cjs'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: false,
-    },
-  });
-
-  win.on('maximize', () => {
-    safeSend(win, 'events:windowMaximized', true);
-  });
-  win.on('unmaximize', () => {
-    safeSend(win, 'events:windowMaximized', false);
-  });
-  win.on('enter-full-screen', () => {
-    tm.setWindowFullscreen(true);
-    safeSend(win, 'events:windowFullscreen', true);
-  });
-  win.on('leave-full-screen', () => {
-    tm.setWindowFullscreen(false);
-    safeSend(win, 'events:windowFullscreen', false);
-  });
-
-  let historyBroadcastTimer: NodeJS.Timeout | null = null;
-  const scheduleHistoryBroadcast = () => {
-    if (historyBroadcastTimer) clearTimeout(historyBroadcastTimer);
-    historyBroadcastTimer = setTimeout(() => {
-      historyBroadcastTimer = null;
-      broadcastState();
-    }, 600);
-    historyBroadcastTimer.unref?.();
-  };
-
-  const tm = new TabManager(win, () => getRuntimeNodes(mainCtx), {
-    enableSpareTab: !isSmokeTest,
-    getBrowserSettings: () => store.getBrowserSettings(),
-    onProxyFallbackWarning: (requestedTargetId) => {
-      appendAppLog(
-        'warn',
-        `代理节点不可用 (${requestedTargetId})，该标签页已临时回退直连，请注意检查出口 IP`
-      );
-    },
-    onShortcut: (action) => {
-      dispatchWindowShortcut(ctx, action);
-    },
-    onTabsChanged: (payload) => {
-      safeSend(win, 'events:tabsUpdated', payload);
-      scheduleSessionSnapshot();
-    },
-    onPermissionRequest: (handle) => {
-      pendingPermissionPrompts.set(handle.payload.id, handle);
-      safeSend(win, 'events:permissionRequest', handle.payload);
-      if (!win.isFocused()) {
-        appendAppLog('info', `网页请求权限：${handle.payload.origin} (${handle.payload.permission})`);
-      }
-    },
-    onSiteZoomChange: (origin, zoomFactor) => {
-      if (!store) return;
-      const current = store.getBrowserSettings();
-      store.setBrowserSettings({
-        siteZoom: { ...(current.siteZoom ?? {}), [origin]: zoomFactor },
-      });
-    },
-    onFullscreenChanged: (fullscreen) => {
-      safeSend(win, 'events:windowFullscreen', fullscreen);
-    },
-    onFindResult: (result) => {
-      safeSend(win, 'events:findResult', result);
-    },
-    onDownloadUpdate: (item) => {
-      const idx = downloadsList.findIndex((d) => d.id === item.id);
-      if (idx >= 0) {
-        downloadsList[idx] = item;
-      } else {
-        downloadsList = [item, ...downloadsList].slice(0, 100);
-      }
-      broadcastDownloads();
-    },
-    onHistoryVisit: ({ url, title, nodeId, partition, fingerprintProtection, zoomFactor }) => {
-      store.addHistoryEntry(
-        {
-          id: `hist_${crypto.randomBytes(5).toString('hex')}`,
-          url,
-          title,
-          nodeId,
-          visitedAt: Date.now(),
-          ...(partition && partition.startsWith('persist:') ? { partition } : {}),
-          ...(typeof fingerprintProtection === 'boolean' ? { fingerprintProtection } : {}),
-          ...(typeof zoomFactor === 'number' && Number.isFinite(zoomFactor) ? { zoomFactor } : {}),
-        },
-        false,
-      );
-      store.schedulePersist(2000);
-      scheduleHistoryBroadcast();
-    },
-    onHistoryTitleUpdate: ({ url, partition, title }) => {
-      if (store.updateHistoryTitle(url, partition, title)) {
-        store.schedulePersist(2000);
-        scheduleHistoryBroadcast();
-      }
-    },
-    onSessionCreated: async (ses) => {
-      if (!extensionManager) return;
-      const exts = store.getExtensions();
-      const changed = await extensionManager.syncSessionExtensions(ses, exts);
-      if (changed) {
-        store.setExtensions(exts, true);
-        broadcastState();
-      }
-    },
-  });
-
-  windowSeq += 1;
-  const ctx: WindowContext = { id: windowSeq, win, tabManager: tm, activeView: 'browser' };
-  const wcId = win.webContents.id;
-  windows.set(wcId, ctx);
-
-  win.webContents.on('before-input-event', (event, input) => {
-    const action = matchShortcutInput(input, process.platform);
-    if (!action) return;
-    event.preventDefault();
-    dispatchWindowShortcut(ctx, action);
-  });
-
-  win.on('close', (event) => {
-    const keepBg = store ? store.getBrowserSettings().keepRunningInBackground !== false : true;
-    const hideToTray = shouldHideLastWindowToBackground({
-      isForceQuitting,
-      isAutomatedRun: isSmokeTest || Boolean(capturePreviewDir),
-      openWindowCount: windows.size,
-      keepRunningInBackground: keepBg,
-      platform: process.platform,
-      hasTray: Boolean(appTray),
-    });
-    if (!hideToTray) return;
-
-    event.preventDefault();
-    if (process.platform === 'darwin' && win.isFullScreen()) {
-      win.once('leave-full-screen', () => {
-        if (!win.isDestroyed()) win.hide();
-      });
-      win.setFullScreen(false);
-    } else {
-      win.hide();
-    }
-    if (!hasLoggedBackgroundHide) {
-      hasLoggedBackgroundHide = true;
-      appendAppLog('info', '主窗口已隐藏到系统托盘 / 菜单栏继续后台运行（软件分流保持开启，可通过托盘或 Cmd+Q 彻底退出）');
-    }
-  });
-
-  win.on('closed', () => {
-    lastShortcutByWindow.delete(ctx.id);
-    tm.destroy();
-    windows.delete(wcId);
-  });
-
-  await win.loadFile(resolveRendererHtml());
-  if (win.isDestroyed()) return ctx;
-  if (options?.initialDetachedTab) {
-    tm.adoptTab(options.initialDetachedTab, true);
-    ensureTargetExitIpInBackground(options.initialDetachedTab.state.nodeId);
-  } else if (tm.getTabsState().tabs.length === 0 && (options?.restoreSession?.tabs.length ?? 0) > 0) {
-    // Restore the previous session (also covers crash recovery).
-    if (bootCoreTask) await bootCoreTask.catch(() => {});
-    const session = options!.restoreSession!;
-    const activeIndex = Math.min(Math.max(0, session.activeIndex), session.tabs.length - 1);
-    let activeId: string | null = null;
-    for (let index = 0; index < session.tabs.length; index += 1) {
-      const record = session.tabs[index];
-      const profile = resolveProfileForTab(record.profileId);
-      try {
-        const created = await tm.createTab({
-          url: record.url,
-          nodeId: record.nodeId,
-          ...(record.partition ? { partition: record.partition } : {}),
-          ...(typeof record.fingerprintProtection === 'boolean'
-            ? { fingerprintProtection: record.fingerprintProtection }
-            : {}),
-          ...(typeof record.zoomFactor === 'number' ? { zoomFactor: record.zoomFactor } : {}),
-          ...(profile?.fingerprint ? { fingerprint: profile.fingerprint } : {}),
-          ...(record.profileId ? { profileId: record.profileId } : {}),
-          background: index !== activeIndex,
-        });
-        if (record.profileId) {
-          store.setProfiles(
-            store.getProfiles().map((item) =>
-              item.id === record.profileId
-                ? { ...item, lastUsedAt: Date.now(), runCount: (item.runCount ?? 0) + 1 }
-                : item
-            ),
-            false
-          );
-        }
-        if (index === activeIndex) activeId = created.id;
-      } catch (err) {
-        appendAppLog(
-          'warn',
-          `恢复标签页失败 (${record.url}): ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    }
-    if (activeId) tm.activateTab(activeId);
-    if (session.tabs.length > 0) {
-      appendAppLog('info', `已恢复上次会话的 ${session.tabs.length} 个标签页`);
-      store.setProfiles(store.getProfiles(), true);
-    }
-  } else if (tm.getTabsState().tabs.length === 0) {
-    const initial = options?.initialTab ?? { url: 'about:home', nodeId: 'direct' };
-    const created = await tm.createTab(initial);
-    ensureTargetExitIpInBackground(created.nodeId);
-  }
-
-  return ctx;
-}
 
 async function initApp(): Promise<void> {
   const userDataDir = app.getPath('userData');
@@ -1623,8 +845,8 @@ async function initApp(): Promise<void> {
 
   initClashApiClient();
   registerIpcHandlers();
-  setupApplicationMenu();
-  initSystemTray();
+  setupApplicationMenu(mainCtx);
+  initSystemTray(mainCtx);
   if (!isSmokeTest && !capturePreviewDir && store.getBrowserSettings().autoLaunch) {
     const res = applyAutoLaunchSetting(app, {
       enabled: true,
@@ -1650,7 +872,7 @@ async function initApp(): Promise<void> {
     });
   }
 
-  const mainWindowCtx = await createBrowserWindow({
+  const mainWindowCtx = await createBrowserWindow(mainCtx, {
     show: !startMinimized,
     initialTab: { url: 'about:home', nodeId: 'direct' },
     restoreSession: restoredSession,
@@ -1662,7 +884,7 @@ async function initApp(): Promise<void> {
   // Reclaim orphaned per-tab Chromium partitions (each tab owns a persisted
   // profile directory, which otherwise grows without bound).
   setTimeout(() => {
-    void pruneStalePartitions();
+    void pruneStalePartitions(mainCtx);
   }, 4000).unref?.();
 
   if (bootCoreTask) {
@@ -1737,7 +959,7 @@ async function runPreviewCapture(outDir: string): Promise<void> {
     ]);
 
     registerIpcHandlers();
-    const ctx = await createBrowserWindow({
+    const ctx = await createBrowserWindow(mainCtx, {
       show: false,
       initialTab: { url: 'about:home', nodeId: 'country:US' },
     });
@@ -1836,7 +1058,7 @@ app
         app.userAgentFallback,
         process.versions.chrome,
       );
-    } catch {}
+    } catch { /* userAgentFallback is best-effort: a UA that still says Electron is a cosmetic leak, not a startup blocker */ }
     if (!isSmokeTest && !capturePreviewDir && !hasSingleInstanceLock) {
       return;
     }
@@ -1876,7 +1098,7 @@ app.on('before-quit', (event) => {
       if (appTray) {
         try {
           appTray.destroy();
-        } catch {}
+        } catch { /* tray may already be gone (macOS menu bar teardown); shutdown must continue regardless */ }
         appTray = null;
       }
       clearStartupHealthTimer();
@@ -1884,7 +1106,7 @@ app.on('before-quit', (event) => {
       healthMonitor?.stop();
       subAutoRefresher?.stop();
       stopAssetAutoRotation();
-      persistSessionSnapshot();
+      persistSessionSnapshot(mainCtx);
       store?.flush();
       for (const ctx of windows.values()) {
         ctx.tabManager.destroy();
@@ -1915,6 +1137,6 @@ app.on('window-all-closed', () => {
 
 app.on('activate', () => {
   if (!isSmokeTest && !capturePreviewDir) {
-    restoreOrCreateMainWindow();
+    restoreOrCreateMainWindow(mainCtx);
   }
 });

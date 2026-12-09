@@ -17,6 +17,10 @@ export default tseslint.config(
       'bin/**',
       'node_modules/**',
       '_tmptest/**',
+      // Generated Playwright output (transform cache, HTML report, traces).
+      '_e2etmp/**',
+      'playwright-report/**',
+      'test-results/**',
       // Throwaway Electron probe scripts created by a separate process under
       // tests/e2e/ — not product code. Real E2E specs (*.spec.ts) stay linted.
       'tests/e2e/_*.mjs',

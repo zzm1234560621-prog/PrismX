@@ -687,7 +687,7 @@ export function registerBrowserIpc(ctx: MainCtx): void {
               const ses = session.fromPartition(partition);
               if (opts.cache) await ses.clearCache().catch(() => {});
               if (opts.cookies) await ses.clearStorageData().catch(() => {});
-            } catch {}
+            } catch { /* partition dir already discarded by the tab close that preceded this clear; nothing left to wipe */ }
           }),
         );
       }
