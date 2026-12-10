@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { app, BrowserWindow, dialog, safeStorage, session } from 'electron';
+import { app, BrowserWindow, dialog, powerMonitor, safeStorage, session } from 'electron';
 
 import { extractCountryCode, resolveTargetNode } from '../shared/countryGroups';
 import { sanitizeChromeUserAgent } from '../shared/fingerprintProfile';
@@ -45,7 +45,7 @@ import { applyAutoLaunchSetting, isLaunchedMinimized } from './system/autoLaunch
 import { describeSecretStorage } from './system/secretStorage';
 import { getInstalledApps, registerAppsIpc } from './ipc/apps';
 import { disposeAppUpdater, initAppUpdater, registerSystemIpc, startUpdateScheduler, syncAllSessionsExtensions } from './ipc/system';
-import { assertAssetConcurrency, clearStartupHealthTimer, expireAssets, findAssetByRuntimeId, getRuntimeNodes, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, registerRouterIpc, startAssetAutoRotation, startBrowserCoreSafely, stopAssetAutoRotation } from './ipc/router';
+import { assertAssetConcurrency, clearStartupHealthTimer, flushCoreConnections, expireAssets, findAssetByRuntimeId, getRuntimeNodes, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, registerRouterIpc, startAssetAutoRotation, startBrowserCoreSafely, stopAssetAutoRotation } from './ipc/router';
 import { registerBrowserIpc } from './ipc/browser';
 import { createBrowserWindow, destroyTray, hasTray, initSystemTray, persistSessionSnapshot, pruneStalePartitions, refreshSystemTray, resolveRendererHtml, restoreOrCreateMainWindow, setupApplicationMenu } from './system/appShell';
 
@@ -834,6 +834,21 @@ async function initApp(): Promise<void> {
 
   initClashApiClient();
   registerIpcHandlers();
+
+  // Modern Standby freezes every socket and the app never hears about it. On
+  // resume those connections are already dead but only fail when their own
+  // timeout expires (the TUN log shows 5m43s), which is exactly what leaves
+  // WeChat and friends sitting at "current network unavailable" after opening
+  // the lid. Close them so the stacks see a clean close and reconnect at once.
+  if (!isSmokeTest && !capturePreviewDir) {
+    powerMonitor.on('resume', () => {
+      // Small delay: the interface is not necessarily usable the instant the
+      // power event fires, and a flush during that window just fails again.
+      setTimeout(() => {
+        void flushCoreConnections().catch(() => {});
+      }, 2500).unref?.();
+    });
+  }
   setupApplicationMenu(mainCtx);
   initSystemTray(mainCtx);
   if (!isSmokeTest && !capturePreviewDir && store.getBrowserSettings().autoLaunch) {

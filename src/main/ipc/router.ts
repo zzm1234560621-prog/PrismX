@@ -696,6 +696,29 @@ export function initClashApiClient(): void {
   clashApiClient = new ClashApiClient();
 }
 
+/**
+ * Drops every tracked connection in both cores.
+ *
+ * Modern Standby freezes sockets without telling the application: after a
+ * resume the OS keeps them half-open, the remote peer is long gone, and each
+ * one only fails when its own handshake timeout expires -- the TUN log shows
+ * connections dying at 5m43s after a wake. Apps that hold long-lived sessions
+ * (WeChat is the worst offender) then sit at "current network unavailable" even
+ * though the machine is perfectly online.
+ *
+ * Closing the tracked connections gives those stacks a clean close event, so
+ * they reconnect immediately instead of hanging for minutes.
+ */
+export async function flushCoreConnections(): Promise<void> {
+  const client = clashApiClient;
+  if (!client || !mainCtx) return;
+  const endpoints = mainCtx.singbox.getClashApiEndpoints();
+  await Promise.all([
+    client.closeConnection(endpoints.browser).catch(() => {}),
+    client.closeConnection(endpoints.tun).catch(() => {}),
+  ]);
+}
+
 export function clearStartupHealthTimer(): void {
   if (startupHealthTimer) {
     clearTimeout(startupHealthTimer);
