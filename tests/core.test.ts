@@ -1,4 +1,4 @@
-﻿/**
+/**
  * End-to-end core tests for multiroute-browser.
  *
  * Run with either:
@@ -1535,6 +1535,22 @@ describe('Country auto-fastest grouping', () => {
     const autoUs = tunCfg.outbounds.find((o) => o.tag === 'auto-US');
     assert.ok(autoUs && autoUs.type === 'urltest');
     assert.deepEqual(autoUs.outbounds, [`out-${parsed[3].id}`, `out-${parsed[2].id}`]);
+    // A dead member must be noticed within a minute, not three: with `3m` a tab
+    // whose selected Japan node died sat on it for minutes.
+    assert.equal(autoUs.interval, '1m');
+    // TUN keeps connections: dropping every connection on the machine on a group
+    // switch would interrupt apps that are retrying on their own.
+    assert.equal(autoUs.interrupt_exist_connections, false);
+
+    // The browser group is where a hung page is actually felt, so there the
+    // switch also drops the stale sockets Chrome would otherwise keep reusing.
+    const browserCfg = buildBrowserConfig(parsed, { enableCountryUrltest: true });
+    const autoUsBrowser = browserCfg.outbounds.find((o) => o.tag === 'auto-US');
+    assert.ok(autoUsBrowser && autoUsBrowser.type === 'urltest');
+    assert.equal(autoUsBrowser.interval, '1m');
+    assert.equal(autoUsBrowser.interrupt_exist_connections, true);
+    // JP has a single healthy node, so it must not get a kernel group at all.
+    assert.equal(browserCfg.outbounds.some((o) => o.tag === 'auto-JP'), false);
 
     if (SINGBOX_AVAILABLE) {
       const check = runSingboxCheck(tunCfg, 'tun-country');

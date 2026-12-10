@@ -718,10 +718,18 @@ export function buildBrowserConfig(
         tag: groupTag,
         outbounds: topNodes.map((n) => `out-${n.id}`),
         url: 'http://cp.cloudflare.com/generate_204',
-        interval: '3m',
+        // `1m` is the floor sing-box allows, and the difference is user-visible:
+        // at `3m` a tab whose country group lost its selected member sat on the
+        // dead node for up to three minutes before the group re-selected.
+        interval: '1m',
         tolerance: URLTEST_TOLERANCE_MS,
         idle_timeout: '30m',
-        interrupt_exist_connections: false,
+        // Browser-only: when the group has to re-select, the page's established
+        // sockets are still pinned to the dead member and simply hang (Chrome
+        // reuses them), which reads as "日本节点挂了但不会切". Dropping them makes
+        // the reload go through the new member instead of waiting for a TCP
+        // timeout. The tolerance above keeps healthy-node jitter from switching.
+        interrupt_exist_connections: true,
       });
       routeRules.push({
         inbound: [inboundTag],
@@ -861,7 +869,11 @@ export function buildTunConfig(
           tag,
           outbounds: groupNodes.map((n) => `out-${n.id}`),
           url: 'http://cp.cloudflare.com/generate_204',
-          interval: '3m',
+          // Matches the browser group: a dead member is noticed within a minute
+          // instead of three. TUN keeps `interrupt_exist_connections: false` --
+          // that switch would drop every connection on the machine, including
+          // ones an app is deliberately retrying itself.
+          interval: '1m',
           tolerance: URLTEST_TOLERANCE_MS,
           idle_timeout: '30m',
           interrupt_exist_connections: false,

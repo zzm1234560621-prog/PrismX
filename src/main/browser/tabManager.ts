@@ -221,6 +221,12 @@ export class TabManager {
   private readonly permissionBoundSessions = new WeakSet<Session>();
   /** Remembered permission decisions keyed by `<partition>|<origin>|<permission>`. */
   private readonly permissionGrants = new Map<string, boolean>();
+  /**
+   * Country-group tabs whose page failed and have an auto-retry pending/in
+   * flight, keyed by tab id. Bounded so a dead group cannot reload a page in a
+   * loop: at most two retries per minute.
+   */
+  private readonly countryRetries = new Map<string, { attempts: number; at: number }>();
   private permissionSeq = 0;
   private activeTabId: string | null = null;
   private splitTabId: string | null = null;
@@ -587,6 +593,7 @@ export class TabManager {
     }
 
     this.tabs.delete(tabId);
+    this.countryRetries.delete(tabId);
     this.attachedTabIds.delete(tabId);
     const lruIdx = this.tabLruOrder.indexOf(tabId);
     if (lruIdx >= 0) this.tabLruOrder.splice(lruIdx, 1);
@@ -1027,6 +1034,42 @@ export class TabManager {
     this.syncViewAttachment();
   }
 
+  /**
+   * A tab on a country group rides a kernel `urltest` member that the group
+   * re-selects by itself (within ~1 min once the member stops answering). Until
+   * that happens the page has already failed, so retry it quietly instead of
+   * leaving the user on the error page.
+   *
+   * Bounded on purpose: two attempts per minute at most, and each one only fires
+   * while the tab still shows the same failed URL on the same country target. A
+   * group with no healthy member therefore ends on the error page rather than
+   * reloading forever.
+   */
+  private scheduleCountryAutoRetry(tab: ManagedTab, targetUrl: string): void {
+    if (!targetUrl || isErrorPageUrl(targetUrl)) return;
+    const code = extractCountryCode(tab.state.nodeId);
+    if (!code) return;
+
+    const now = Date.now();
+    const state = this.countryRetries.get(tab.state.id) ?? { attempts: 0, at: 0 };
+    if (now - state.at > 60_000) state.attempts = 0;
+    if (state.attempts >= 2) return;
+    state.attempts += 1;
+    state.at = now;
+    this.countryRetries.set(tab.state.id, state);
+
+    const delayMs = state.attempts === 1 ? 5_000 : 20_000;
+    const timer = setTimeout(() => {
+      if (!this.isLive(tab) || !tab.hasLoadError) return;
+      if (tab.state.url !== targetUrl) return;
+      if (extractCountryCode(tab.state.nodeId) !== code) return;
+      const wc = tab.view.webContents;
+      if (wc.isDestroyed()) return;
+      void wc.loadURL(targetUrl).catch(() => {});
+    }, delayMs);
+    timer.unref?.();
+  }
+
   async refreshProxiesForNodes(): Promise<void> {
     const tabs = [...this.tabs.values()];
     await Promise.all(
@@ -1317,6 +1360,7 @@ export class TabManager {
 
     tab.disposeListeners();
     this.tabs.delete(tabId);
+    this.countryRetries.delete(tabId);
     this.attachedTabIds.delete(tabId);
     const lruIdx = this.tabLruOrder.indexOf(tabId);
     if (lruIdx >= 0) this.tabLruOrder.splice(lruIdx, 1);
@@ -2575,6 +2619,7 @@ export class TabManager {
         return;
       }
       tab.hasLoadError = false;
+      this.countryRetries.delete(tab.state.id);
       if (url) tab.state.url = url;
       tab.state.isLoading = false;
       this.applyStoredSiteZoom(tab);
@@ -2643,6 +2688,7 @@ export class TabManager {
         );
         void wc.loadURL(errPageUrl).catch(() => {});
       }
+      this.scheduleCountryAutoRetry(tab, targetUrl);
     };
 
     const onConsoleMessage = (
