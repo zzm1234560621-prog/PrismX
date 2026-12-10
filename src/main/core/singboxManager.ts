@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -85,6 +85,63 @@ type TunMode = 'none' | 'direct' | 'helper';
 interface TunHelperAuth {
   port: number;
   token: string;
+}
+
+/**
+ * Executables of other proxy clients whose loopback ports we must never adopt.
+ *
+ * `sing-box.exe` is deliberately absent: that is our own browser/TUN core, and
+ * there is always one running while a TUN session is up.
+ */
+const RIVAL_PROXY_CLIENT_EXES: readonly string[] = [
+  'v2rayn.exe',
+  'v2ray.exe',
+  'xray.exe',
+  'clash.exe',
+  'clash-meta.exe',
+  'clash-verge.exe',
+  'mihomo.exe',
+  'nekoray.exe',
+  'nekobox.exe',
+  'hysteria.exe',
+  'hysteria2.exe',
+  'winsw.exe', // v2rayN's WinTUN helper on some builds
+];
+
+/**
+ * Pure parser over `tasklist /fo csv /nh` output: returns the first rival proxy
+ * client present, or null.
+ *
+ * Exported for tests; the caller feeds it real tasklist output.
+ */
+export function detectRivalProxyClientFromTasklistCsv(csv: string): string | null {
+  const running = new Set<string>();
+  for (const line of csv.split(/\r?\n/)) {
+    const first = line.split('","')[0];
+    if (!first) continue;
+    const name = first.replace(/^"/, '').trim().toLowerCase();
+    if (name) running.add(name);
+  }
+  for (const exe of RIVAL_PROXY_CLIENT_EXES) {
+    if (running.has(exe)) return exe;
+  }
+  return null;
+}
+
+/** Runs `tasklist` once and reports a rival proxy client, if any. */
+function detectRivalProxyClient(): string | null {
+  try {
+    const csv = execFileSync('tasklist.exe', ['/fo', 'csv', '/nh'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000,
+    });
+    return detectRivalProxyClientFromTasklistCsv(csv);
+  } catch {
+    // No tasklist (or it timed out): fall through and keep the previous
+    // behaviour rather than refusing to start a TUN session.
+    return null;
+  }
 }
 
 function errorMessage(error: unknown): string {
@@ -1013,6 +1070,34 @@ export class SingboxManager {
     candidates: number[],
     alreadyAdopted: number[]
   ): Promise<number[]> {
+    // Never take a port that another proxy client owns or is about to take.
+    //
+    // Adoption used to ask a single question -- "is this port listening right
+    // now?" -- and grabbed it if not. A client that was merely starting, still
+    // reconnecting after a resume, or whose core had died but whose UI was alive
+    // therefore lost its own port to us for the rest of the session, and
+    // because the system proxy still pointed there, the whole machine went
+    // offline while every proxy app looked healthy.
+    //
+    // Re-checked on every (re)build of the TUN config, so if a rival client
+    // appears later, this returns [] and the next reload drops the adopted
+    // inbounds again.
+    if (process.platform === 'win32') {
+      const rival = detectRivalProxyClient();
+      if (rival) {
+        const hadAdopted = alreadyAdopted.length > 0;
+        if (hadAdopted || candidates.length > 0) {
+          this.appendLog(
+            'tun-core',
+            'warn',
+            `检测到 ${rival} 正在运行，本机已有代理客户端在占用回环端口，TUN 不再接管系统代理端口` +
+              (hadAdopted ? '（已释放先前接管的端口）' : '')
+          );
+        }
+        return [];
+      }
+    }
+
     const safeNodes = Array.isArray(nodes) ? nodes : [];
     const ownPorts = new Set<number>([
       ...safeNodes.map((n) => n.localPort),

@@ -78,7 +78,7 @@ import { applyAssetSession, assetIdFromRuntimeNodeId, assetRuntimeNodeId, buildE
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildAssetNodes, isAssetNodeId, materializeAssetNode, stripAssetNodes } from '../src/main/core/assetNodes.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { buildPosixShellLauncherScript, extractFailingOutboundFromSingboxError, parseMacScutilDirectDns } from '../src/main/core/singboxManager.ts';
+import { buildPosixShellLauncherScript, detectRivalProxyClientFromTasklistCsv, extractFailingOutboundFromSingboxError, parseMacScutilDirectDns } from '../src/main/core/singboxManager.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { collectProcessEnvProxies, extractLoopbackProxyPorts } from '../src/main/core/systemProxy.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -4774,8 +4774,41 @@ describe('Malformed Reality/WireGuard node quarantine & sing-box protection', ()
     }
   });
 
-  test('extractFailingOutboundFromSingboxError locates exact failing node from sing-box outbound/endpoint index', () => {
-    const sampleConfig = {
+  test('refuses to adopt loopback proxy ports while another proxy client is running', () => {
+    // Regression guard for the incident that took a whole morning: PrismX's
+    // "adopt dead loopback proxy ports" feature grabbed v2rayN's 10808 because
+    // it was not listening at that instant. v2rayN's core then failed to bind,
+    // the system proxy kept pointing at a port only we could serve, and every
+    // proxy-aware app on the machine lost the network.
+    const withV2rayN = [
+      '"System Idle Process","0","Services","0","8 K"',
+      '"v2rayN.exe","4544","Console","1","30,000 K"',
+      '"sing-box.exe","38600","Console","1","120,000 K"',
+    ].join('\r\n');
+    assert.equal(detectRivalProxyClientFromTasklistCsv(withV2rayN), 'v2rayn.exe');
+
+    // Our own core is always running during a TUN session and must not count.
+    assert.equal(
+      detectRivalProxyClientFromTasklistCsv('"sing-box.exe","1","Console","1","1 K"'),
+      null
+    );
+    // Unrelated processes must not block adoption either.
+    assert.equal(
+      detectRivalProxyClientFromTasklistCsv(
+        ['"chrome.exe","1","Console","1","1 K"', '"explorer.exe","2","Console","1","1 K"'].join(
+          '\r\n'
+        )
+      ),
+      null
+    );
+    // A Clash-family client counts too (the same failure mode, different product).
+    assert.equal(
+      detectRivalProxyClientFromTasklistCsv('"mihomo.exe","9","Console","1","1 K"'),
+      'mihomo.exe'
+    );
+  });
+
+  test('extractFailingOutboundFromSingboxError locates exact failing node from sing-box outbound/endpoint index', () => {    const sampleConfig = {
       log: { level: 'info' as const, timestamp: true },
       dns: { servers: [], final: 'local-dns' },
       inbounds: [],
