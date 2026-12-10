@@ -304,6 +304,14 @@ jobs:
           - **自动更新**：内置更新器按架构严格匹配安装包，请下载与你的机器架构一致的版本，否则更新会被跳过并提示无可用安装包。
 
           ### Highlights / 更新亮点
+          - **1.6.0 — 内核不再被无谓重启、指纹不再自曝、工程门槛补齐**:
+            - **TUN 不再每 5 分钟断网一次**: 健康巡检只看「解析出的出站标签」，组内换最快节点不再被当成路由变更；重载前还会比对配置指纹，字节相同就直接跳过。实测 25 分钟内内核重启次数从 3~5 次降到 **0**。
+            - **不再徒劳拨号 IPv6**: 家用路由器只下发 ULA、运营商不给公网 IPv6 的机器上，硬编码 IPv6 地址的应用（微信等）以前每分钟产生数十条 `unreachable network` 失败。现在只对 `direct` 目标的 IPv6 显式拒绝，走代理的 IPv6 完全不受影响。
+            - **休眠唤醒不再僵死 5 分钟**: 监听系统 `resume` 事件，等网卡恢复后向两个内核发 `DELETE /connections`，让应用立刻收到干净断开并重连，而不是等各自的 TCP 超时。
+            - **反检测不再自曝**: 全局替换 `Function.prototype.toString` 曾让普通标签页在 CreepJS 上报 **205 条谎言 / 197 个 API**；移除后为 **0**。终极伪装模式从 **289 → 67**，headless 评分 **33 → 0**。
+            - **原生优先**: UA / Client Hints / 平台 / CPU 核心数改走 CDP `Emulation.*` 覆写，不再用 JS getter 伪造；删掉了本来就返回正确值的 getter（webdriver、Do-Not-Track、vendor 等）以及有害的 `getBattery` 与 DOMRect 亚像素抖动。
+            - **不再抢占别人的代理端口**: 检测到 v2rayN / v2ray / xray / clash / mihomo / nekoray 在运行时，TUN 不接管任何回环代理端口，并在日志说明原因。
+            - **工程**: 主进程入口 5,219 行拆分为 6 个 IPC 域模块（余 1,040 行）；新增 ESLint 门禁、101 项单测、Playwright 端到端（真实应用 + CDP）与 CreepJS 指纹诚实度测量；补 MIT 许可证与 sing-box 的 GPL-3.0 合规声明。
           - **Windows In-App Update Actually Installs (v1.5.19)**:
             - **Detached PowerShell Never Ran**: the updater spawned \`powershell.exe\` with \`detached: true\`, which Windows turns into a detached console process that exits before executing the script — the \`.ps1\` stayed in \`%TEMP%\`, no \`install.log\` was written, and the app came back on the old version. It is now launched through \`cmd.exe\`, which survives the app quitting.
             - **Hardened Install Script**: retries \`robocopy\` while Electron's child processes release file handles, fails loudly on \`robocopy\` exit code ≥ 8 instead of logging success, aborts when PrismX did not actually exit, logs the version that landed in \`resources/app/package.json\`, and always restarts the app.
