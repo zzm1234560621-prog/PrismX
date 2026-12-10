@@ -669,6 +669,17 @@ export class SingboxManager {
   /** Serialized lifecycle queues (see `enqueue`). */
   private tunQueue: Promise<unknown> = Promise.resolve();
   private browserQueue: Promise<unknown> = Promise.resolve();
+  /**
+   * A `reloadTun` that is queued but has not started yet. Newer callers fold
+   * their arguments into it instead of queueing another restart.
+   */
+  private pendingTunReload: {
+    nodes: ProxyNode[];
+    rules: AppRouteRule[];
+    tunSettings: TunSettings;
+    options?: { adoptCandidatePorts?: number[]; force?: boolean };
+    promise: Promise<CoreStatus>;
+  } | null = null;
 
   constructor(options: SingboxManagerOptions = {}) {
     this.onLogCallback = options.onLog;
@@ -1068,8 +1079,23 @@ export class SingboxManager {
   private async resolveAdoptProxyPorts(
     nodes: ProxyNode[],
     candidates: number[],
-    alreadyAdopted: number[]
+    alreadyAdopted: number[],
+    adoptEnabled: boolean
   ): Promise<number[]> {
+    // Master switch: "接管本机其它代理客户端的回环端口" can be turned off
+    // entirely. Nothing is adopted and anything adopted earlier is released by
+    // the next config write (the inbounds simply disappear from the config).
+    if (!adoptEnabled) {
+      if (alreadyAdopted.length > 0) {
+        this.appendLog(
+          'tun-core',
+          'info',
+          '已关闭「自动接管本机代理端口」，TUN 不再占用其它代理客户端 (如 Antigravity) 的本地端口'
+        );
+      }
+      return [];
+    }
+
     // Never take a port that another proxy client owns or is about to take.
     //
     // Adoption used to ask a single question -- "is this port listening right
@@ -1144,15 +1170,53 @@ export class SingboxManager {
     return this.enqueue('tun', () => this.stopTunUnlocked());
   }
 
+  /**
+   * Applies a new TUN config, coalescing reloads.
+   *
+   * A single boot used to fire several reloads in a row (health check, restored
+   * switch state, subscription refresh, node switch), and the serialized queue
+   * turned each one into a full core restart -- ~5s of dead tunnel apiece, and a
+   * real log shows six restarts inside five minutes. Requests that arrive while
+   * a reload is still queued now update that reload's arguments instead: the
+   * newest state is what gets applied, once.
+   *
+   * The queue only coalesces what has not started. A reload that is already
+   * running cannot be interrupted, so a later call still queues one trailing
+   * pass -- which `reloadTunUnlocked` skips outright when the fingerprint is
+   * unchanged.
+   */
   async reloadTun(
     nodes: ProxyNode[],
     rules: AppRouteRule[],
     tunSettings: TunSettings,
     options?: { adoptCandidatePorts?: number[]; force?: boolean }
   ): Promise<CoreStatus> {
-    return this.enqueue('tun', () =>
-      this.reloadTunUnlocked(nodes, rules, tunSettings, options)
-    );
+    const pending = this.pendingTunReload;
+    if (pending) {
+      pending.nodes = nodes;
+      pending.rules = rules;
+      pending.tunSettings = tunSettings;
+      pending.options = options;
+      return pending.promise;
+    }
+
+    const slot = {
+      nodes,
+      rules,
+      tunSettings,
+      options,
+      promise: Promise.resolve() as unknown as Promise<CoreStatus>,
+    };
+    slot.promise = this.enqueue('tun', () => {
+      // Anything that arrives from here on is a trailing reload, not part of
+      // this one.
+      if (this.pendingTunReload === slot) this.pendingTunReload = null;
+      return this.reloadTunUnlocked(slot.nodes, slot.rules, slot.tunSettings, slot.options);
+    }).finally(() => {
+      if (this.pendingTunReload === slot) this.pendingTunReload = null;
+    });
+    this.pendingTunReload = slot;
+    return slot.promise;
   }
 
   private async startTunUnlocked(
@@ -1173,7 +1237,8 @@ export class SingboxManager {
     const adoptPorts = await this.resolveAdoptProxyPorts(
       nodes,
       options?.adoptCandidatePorts ?? [],
-      []
+      [],
+      tunSettings.adoptProxyPorts !== false
     );
     this.adoptedProxyPorts = adoptPorts;
     this.status.adoptedProxyPorts = [...adoptPorts];
@@ -1257,7 +1322,8 @@ export class SingboxManager {
         : await this.resolveAdoptProxyPorts(
             nodes,
             options?.adoptCandidatePorts ?? [],
-            this.adoptedProxyPorts
+            this.adoptedProxyPorts,
+            tunSettings.adoptProxyPorts !== false
           );
     if (this.tunMode !== 'none') {
       this.adoptedProxyPorts = adoptPorts;
@@ -1303,7 +1369,7 @@ export class SingboxManager {
     if (this.tunMode === 'helper') {
       const auth = this.helperAuth;
       if (!auth) throw new Error('TUN 助手连接信息丢失，请重新启动 TUN');
-      await this.requestTunHelper<{ ok?: boolean }>(auth, 'POST', '/reload', {});
+      await this.reloadHelperWithRetry(auth);
       await this.flushSystemDnsCache();
       this.appendLog('tun-core', 'info', 'TUN 配置已热重载');
       this.emitStatus();
@@ -1970,6 +2036,36 @@ export class SingboxManager {
         return; // connection refused -> helper is gone
       }
       await delay(200);
+    }
+  }
+
+  /**
+   * `POST /reload` with a bounded retry for the one refusal the helper marks as
+   * retryable: the previous core had not exited yet, so the helper refused to
+   * start a second one on top of it. That refusal is correct -- two sing-box
+   * processes would share PrismXTUN -- but the tunnel stays down until the
+   * reload lands, so back off briefly instead of surfacing a dead end.
+   *
+   * The request timeout is deliberately generous: the helper may legitimately
+   * spend ~8s waiting for the old core before it aborts.
+   */
+  private async reloadHelperWithRetry(auth: TunHelperAuth): Promise<void> {
+    const attempts = 3;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await this.requestTunHelper<{ ok?: boolean }>(auth, 'POST', '/reload', {}, 25_000);
+        return;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (!message.includes('"retryable":true') || attempt >= attempts) throw err;
+        const backoffMs = 600 * attempt;
+        this.appendLog(
+          'tun-core',
+          'warn',
+          `旧内核尚未退出，${backoffMs}ms 后重试热重载（第 ${attempt + 1}/${attempts} 次）`
+        );
+        await new Promise<void>((resolve) => setTimeout(resolve, backoffMs));
+      }
     }
   }
 

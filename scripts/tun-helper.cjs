@@ -43,8 +43,27 @@ const { execFile, execFileSync, spawn } = require('node:child_process');
 
 const USAGE = 'usage: node tun-helper.cjs <bootstrap.json>';
 const WATCHDOG_INTERVAL_MS = 2000;
-const KILL_ESCALATION_MS = 1500;
-const KILL_HARD_TIMEOUT_MS = 4000;
+
+/**
+ * How often the OS is asked whether the old sing-box pid still exists.
+ *
+ * The `exit` event is not a reliable "the TUN adapter is free" signal on
+ * Windows: it can lag several seconds behind the process actually dying, and
+ * the old code waited out the whole hard timeout for it. Field log from a real
+ * launch shows the overlap it caused -- the replacement was spawned 0.6s
+ * *before* the previous core reported exit, i.e. two cores owned PrismXTUN and
+ * fought over its routes for that window.
+ */
+const LIVENESS_POLL_MS = 100;
+/** Polite `kill()` -> `taskkill /T /F`. */
+const KILL_ESCALATION_MS = 1200;
+/** Second escalation: the first taskkill can race a process that is already dying. */
+const KILL_SECOND_ESCALATION_MS = 2600;
+/**
+ * Give up waiting for the old core. Raised from 4s on purpose: waiting a bit
+ * longer is always cheaper than starting a second core on top of a live one.
+ */
+const KILL_HARD_TIMEOUT_MS = 8000;
 
 /* -------------------------------------------------------------------------- */
 /* bootstrap                                                                  */
@@ -215,7 +234,10 @@ function singboxPid() {
 }
 
 function isRunning() {
-  return Boolean(child && !child.proc.killed && !child.exitedNow);
+  // `proc.killed` only records that a signal was *sent*, not that the process
+  // died -- a reload that aborts on a surviving core would otherwise report the
+  // tunnel as down while it is still up.
+  return Boolean(child && !child.exitedNow);
 }
 
 function writeStatusFile() {
@@ -285,11 +307,31 @@ function forceKillTree(pid) {
 }
 
 /**
+ * True while the OS still knows this pid.
+ *
+ * `process.kill(pid, 0)` is the cheapest liveness probe Node has: it throws
+ * ESRCH once the process is gone. EPERM means the process exists but belongs to
+ * someone else -- treat that as alive so a reload never starts on top of it.
+ */
+function isProcessAlive(pid) {
+  if (typeof pid !== 'number' || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === 'EPERM';
+  }
+}
+
+/**
  * Stops a spawned sing-box process: polite kill() first, then taskkill /T /F on
  * Windows (SIGKILL / process group SIGKILL on POSIX) if it is still around
- * after KILL_ESCALATION_MS. Always resolves once the
- * child has exited (or the hard timeout expired) so callers can wait for the
- * TUN adapter to be released before starting a new instance.
+ * after KILL_ESCALATION_MS.
+ *
+ * Resolves `true` once the process is really gone and `false` when it is
+ * provably still alive at KILL_HARD_TIMEOUT_MS -- callers must not spawn a
+ * replacement on `false`, because two sing-box processes would share the same
+ * TUN adapter.
  */
 function stopRecord(record) {
   return new Promise((resolve) => {
@@ -303,40 +345,67 @@ function stopRecord(record) {
     }
 
     const proc = record.proc;
+    const pid = proc.pid;
     let settled = false;
     let escalationTimer = null;
+    let secondTimer = null;
     let hardTimer = null;
+    let livenessTimer = null;
 
     const settle = (ok) => {
       if (settled) return;
       settled = true;
       if (escalationTimer) clearTimeout(escalationTimer);
+      if (secondTimer) clearTimeout(secondTimer);
       if (hardTimer) clearTimeout(hardTimer);
+      if (livenessTimer) clearInterval(livenessTimer);
       resolve(ok);
     };
 
     record.exited.then(() => settle(true));
 
+    // Poll the OS instead of trusting the `exit` event: a TerminateProcess'd
+    // child on Windows reports exit only after its pipes are drained, which is
+    // exactly the multi-second lag that used to overlap two cores.
+    livenessTimer = setInterval(() => {
+      if (record.exitedNow) {
+        record.exitedNow = true;
+        settle(true);
+        return;
+      }
+      if (!isProcessAlive(pid)) {
+        record.exitedNow = true;
+        settle(true);
+      }
+    }, LIVENESS_POLL_MS);
+
     escalationTimer = setTimeout(() => {
       escalationTimer = null;
       if (record.exitedNow) return;
-      logLine(`[helper] sing-box pid ${proc.pid} ignored kill(), forcing`);
-      forceKillTree(proc.pid);
+      logLine(`[helper] sing-box pid ${pid} ignored kill(), forcing`);
+      forceKillTree(pid);
     }, KILL_ESCALATION_MS);
 
+    secondTimer = setTimeout(() => {
+      secondTimer = null;
+      if (record.exitedNow || !isProcessAlive(pid)) return;
+      logLine(`[helper] sing-box pid ${pid} survived taskkill, retrying`);
+      forceKillTree(pid);
+    }, KILL_SECOND_ESCALATION_MS);
+
     hardTimer = setTimeout(() => {
-      logLine(`[helper] sing-box pid ${proc.pid} still has not exited, giving up waiting`);
-      settle(true);
+      logLine(`[helper] sing-box pid ${pid} still has not exited, giving up waiting`);
+      settle(false);
     }, KILL_HARD_TIMEOUT_MS);
 
     try {
       if (!proc.kill()) {
-        logLine(`[helper] kill() reported false for pid ${proc.pid}`);
-        forceKillTree(proc.pid);
+        logLine(`[helper] kill() reported false for pid ${pid}`);
+        forceKillTree(pid);
       }
     } catch (err) {
-      logLine(`[helper] kill() failed for pid ${proc.pid}: ${err.message}`);
-      forceKillTree(proc.pid);
+      logLine(`[helper] kill() failed for pid ${pid}: ${err.message}`);
+      forceKillTree(pid);
     }
   });
 }
@@ -429,14 +498,24 @@ function schedulePostStartDnsFlush() {
 }
 
 /**
- * Windows ignores socket interface binding (`IP_UNICAST_IF`) whenever IPv4/IPv6
- * forwarding is enabled on the egress adapter (e.g. Mobile Hotspot / ICS /
- * hypervisor virtual routers), routing sing-box's own outbound dials back into
- * PrismXTUN. Temporarily disable forwarding in the memory-only `active` store
- * while TUN owns the default route, then restore it on stop.
+ * Cached result of the forwarding probe.
+ *
+ * The probe shells out to PowerShell, and a cold `powershell.exe` under
+ * Defender easily costs more than the budget -- the field log shows
+ * `spawnSync powershell.exe ETIMEDOUT` on every single reload, i.e. 5s of dead
+ * air added to each restart. The set of egress adapters with forwarding on
+ * barely changes between reloads, so the discovery is cached and only the
+ * (fast, idempotent) `netsh` disable is re-applied per reload.
  */
-function suspendWindowsForwarding() {
-  if (process.platform !== 'win32') return;
+const FORWARDING_PROBE_TIMEOUT_MS = 1500;
+const FORWARDING_PROBE_CACHE_MS = 30_000;
+let forwardingProbeCache = { at: 0, interfaces: [] };
+
+function queryForwardingInterfaces() {
+  if (Date.now() - forwardingProbeCache.at < FORWARDING_PROBE_CACHE_MS) {
+    return forwardingProbeCache.interfaces;
+  }
+
   const psScript = [
     "$idxs = Get-NetRoute -DestinationPrefix '0.0.0.0/0','::/0' -ErrorAction SilentlyContinue |",
     "  Where-Object { $_.InterfaceAlias -ne 'PrismXTUN' } |",
@@ -457,28 +536,52 @@ function suspendWindowsForwarding() {
     raw = execFileSync(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
-      { timeout: 5000, windowsHide: true, encoding: 'utf8' }
+      { timeout: FORWARDING_PROBE_TIMEOUT_MS, windowsHide: true, encoding: 'utf8' }
     ).trim();
   } catch (err) {
+    // Do not cache a failed probe: the adapters may well need suspending once
+    // PowerShell is responsive again.
     logLine(`[helper] failed to query interface forwarding state: ${err.message}`);
-    return;
+    return forwardingProbeCache.interfaces;
   }
 
-  if (!raw || raw === '[]') return;
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return;
+  const interfaces = [];
+  if (raw && raw !== '[]') {
+    try {
+      const parsed = JSON.parse(raw);
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const index = Number(item.index);
+        const family = item.family === 'IPv6' ? 'ipv6' : item.family === 'IPv4' ? 'ipv4' : null;
+        if (!Number.isInteger(index) || index <= 0 || !family) continue;
+        interfaces.push({
+          index,
+          alias: typeof item.alias === 'string' && item.alias ? item.alias : `#${index}`,
+          family,
+        });
+      }
+    } catch {
+      return forwardingProbeCache.interfaces;
+    }
   }
-  const items = Array.isArray(parsed) ? parsed : [parsed];
-  for (const item of items) {
-    if (!item || typeof item !== 'object') continue;
-    const index = Number(item.index);
-    const alias = typeof item.alias === 'string' && item.alias ? item.alias : `#${index}`;
-    const family = item.family === 'IPv6' ? 'ipv6' : item.family === 'IPv4' ? 'ipv4' : null;
-    if (!Number.isInteger(index) || index <= 0 || !family) continue;
 
+  forwardingProbeCache = { at: Date.now(), interfaces };
+  return interfaces;
+}
+
+/**
+ * Windows ignores socket interface binding (`IP_UNICAST_IF`) whenever IPv4/IPv6
+ * forwarding is enabled on the egress adapter (e.g. Mobile Hotspot / ICS /
+ * hypervisor virtual routers), routing sing-box's own outbound dials back into
+ * PrismXTUN. Temporarily disable forwarding in the memory-only `active` store
+ * while TUN owns the default route, then restore it on stop.
+ */
+function suspendWindowsForwarding() {
+  if (process.platform !== 'win32') return;
+
+  for (const item of queryForwardingInterfaces()) {
+    const { index, alias, family } = item;
     try {
       execFileSync(
         'netsh.exe',
@@ -516,6 +619,9 @@ function restoreWindowsForwarding() {
       );
     }
   }
+  // The forwarding state just changed underneath the probe: force the next
+  // `suspendWindowsForwarding` to look again instead of trusting a stale cache.
+  forwardingProbeCache = { at: 0, interfaces: [] };
 }
 
 function macNetworksetupBin() {
@@ -857,7 +963,29 @@ function sendJson(res, statusCode, payload, done) {
   }
 }
 
+/**
+ * Answers one pending `/reload` that arrived while a reload was already
+ * running, so a burst of requests (boot, health check, node switch,
+ * subscription refresh) collapses into a single trailing restart instead of a
+ * 409 the caller retries.
+ */
+let trailingReloadRes = null;
+
 async function handleReload(res) {
+  if (reloading) {
+    // Only one trailing reload is kept: the newest config is already on disk,
+    // so the older queued request has nothing left to contribute.
+    if (trailingReloadRes) {
+      sendJson(trailingReloadRes, 200, {
+        ok: true,
+        coalesced: true,
+        singboxPid: singboxPid(),
+      });
+    }
+    trailingReloadRes = res;
+    return;
+  }
+
   reloading = true;
   logLine('[helper] reload requested');
   clearPostStartDnsFlush();
@@ -867,7 +995,18 @@ async function handleReload(res) {
     // child record once it fires.
     child = null;
     if (previous) {
-      await stopRecord(previous);
+      const stopped = await stopRecord(previous);
+      if (!stopped) {
+        // Never spawn on top of a live core. Two sing-box processes would both
+        // own PrismXTUN and keep overwriting each other's routes, which looks
+        // exactly like a flapping tunnel. Report it so the app can retry
+        // instead of silently ending up in that state.
+        child = previous;
+        lastError = `old sing-box pid ${previous.proc.pid} did not exit; reload aborted`;
+        logLine(`[helper] ${lastError}`);
+        sendJson(res, 503, { ok: false, error: lastError, retryable: true });
+        return;
+      }
     }
 
     suspendWindowsForwarding();
@@ -886,11 +1025,25 @@ async function handleReload(res) {
   } finally {
     reloading = false;
   }
+
+  const trailing = trailingReloadRes;
+  trailingReloadRes = null;
+  if (trailing) {
+    logLine('[helper] running the coalesced reload');
+    void handleReload(trailing);
+  }
 }
 
 function handleStop(res) {
   stopping = true;
   logLine('[helper] stop requested');
+
+  // A reload queued behind the running one will never execute now; answer it so
+  // the app does not sit on a half-open HTTP request.
+  if (trailingReloadRes) {
+    sendJson(trailingReloadRes, 503, { ok: false, error: 'shutting down' });
+    trailingReloadRes = null;
+  }
 
   const record = child;
   child = null;
@@ -946,10 +1099,8 @@ server = http.createServer((req, res) => {
       sendJson(res, 503, { ok: false, error: 'shutting down' });
       return;
     }
-    if (reloading) {
-      sendJson(res, 409, { ok: false, error: 'reload already in progress' });
-      return;
-    }
+    // A reload that is already running is not an error: handleReload keeps one
+    // trailing request and answers this one from it.
     void handleReload(res);
     return;
   }

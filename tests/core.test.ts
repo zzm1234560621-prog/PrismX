@@ -1,4 +1,4 @@
-/**
+﻿/**
  * End-to-end core tests for multiroute-browser.
  *
  * Run with either:
@@ -78,11 +78,15 @@ import { applyAssetSession, assetIdFromRuntimeNodeId, assetRuntimeNodeId, buildE
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildAssetNodes, isAssetNodeId, materializeAssetNode, stripAssetNodes } from '../src/main/core/assetNodes.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { buildPosixShellLauncherScript, detectRivalProxyClientFromTasklistCsv, extractFailingOutboundFromSingboxError, parseMacScutilDirectDns } from '../src/main/core/singboxManager.ts';
+import { SingboxManager, buildPosixShellLauncherScript, detectRivalProxyClientFromTasklistCsv, extractFailingOutboundFromSingboxError, parseMacScutilDirectDns } from '../src/main/core/singboxManager.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { collectProcessEnvProxies, extractLoopbackProxyPorts } from '../src/main/core/systemProxy.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import type { AppRouteRule, ProxyNode, ProxyProtocol, TunSettings } from '../src/shared/types.ts';
+import { isProbeableGateway, isTunSubnetAddress, isVirtualInterfaceName, parseLinuxDefaultGateways, parseMacDefaultGateway, parseWindowsDefaultGateways, selectProbeGateways } from '../src/main/system/netProbe.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { decideTunRestoreOnLaunch } from '../src/shared/tunRestore.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import type { AppRouteRule, CoreStatus, ProxyNode, ProxyProtocol, TunSettings } from '../src/shared/types.ts';
 
 // ---------------------------------------------------------------------------
 // Environment helpers
@@ -5929,6 +5933,354 @@ describe('Proxy asset auto-rotation & audit (v1.5.17)', () => {
       assert.equal(state.assetAudit[1].action, 'create');
       reopened.clearAssetAudit();
       assert.equal(new StateStore(dir).load().assetAudit.length, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Wake-from-sleep network readiness
+//
+// The resume recovery used to treat "the adapter has a non-169.254 IPv4" as
+// "the network is back". Modern Standby hands the stale lease back first, so it
+// restarted the core against a dead link. These helpers ask the real default
+// gateway instead; the parsers are pure so they can be pinned down here.
+// ---------------------------------------------------------------------------
+
+describe('wake-from-sleep network readiness', () => {
+  test('parses Windows default gateways from the Active Routes table only', () => {
+    const sample = [
+      '===========================================================================',
+      'Interface List',
+      '  9...d0 65 78 81 a3 b8 ......Realtek PCIe GbE Family Controller',
+      '===========================================================================',
+      '',
+      'IPv4 Route Table',
+      '===========================================================================',
+      'Active Routes:',
+      'Network Destination        Netmask          Gateway       Interface  Metric',
+      '          0.0.0.0          0.0.0.0     192.168.1.1    192.168.1.100     35',
+      '          0.0.0.0          0.0.0.0         On-link       127.0.0.1    331',
+      '        127.0.0.0        255.0.0.0         On-link       127.0.0.1    331',
+      '          0.0.0.0          0.0.0.0     100.101.1.2    100.101.1.3  10034',
+      '          0.0.0.0          0.0.0.0     169.254.10.5   169.254.10.6    999',
+      '          0.0.0.0          0.0.0.0     192.168.1.1    192.168.1.100     40',
+      '===========================================================================',
+      'Persistent Routes:',
+      '  None',
+    ].join('\r\n');
+    // On-link rows, the Tailscale CGNAT gateway and the APIPA gateway are not
+    // real uplinks; the duplicate 192.168.1.1 row is folded.
+    assert.deepEqual(parseWindowsDefaultGateways(sample), ['192.168.1.1']);
+  });
+
+  test('parses Windows "Default Gateway" summaries and ignores empty/IPv6 placeholders', () => {
+    const sample = [
+      '   Physical Address. . . . . . . . . : D0-65-78-81-A3-B8',
+      '   Default Gateway . . . . . . . . . : 10.0.0.1',
+      '',
+      '   Default Gateway . . . . . . . . . :',
+      '   Default Gateway . . . . . . . . . : fe80::1%12',
+    ].join('\r\n');
+    assert.deepEqual(parseWindowsDefaultGateways(sample), ['10.0.0.1']);
+  });
+
+  test('parses Linux default routes and skips FakeIP/overlay gateways', () => {
+    const sample = [
+      'default via 192.168.1.1 dev wlan0 proto dhcp src 192.168.1.100 metric 600',
+      'default via 198.18.0.1 dev utun3 metric 50',
+      '0.0.0.0/0 via 10.0.0.1 dev eth0 metric 100',
+      'default dev ppp0 scope link',
+    ].join('\n');
+    assert.deepEqual(parseLinuxDefaultGateways(sample), ['192.168.1.1', '10.0.0.1']);
+  });
+
+  test('parses the macOS default gateway', () => {
+    const sample = [
+      '   route to: default',
+      'destination: default',
+      '       mask: default',
+      '    gateway: 172.20.10.1',
+      '  interface: en0',
+      '      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING>',
+    ].join('\n');
+    assert.equal(parseMacDefaultGateway(sample), '172.20.10.1');
+    assert.equal(parseMacDefaultGateway('gateway: 100.64.0.1'), null);
+    assert.equal(parseMacDefaultGateway('no gateway here'), null);
+  });
+
+  test('isProbeableGateway rejects addresses that are never a real uplink', () => {
+    for (const address of ['192.168.1.1', '10.0.0.1', '172.20.10.1', '8.8.8.8']) {
+      assert.equal(isProbeableGateway(address), true, `${address} is a real gateway`);
+    }
+    for (const address of [
+      '0.0.0.0',
+      '127.0.0.1',
+      '169.254.10.5',
+      '100.64.0.1',
+      '100.127.255.254',
+      '198.18.0.1',
+      '198.19.255.1',
+      '172.19.0.1',
+      '172.19.0.2',
+      '172.19.0.3',
+      'not-an-ip',
+      '999.1.1.1',
+    ]) {
+      assert.equal(isProbeableGateway(address), false, `${address} must not be probed`);
+    }
+    // PrismX's own TUN subnet, whose gateway always answers while TUN is up.
+    assert.equal(isTunSubnetAddress('172.19.0.2'), true);
+    assert.equal(isTunSubnetAddress('172.19.0.9'), false);
+  });
+
+  test('selectProbeGateways prefers the gateway on the local L2 segment', () => {
+    const addresses = [
+      { name: 'Ethernet', address: '192.168.151.128', netmask: '255.255.255.0' },
+    ];
+    // A corporate SD-WAN hop and the TUN address must not outvote the real LAN
+    // gateway: pinging them can succeed while the LAN link is dead.
+    assert.deepEqual(
+      selectProbeGateways(['192.168.151.1', '25.255.255.254', '172.19.0.2'], addresses),
+      ['192.168.151.1']
+    );
+    // Nothing on-link (VPN-only uplink, odd netmask): keep the list rather than
+    // declaring the network down.
+    assert.deepEqual(selectProbeGateways(['10.8.0.1', '10.9.0.1'], addresses), [
+      '10.8.0.1',
+      '10.9.0.1',
+    ]);
+  });
+
+  test('isVirtualInterfaceName flags tunnels but keeps VMware/VirtualBox uplinks', () => {
+    for (const name of [
+      'PrismXTUN',
+      'prismx0',
+      'utun3',
+      'Tailscale',
+      'wintun0',
+      'docker0',
+      'lo',
+      'Loopback Pseudo-Interface 1',
+    ]) {
+      assert.equal(isVirtualInterfaceName(name), true, `${name} is virtual`);
+    }
+    for (const name of [
+      'Ethernet',
+      'Wi-Fi',
+      'en0',
+      'eth0',
+      'VMware Network Adapter VMnet8',
+      'Realtek PCIe GbE Family Controller',
+    ]) {
+      assert.equal(isVirtualInterfaceName(name), false, `${name} must count as an uplink`);
+    }
+  });
+
+  test('StateStore remembers the TUN switch and defaults both new toggles on', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-tun-switches-'));
+    try {
+      const store = new StateStore(dir);
+      store.load();
+      assert.equal(store.getTunSettings().restoreOnLaunch, true);
+      assert.equal(store.getTunSettings().adoptProxyPorts, true);
+
+      store.setTunSettings({ restoreOnLaunch: false, adoptProxyPorts: false, enabled: true });
+      const reloaded = new StateStore(dir);
+      reloaded.load();
+      const tun = reloaded.getTunSettings();
+      assert.equal(tun.restoreOnLaunch, false);
+      assert.equal(tun.adoptProxyPorts, false);
+      assert.equal(tun.enabled, true, 'enabled must be remembered so the next launch restores it');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('StateStore backfills the new toggles for state files written before them', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-tun-legacy-'));
+    try {
+      fs.writeFileSync(
+        path.join(dir, 'state.json'),
+        JSON.stringify({ tunSettings: { enabled: true, defaultOutbound: 'direct' } }),
+        'utf8',
+      );
+      const store = new StateStore(dir);
+      store.load();
+      const tun = store.getTunSettings();
+      assert.equal(tun.enabled, true, 'legacy enabled survives');
+      assert.equal(tun.restoreOnLaunch, true, 'missing restoreOnLaunch defaults to on');
+      assert.equal(tun.adoptProxyPorts, true, 'missing adoptProxyPorts defaults to on');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('TUN restore on launch', () => {
+  test('restores only a state the user actually left on', () => {
+    const base = { enabled: true, tunRunning: false, nodeCount: 3 };
+    assert.equal(decideTunRestoreOnLaunch(base), 'restore');
+    assert.equal(
+      decideTunRestoreOnLaunch({ ...base, restoreOnLaunch: true }),
+      'restore',
+      'an untouched switch keeps the feature on'
+    );
+    assert.equal(
+      decideTunRestoreOnLaunch({ ...base, enabled: false }),
+      'never-enabled',
+      'never invent a tunnel the user did not leave on'
+    );
+    assert.equal(
+      decideTunRestoreOnLaunch({ ...base, restoreOnLaunch: false }),
+      'disabled-by-setting',
+      'the explicit opt-out wins'
+    );
+    assert.equal(
+      decideTunRestoreOnLaunch({ ...base, tunRunning: true }),
+      'already-running',
+      'never start a second core on a live tunnel'
+    );
+    assert.equal(
+      decideTunRestoreOnLaunch({ ...base, nodeCount: 0 }),
+      'no-nodes',
+      'nothing to route without a node'
+    );
+  });
+});
+// ---------------------------------------------------------------------------
+// TUN reload coalescing (v1.6.2)
+// ---------------------------------------------------------------------------
+
+describe('TUN reload coalescing (v1.6.2)', () => {
+  type ReloadOptions = { adoptCandidatePorts?: number[]; force?: boolean };
+  type ReloadUnlocked = (
+    nodes: ProxyNode[],
+    rules: AppRouteRule[],
+    tunSettings: TunSettings,
+    options?: ReloadOptions,
+  ) => Promise<CoreStatus>;
+
+  const TUN: TunSettings = { enabled: true, defaultOutbound: 'direct', strictRoute: false };
+
+  /** Lets queued microtasks (the manager's promise chain) run. */
+  function settle(): Promise<void> {
+    return new Promise<void>((resolve) => setImmediate(resolve));
+  }
+
+  /**
+   * Replaces the private restart with a gate the test opens by hand, so we can
+   * count how many restarts the manager *really* asks for and whether two of
+   * them ever overlap.
+   */
+  function instrument(manager: SingboxManager) {
+    const calls: ReloadOptions[] = [];
+    let running = 0;
+    let peak = 0;
+    let openGate: (() => void) | null = null;
+
+    const target = manager as unknown as { reloadTunUnlocked: ReloadUnlocked };
+    target.reloadTunUnlocked = async (_nodes, _rules, _tunSettings, options) => {
+      calls.push(options ?? {});
+      running += 1;
+      peak = Math.max(peak, running);
+      await new Promise<void>((resolve) => {
+        openGate = resolve;
+      });
+      running -= 1;
+      return manager.getStatus();
+    };
+
+    return {
+      calls,
+      get peak(): number {
+        return peak;
+      },
+      /** Release whatever restart is currently gated, if any. */
+      open(): void {
+        const gate = openGate;
+        openGate = null;
+        if (gate) gate();
+      },
+      /**
+       * Opens gates until the promise chain is drained. A coalescing manager
+       * needs one gate; a manager that queues a restart per caller needs one
+       * per queued call, which is exactly the behaviour under test.
+       */
+      async drain(times = 8): Promise<void> {
+        for (let i = 0; i < times; i += 1) {
+          this.open();
+          await settle();
+        }
+      },
+    };
+  }
+
+  test('a burst of reload requests restarts the core exactly once', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-reload-burst-'));
+    try {
+      const manager = new SingboxManager({
+        userDataDir: dir,
+        singboxPath: process.execPath,
+        scriptsDir: dir,
+      });
+      const probe = instrument(manager);
+
+      const pending = [
+        manager.reloadTun([], [], TUN, { force: true }),
+        manager.reloadTun([], [], TUN, { force: true }),
+        manager.reloadTun([], [], TUN, { force: true }),
+      ];
+      await settle();
+      assert.equal(probe.peak, 1, 'restarts must never overlap');
+      assert.equal(probe.calls.length, 1, 'only one restart has begun so far');
+
+      await probe.drain();
+      const results = await Promise.all(pending);
+
+      assert.equal(results.length, 3, 'every caller still gets a status back');
+      assert.equal(
+        probe.calls.length,
+        1,
+        'three reloads queued at once must collapse into a single core restart',
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a request that arrives mid-restart queues exactly one trailing restart', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-reload-trailing-'));
+    try {
+      const manager = new SingboxManager({
+        userDataDir: dir,
+        singboxPath: process.execPath,
+        scriptsDir: dir,
+      });
+      const probe = instrument(manager);
+
+      const first = manager.reloadTun([], [], TUN, { force: true });
+      await settle();
+      assert.equal(probe.calls.length, 1);
+
+      // Both of these land while the first restart is still in flight.
+      const second = manager.reloadTun([], [], TUN, { force: true });
+      const third = manager.reloadTun([], [], TUN, { force: true });
+      await settle();
+      assert.equal(probe.calls.length, 1, 'the trailing restart has not started yet');
+
+      await probe.drain();
+      await Promise.all([first, second, third]);
+
+      assert.equal(
+        probe.calls.length,
+        2,
+        'two mid-flight callers share a single trailing restart',
+      );
+      assert.equal(probe.peak, 1, 'restarts never overlap');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
