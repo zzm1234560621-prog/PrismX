@@ -660,7 +660,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
 
       if (pathRule) {
         await api.updateAppRule({ ...pathRule, enabled: true, targetNodeId: nextTarget });
-      } else if (appItem.path) {
+      } else if (appItem.path && !appItem.storeApp) {
         // Key every new rule on the full executable path: two installs of the same
         // app (same exe name, different directories) must stay independent. A
         // name-based rule would match both and pin them to one exit.

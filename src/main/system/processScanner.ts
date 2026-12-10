@@ -131,12 +131,16 @@ export function parseMacPsOutput(stdout: string): RunningProcessInfo[] {
 const INSTALLED_APPS_PS_SCRIPT = `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $apps = @{}
-function Add-App($label, $exePath, $running, $title) {
+function Add-App($label, $exePath, $running, $title, $store) {
   if ([string]::IsNullOrWhiteSpace($exePath)) { return }
   $clean = $exePath.Trim().Trim('"')
   if ($clean -match '^([^,]+\\.exe)') { $clean = $Matches[1].Trim('"') }
   if (-not $clean.ToLower().EndsWith('.exe')) { return }
-  if (-not (Test-Path -LiteralPath $clean -PathType Leaf)) { return }
+  # WindowsApps (MSIX) lives behind an ACL that can deny even reading a single
+  # file on some machines; trust the package manifest instead of the probe.
+  if (-not $store) {
+    if (-not (Test-Path -LiteralPath $clean -PathType Leaf)) { return }
+  }
   $fileName = [System.IO.Path]::GetFileName($clean)
   if ($fileName -match '^(unins|uninstall|setup|update|updater|crash|elevate|installer)') { return }
   $key = $clean.ToLower()
@@ -150,6 +154,7 @@ function Add-App($label, $exePath, $running, $title) {
       running = [bool]$running
       windowTitle = if ($title) { $title.Trim() } else { '' }
       isSystem = $isSys
+      storeApp = [bool]$store
     }
   } else {
     if ($running) { $apps[$key].running = $true }
@@ -179,7 +184,40 @@ Get-ItemProperty $regPaths -ErrorAction SilentlyContinue | ForEach-Object {
   if ($_.DisplayName -and $_.DisplayIcon) { Add-App $_.DisplayName $_.DisplayIcon $false '' }
 }
 Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path } | ForEach-Object {
-  Add-App $null $_.Path $true $_.MainWindowTitle
+  Add-App $null $_.Path $true $_.MainWindowTitle $false
+}
+# Microsoft Store (MSIX) apps: no Uninstall registry entry and no .lnk in the
+# Start Menu folders -- both are registered in the package manifest instead.
+# Without this they never appear in the list at all (Claude, ChatGPT, Spotify,
+# WhatsApp desktop ...), which reads as "有装但分流看不到".
+Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object {
+  $_.InstallLocation -and -not $_.IsFramework -and -not $_.Name.StartsWith('Microsoft.') -and -not $_.Name.StartsWith('MicrosoftWindows.') -and -not $_.Name.StartsWith('Windows.')
+} | ForEach-Object {
+  $pkg = $_
+  try {
+    $manifest = Get-AppxPackageManifest $pkg
+    # One entry per package: prefer the application whose exe matches the
+    # package name (Claude -> app\\Claude.exe), otherwise the first real one.
+    # Side-cars inside the package (ssh helpers, crash handlers, updaters) are
+    # not the app the user launches.
+    $chosen = $null
+    foreach ($app in $manifest.Package.Applications.Application) {
+      $rel = [string]$app.Executable
+      if ([string]::IsNullOrWhiteSpace($rel)) { continue }
+      # AppListEntry="none" marks helpers that must not appear in the Start
+      # menu (driver/OEM packages, ssh side-cars); the user-facing app leaves it
+      # empty or "default".
+      if ($app.VisualElements.AppListEntry -eq 'none') { continue }
+      if ($rel -match '(?i)(^|\\\\)resources\\\\' -or $rel -match '(?i)(ssh-|crash|update|installer)') { continue }
+      $stem = [System.IO.Path]::GetFileNameWithoutExtension($rel)
+      if (-not $chosen) { $chosen = $rel }
+      if ($stem -ieq $pkg.Name) { $chosen = $rel; break }
+    }
+    if ($chosen) {
+      $exe = Join-Path $pkg.InstallLocation ($chosen -replace '/', '\\')
+      Add-App $pkg.Name $exe $false '' $true
+    }
+  } catch {}
 }
 @($apps.Values) | ConvertTo-Json -Compress
 `;
@@ -246,6 +284,7 @@ async function scanWindowsInstalledApps(): Promise<InstalledAppInfo[]> {
       running: Boolean(raw.running),
       ...(windowTitle ? { windowTitle } : {}),
       isSystem: Boolean(raw.isSystem),
+      ...(raw.storeApp === true ? { storeApp: true } : {}),
     });
   }
 

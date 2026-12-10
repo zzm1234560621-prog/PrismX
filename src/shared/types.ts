@@ -721,6 +721,13 @@ export interface InstalledAppInfo {
   running: boolean;
   windowTitle?: string;
   isSystem: boolean;
+  /**
+   * Microsoft Store / MSIX package. Their install dir is versioned and
+   * hash-suffixed (`...\WindowsApps\Claude_6.28899.6.0_x64__pzs8sxrjxfjjc\`),
+   * which changes on every update, so these must be routed by process name
+   * instead of by full path.
+   */
+  storeApp?: boolean;
 }
 
 export interface BatchTestProgress {
