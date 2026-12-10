@@ -1002,6 +1002,76 @@ describe(
       assertCheckOk(runSingboxCheck(config, 'tun-per-app'), 'TUN config');
     });
 
+    test('rejects doomed IPv6 only for direct-routed traffic when the host has no global IPv6', () => {
+      const nodes = parseClean([vmessUri(), vlessRealityUri()].join('\n'));
+      const [unusedNode, vless] = nodes;
+      void unusedNode;
+
+      const rules: AppRouteRule[] = [
+        {
+          id: 'r-wechat',
+          enabled: true,
+          label: 'WeChat direct',
+          matchType: 'process_name',
+          matchValue: 'Weixin.exe',
+          targetNodeId: 'direct',
+        },
+        {
+          id: 'r-chrome',
+          enabled: true,
+          label: 'Chrome via node',
+          matchType: 'process_name',
+          matchValue: 'chrome.exe',
+          targetNodeId: vless.id,
+        },
+      ];
+      const tunSettings: TunSettings = {
+        enabled: true,
+        defaultOutbound: 'direct',
+        strictRoute: true,
+      };
+
+      const namesOf = (rule: Record<string, unknown>): string[] => {
+        const raw = rule['process_name'];
+        if (Array.isArray(raw)) return raw.filter((v): v is string => typeof v === 'string');
+        return typeof raw === 'string' ? [raw] : [];
+      };
+
+      // No global IPv6 on this host: a direct-routed IPv6 dial can only fail, so
+      // it is rejected up front instead of being dialed and logged thousands of
+      // times (WeChat's hardcoded addresses are the real-world case).
+      const noV6 = buildTunConfig(nodes, rules, tunSettings, process.platform, {
+        hostIpv6Available: false,
+      });
+      const rejects = noV6.route.rules.filter(
+        (rule) => rule['ip_version'] === 6 && rule['action'] === 'reject'
+      );
+      // One sibling for the direct-targeted rule, plus the catch-all for the
+      // `final: direct` fallthrough.
+      assert.ok(rejects.length >= 2, `expected IPv6 rejects, got ${rejects.length}`);
+      assert.ok(
+        rejects.some((rule) => namesOf(rule as Record<string, unknown>).includes('Weixin.exe')),
+        'the direct-targeted rule needs an IPv6 sibling'
+      );
+      // Traffic routed to a proxy must keep IPv6: the node terminates that
+      // connection, so this host having no IPv6 is irrelevant.
+      assert.ok(
+        !rejects.some((rule) => namesOf(rule as Record<string, unknown>).includes('chrome.exe')),
+        'proxy-routed IPv6 must not be rejected'
+      );
+      assertCheckOk(runSingboxCheck(noV6, 'tun-ipv6-reject'), 'TUN config with IPv6 reject');
+
+      // A host that does have IPv6 must be left alone.
+      const withV6 = buildTunConfig(nodes, rules, tunSettings, process.platform, {
+        hostIpv6Available: true,
+      });
+      assert.equal(
+        withV6.route.rules.filter((rule) => rule['ip_version'] === 6).length,
+        0,
+        'no IPv6 reject may be emitted when the host has global IPv6'
+      );
+    });
+
     test('orders process_path rules before process_name rules so two installs of one exe stay independent', () => {
       const nodes = parseClean([vmessUri(), vlessRealityUri()].join('\n'));
       assert.equal(nodes.length, 2);

@@ -801,6 +801,12 @@ export function buildTunConfig(
     cacheFilePath?: string;
     directDnsServer?: string;
     adoptProxyPorts?: number[];
+    /**
+     * Whether this host has a usable global IPv6 address. When it does not,
+     * `direct`-targeted IPv6 traffic can never succeed and is rejected up front
+     * (see `rejectIpv6Direct` below). Left undefined when unknown.
+     */
+    hostIpv6Available?: boolean;
   }
 ): SingboxConfig {
   const safeNodes = (Array.isArray(nodes) ? nodes : []).filter(
@@ -1097,6 +1103,18 @@ export function buildTunConfig(
     { process_name: ['sing-box.exe', 'sing-box'], outbound: DIRECT_OUTBOUND_TAG },
   ];
 
+  // A host without a global IPv6 address cannot dial public IPv6 at all, yet
+  // apps that ship their own resolver (WeChat and its helpers are the classic
+  // case) keep trying hardcoded addresses. Each attempt fails in ~5ms, is
+  // retried in a loop, and writes one ERROR line into the TUN log -- hundreds of
+  // them per quarter hour on an ordinary desktop. Rejecting them explicitly is
+  // the same outcome for the app without the doomed dial or the log storm.
+  //
+  // Only `direct`-targeted traffic is affected. Anything routed to a proxy keeps
+  // its IPv6 untouched, because there the *node* terminates the connection and
+  // the address family of this host is irrelevant.
+  const rejectIpv6Direct = options?.hostIpv6Available === false;
+
   if (bypassCn && referenced.length > 0) {
     for (const item of expandedRules) {
       if (item.targetId === 'block') {
@@ -1109,6 +1127,9 @@ export function buildTunConfig(
     });
     for (const item of expandedRules) {
       if (item.targetId === DIRECT_OUTBOUND_TAG) {
+        if (rejectIpv6Direct) {
+          routeRules.push({ ...item.match, ip_version: 6, action: 'reject' });
+        }
         routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
       } else if (item.targetId !== 'block' && item.outboundTag) {
         if (blockQuicOnProxy && !item.allowQuicUdp443) {
@@ -1122,6 +1143,9 @@ export function buildTunConfig(
       if (item.targetId === 'block') {
         routeRules.push({ ...item.match, action: 'reject' });
       } else if (item.targetId === DIRECT_OUTBOUND_TAG) {
+        if (rejectIpv6Direct) {
+          routeRules.push({ ...item.match, ip_version: 6, action: 'reject' });
+        }
         routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
       } else if (item.outboundTag) {
         if (blockQuicOnProxy && !item.allowQuicUdp443) {
@@ -1130,6 +1154,12 @@ export function buildTunConfig(
         routeRules.push({ ...item.match, outbound: item.outboundTag });
       }
     }
+  }
+
+  if (rejectIpv6Direct && defaultOutboundTag === DIRECT_OUTBOUND_TAG) {
+    // Everything not claimed by a proxy rule above falls through to `direct`,
+    // so an unmatched IPv6 connection is just as doomed.
+    routeRules.push({ ip_version: 6, action: 'reject' });
   }
 
   if (blockQuicOnProxy && defaultOutboundTag !== DIRECT_OUTBOUND_TAG && !defaultAllowsQuic) {

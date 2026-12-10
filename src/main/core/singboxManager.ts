@@ -92,6 +92,30 @@ function errorMessage(error: unknown): string {
   return String(error);
 }
 
+/**
+ * Whether this host owns a usable global IPv6 address.
+ *
+ * ULA (`fd00::/8` / `fc00::/7`), link-local (`fe80::/10`) and loopback
+ * addresses deliberately do not count: none of them can reach the public IPv6
+ * internet, which is precisely the situation where a `direct`-targeted IPv6
+ * dial can only ever fail. Many consumer links hand out a ULA prefix (most home
+ * routers do) so "IPv6 is enabled" is not the same question as "IPv6 works".
+ */
+export function detectHostGlobalIpv6(): boolean {
+  for (const entries of Object.values(os.networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      const isV6 = entry.family === 'IPv6' || (entry.family as unknown as number) === 6;
+      if (!isV6 || entry.internal) continue;
+      const address = entry.address.toLowerCase();
+      if (address.startsWith('fe80')) continue;
+      if (address.startsWith('fd') || address.startsWith('fc')) continue;
+      if (address.startsWith('::')) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -1078,6 +1102,7 @@ export class SingboxManager {
       {
         ...SingboxManager.clashApiOptions(clashApi),
         cacheFilePath: path.join(this.userDataDir, 'tun-cache.db'),
+        hostIpv6Available: detectHostGlobalIpv6(),
         ...(this.macDirectDnsServer ? { directDnsServer: this.macDirectDnsServer } : {}),
         ...(adoptPorts.length > 0 ? { adoptProxyPorts: adoptPorts } : {}),
       }
@@ -1162,6 +1187,7 @@ export class SingboxManager {
       {
         ...SingboxManager.clashApiOptions(clashApi),
         cacheFilePath: path.join(this.userDataDir, 'tun-cache.db'),
+        hostIpv6Available: detectHostGlobalIpv6(),
         ...(this.macDirectDnsServer ? { directDnsServer: this.macDirectDnsServer } : {}),
         ...(adoptPorts.length > 0 ? { adoptProxyPorts: adoptPorts } : {}),
       }
