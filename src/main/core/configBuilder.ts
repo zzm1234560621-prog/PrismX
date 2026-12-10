@@ -31,6 +31,8 @@ export const FAKEIP_DNS_TAG = 'fakeip-dns';
 export const FAKEIP_INET4_RANGE = '198.18.0.0/15';
 export const FAKEIP_INET6_RANGE = 'fc00::/18';
 export const DIRECT_OUTBOUND_TAG = 'direct';
+/** Prefix for kernel-side `urltest` groups (`auto-<COUNTRY>`). */
+export const AUTO_GROUP_PREFIX = 'auto-';
 export const TUN_INBOUND_TAG = 'tun-in';
 export const TUN_INTERFACE_NAME = 'PrismXTUN';
 export const LINUX_TUN_INTERFACE_NAME = 'prismx0';
@@ -753,6 +755,42 @@ export function buildBrowserConfig(
  * Only nodes that are actually referenced by an enabled rule (or by the default
  * outbound) are emitted, so the config stays small and `sing-box check` fast.
  */
+/**
+ * Resolves the outbound tag that a TUN target maps to, without building a whole
+ * config.
+ *
+ * `buildTunConfig` and `computeResolvedTunSignature` MUST agree on this value.
+ * The health monitor only asks for a core reload when the resolved tag changes,
+ * so any drift causes either a needless 5-second outage (the signature churns
+ * while the generated config is actually stable) or a silently missed route
+ * change.
+ *
+ * A country target backed by two or more healthy nodes resolves to its
+ * kernel-side `urltest` group (`auto-XX`). That tag is stable while the best
+ * node comes and goes, because sing-box re-selects inside the group by itself.
+ */
+export function resolveTunTargetOutboundTag(nodes: ProxyNode[], targetId: string): string {
+  if (!targetId) return '';
+  if (targetId === DIRECT_OUTBOUND_TAG || targetId === 'block') return targetId;
+
+  const safeNodes = (Array.isArray(nodes) ? nodes : []).filter(
+    (node) => validateOutboundNodeForSingbox(node) === null
+  );
+  const countryCode = extractCountryCode(targetId);
+  if (countryCode) {
+    // Two or more *healthy* nodes means the target rides a kernel `urltest`
+    // group. That tag is stable while the fast node changes, which is what
+    // keeps a best-node flip from restarting the core.
+    const healthy = rankNodesByQuality(
+      safeNodes.filter((node) => !node.testError && detectNodeCountry(node).code === countryCode)
+    );
+    if (healthy.length >= 2) return `${AUTO_GROUP_PREFIX}${countryCode}`;
+  }
+
+  const node = resolveTargetNode(safeNodes, targetId);
+  return node ? `out-${node.id}` : '';
+}
+
 export function buildTunConfig(
   nodes: ProxyNode[],
   rules: AppRouteRule[],
@@ -796,35 +834,37 @@ export function buildTunConfig(
     if (!targetId || targetId === DIRECT_OUTBOUND_TAG || targetId === 'block') return;
     if (resolvedOutboundTagMap.has(targetId)) return;
 
-    const countryCode = extractCountryCode(targetId);
-    if (countryCode) {
-      const healthy = rankNodesByQuality(
+    // Single source of truth: this is the exact same resolution the health
+    // monitor uses to decide whether a reload is needed.
+    const tag = resolveTunTargetOutboundTag(safeNodes, targetId);
+    if (!tag) return;
+
+    if (tag.startsWith(AUTO_GROUP_PREFIX)) {
+      const countryCode = tag.slice(AUTO_GROUP_PREFIX.length);
+      const groupNodes = rankNodesByQuality(
         safeNodes.filter((n) => !n.testError && detectNodeCountry(n).code === countryCode)
-      );
-      if (healthy.length >= 2) {
-        const groupNodes = healthy.slice(0, URLTEST_GROUP_MAX_NODES);
-        for (const node of groupNodes) {
-          pushReferencedNode(node);
-        }
-        const groupTag = `auto-${countryCode}`;
-        if (!urltestTagsAdded.has(groupTag)) {
-          urltestTagsAdded.add(groupTag);
-          urltestOutbounds.push({
-            type: 'urltest',
-            tag: groupTag,
-            outbounds: groupNodes.map((n) => `out-${n.id}`),
-            url: 'http://cp.cloudflare.com/generate_204',
-            interval: '3m',
-            tolerance: URLTEST_TOLERANCE_MS,
-            idle_timeout: '30m',
-            interrupt_exist_connections: false,
-          });
-        }
-        resolvedOutboundTagMap.set(targetId, groupTag);
-        resolvedDnsTagMap.set(targetId, `dns-${groupTag}`);
-        targetAllowsQuicMap.set(targetId, groupNodes.some(isNativeUdpNode));
-        return;
+      ).slice(0, URLTEST_GROUP_MAX_NODES);
+      if (groupNodes.length < 2) return;
+      for (const node of groupNodes) {
+        pushReferencedNode(node);
       }
+      if (!urltestTagsAdded.has(tag)) {
+        urltestTagsAdded.add(tag);
+        urltestOutbounds.push({
+          type: 'urltest',
+          tag,
+          outbounds: groupNodes.map((n) => `out-${n.id}`),
+          url: 'http://cp.cloudflare.com/generate_204',
+          interval: '3m',
+          tolerance: URLTEST_TOLERANCE_MS,
+          idle_timeout: '30m',
+          interrupt_exist_connections: false,
+        });
+      }
+      resolvedOutboundTagMap.set(targetId, tag);
+      resolvedDnsTagMap.set(targetId, `dns-${tag}`);
+      targetAllowsQuicMap.set(targetId, groupNodes.some(isNativeUdpNode));
+      return;
     }
 
     const node = resolveTargetNode(safeNodes, targetId);

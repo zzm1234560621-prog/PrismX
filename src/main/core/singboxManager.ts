@@ -570,6 +570,14 @@ export class SingboxManager {
   private helperAuth?: TunHelperAuth;
   private browserClashApi: ClashApiEndpoint | null = null;
   private tunClashApi: ClashApiEndpoint | null = null;
+  /**
+   * JSON fingerprint of the TUN config the helper is currently running.
+   * `sing-box` has no config reload for a TUN core, so every "reload" kills and
+   * respawns the process and blackholes all TUN traffic for ~5s. Rebuilding an
+   * identical config (which happens whenever a health probe merely reorders a
+   * country group) must therefore be a no-op.
+   */
+  private tunConfigFingerprint: string | null = null;
   private suspendedForwarding: Array<{ index: number; alias: string; family: 'ipv4' | 'ipv6' }> = [];
   private macDirectDnsServer?: string;
   private adoptedProxyPorts: number[] = [];
@@ -712,6 +720,7 @@ export class SingboxManager {
     this.tunMode = 'none';
     this.browserClashApi = null;
     this.tunClashApi = null;
+    this.tunConfigFingerprint = null;
 
     if (this.status.singboxAvailable) {
       try {
@@ -1074,6 +1083,7 @@ export class SingboxManager {
       }
     );
     writeJsonAtomic(this.tunConfigPath, config);
+    this.tunConfigFingerprint = JSON.stringify(config);
     try {
       await this.validateConfig(this.tunConfigPath);
     } catch (error) {
@@ -1156,16 +1166,28 @@ export class SingboxManager {
         ...(adoptPorts.length > 0 ? { adoptProxyPorts: adoptPorts } : {}),
       }
     );
+    const fingerprint = JSON.stringify(config);
+    if (this.tunMode !== 'none' && fingerprint === this.tunConfigFingerprint) {
+      // Restarting sing-box for a config that did not change is pure downtime:
+      // every connection through the TUN dies for ~5s while the old process is
+      // killed and the new one binds. Health checks used to trigger exactly
+      // this every few minutes.
+      this.appendLog('tun-core', 'info', 'TUN 配置未变化，跳过内核重载');
+      return this.getStatus();
+    }
+
     writeFileAtomic(this.tunConfigPath, `${JSON.stringify(config, null, 2)}\n`);
 
     if (this.tunMode === 'none') {
       // Nothing running: only persist the preview-worthy config.
       this.appendLog('app', 'warn', 'TUN 未运行，配置已更新但未生效');
+      this.tunConfigFingerprint = fingerprint;
       return this.getStatus();
     }
 
     await this.validateConfig(this.tunConfigPath);
     this.tunClashApi = clashApi;
+    this.tunConfigFingerprint = fingerprint;
 
     if (this.tunMode === 'helper') {
       const auth = this.helperAuth;
@@ -1187,6 +1209,8 @@ export class SingboxManager {
     const mode = this.tunMode;
     this.tunMode = 'none';
     this.tunClashApi = null;
+    // Nothing is running any more, so the next reload must actually apply.
+    this.tunConfigFingerprint = null;
 
     if (mode === 'helper' && this.helperAuth) {
       const auth = this.helperAuth;

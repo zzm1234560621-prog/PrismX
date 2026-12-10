@@ -2099,7 +2099,11 @@ describe('CountryHealthMonitor (auto-refresh & failover)', () => {
     });
 
     const sigBefore = computeResolvedTunSignature(nodes, rules, 'direct');
-    assert.equal(sigBefore, 'default=direct|r-my=my-1');
+    // Two healthy MY nodes -> the rule rides the kernel `auto-MY` urltest group,
+    // whose tag is what the signature tracks (not the id of whichever node is
+    // currently fastest). That is the whole point: a best-node flip inside a
+    // group must NOT look like a route change, or every flip restarts the core.
+    assert.equal(sigBefore, 'default=direct|r-my=auto-MY');
 
     // Run 1: my-1 is dead -> monitor fails over to my-2 and signals TUN change
     const res1 = await monitor.checkNow('scheduled');
@@ -2115,6 +2119,47 @@ describe('CountryHealthMonitor (auto-refresh & failover)', () => {
     assert.equal(res2.tunTargetChanged, false);
     assert.deepEqual(res2.switchedCountries, []);
     assert.equal(reloadSignals, 1);
+  });
+
+  test('keeps the TUN signature stable when the fastest node inside a country changes', () => {
+    // Regression guard for the "WeChat loses network every few minutes" bug:
+    // the health monitor used to hash the *node id* of the current fastest node,
+    // so a country target that is actually served by a kernel `urltest` group
+    // looked like a route change every time speeds shuffled. That forced a full
+    // sing-box TUN restart (~5s of blackholed traffic) on a timer.
+    const nodes: ProxyNode[] = [
+      makeNode('my-1', 'Malaysia-01', 100),
+      makeNode('my-2', 'Malaysia-02', 250),
+    ];
+    const rules: AppRouteRule[] = [
+      {
+        id: 'r-my',
+        enabled: true,
+        label: 'Bili',
+        matchType: 'process_name',
+        matchValue: 'bili.exe',
+        targetNodeId: 'country:MY',
+      },
+    ];
+
+    const before = computeResolvedTunSignature(nodes, rules, 'direct');
+    assert.equal(before, 'default=direct|r-my=auto-MY');
+
+    // my-2 becomes the fastest; both stay healthy.
+    const reordered: ProxyNode[] = [
+      { ...nodes[0], latencyMs: 400 },
+      { ...nodes[1], latencyMs: 60 },
+    ];
+    const after = computeResolvedTunSignature(reordered, rules, 'direct');
+    assert.equal(after, before, 'a best-node flip must not look like a route change');
+
+    // Losing one of the two healthy nodes is a real change: the group collapses
+    // to a single outbound, so a reload is (correctly) requested.
+    const degraded: ProxyNode[] = [
+      { ...nodes[0], testError: '请求超时 (4500ms)' },
+      nodes[1],
+    ];
+    assert.notEqual(computeResolvedTunSignature(degraded, rules, 'direct'), before);
   });
 
   test('preserves previously healthy node cache when startup check fails completely offline and retries', async () => {

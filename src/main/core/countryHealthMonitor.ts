@@ -4,8 +4,8 @@ import {
   extractCountryCode,
   pickBestNodeWithHysteresis,
   pickFastestNode,
-  resolveTargetNode,
 } from '../../shared/countryGroups';
+import { resolveTunTargetOutboundTag } from './configBuilder';
 import type { AppRouteRule, ProxyNode } from '../../shared/types';
 
 export type HealthCheckReason = 'scheduled' | 'startup' | 'stale-select' | 'tun-start';
@@ -74,21 +74,26 @@ export function collectActiveTargets(
 }
 
 /** Deterministic signature of every enabled TUN rule + default outbound resolved node ID. */
+/**
+ * Fingerprint of what the TUN core would actually route to.
+ *
+ * Uses the same tag resolution as `buildTunConfig` on purpose. Comparing raw
+ * node ids (as this used to) made the signature flip every time the health
+ * check promoted a different "best" node inside a country that is already
+ * routed through a kernel `urltest` group -- which restarted the whole sing-box
+ * TUN core, and with it every connection on the machine, roughly every five
+ * minutes. Comparing tags makes an intra-group switch invisible here, because
+ * sing-box handles that switch itself without any reload.
+ */
 export function computeResolvedTunSignature(
   nodes: ProxyNode[],
   appRules: AppRouteRule[],
   defaultOutbound: string,
 ): string {
-  const resolveTag = (targetId: string | undefined | null): string => {
-    if (!targetId) return '';
-    if (targetId === 'direct' || targetId === 'block') return targetId;
-    return resolveTargetNode(nodes, targetId)?.id ?? '';
-  };
-
-  const parts = [`default=${resolveTag(defaultOutbound)}`];
+  const parts = [`default=${resolveTunTargetOutboundTag(nodes, defaultOutbound)}`];
   for (const rule of appRules) {
     if (!rule || !rule.enabled) continue;
-    parts.push(`${rule.id}=${resolveTag(rule.targetNodeId)}`);
+    parts.push(`${rule.id}=${resolveTunTargetOutboundTag(nodes, rule.targetNodeId ?? '')}`);
   }
   return parts.join('|');
 }
