@@ -894,6 +894,19 @@ export async function restoreTunAfterLaunch(mainCtx: MainCtx): Promise<boolean> 
   if (decision !== 'restore') return false;
 
   mainCtx.appendAppLog('info', '正在按上次退出时的状态自动恢复 TUN 分流…');
+  // Wait for a working physical path first. Starting the tunnel while the
+  // adapter still holds its stale lease binds sing-box to an interface that is
+  // about to be re-addressed, and every request after launch times out until it
+  // re-detects -- which is what "刚开机那几分钟特别卡" looks like. The same probe
+  // the wake recovery uses answers this; on a machine with no default route it
+  // gives up after a few seconds instead of stalling the launch.
+  const network = await waitForPhysicalNetwork({ timeoutMs: 15_000, intervalMs: 300 });
+  if (!network.ready) {
+    mainCtx.appendAppLog(
+      'warn',
+      `启动恢复 TUN：物理网络暂未就绪（${describeNetworkReadiness(network)}），仍继续启动`,
+    );
+  }
   const startedAt = Date.now();
   try {
     const status = await startTunRouting(mainCtx);

@@ -1542,13 +1542,16 @@ describe('Country auto-fastest grouping', () => {
     // switch would interrupt apps that are retrying on their own.
     assert.equal(autoUs.interrupt_exist_connections, false);
 
-    // The browser group is where a hung page is actually felt, so there the
-    // switch also drops the stale sockets Chrome would otherwise keep reusing.
+    // The browser group is where a hung page is felt, so it gets the faster
+    // interval -- but it must NOT drop existing connections on a group switch:
+    // a jittery node then looks like "the browser is laggy" (pages reload every
+    // minute). A page that really landed on a dead member is covered by the
+    // tab's own retry instead.
     const browserCfg = buildBrowserConfig(parsed, { enableCountryUrltest: true });
     const autoUsBrowser = browserCfg.outbounds.find((o) => o.tag === 'auto-US');
     assert.ok(autoUsBrowser && autoUsBrowser.type === 'urltest');
     assert.equal(autoUsBrowser.interval, '1m');
-    assert.equal(autoUsBrowser.interrupt_exist_connections, true);
+    assert.equal(autoUsBrowser.interrupt_exist_connections, false);
     // JP has a single healthy node, so it must not get a kernel group at all.
     assert.equal(browserCfg.outbounds.some((o) => o.tag === 'auto-JP'), false);
 

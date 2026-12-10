@@ -766,12 +766,13 @@ export function buildBrowserConfig(
         interval: '1m',
         tolerance: URLTEST_TOLERANCE_MS,
         idle_timeout: '30m',
-        // Browser-only: when the group has to re-select, the page's established
-        // sockets are still pinned to the dead member and simply hang (Chrome
-        // reuses them), which reads as "日本节点挂了但不会切". Dropping them makes
-        // the reload go through the new member instead of waiting for a TCP
-        // timeout. The tolerance above keeps healthy-node jitter from switching.
-        interrupt_exist_connections: true,
+        // Deliberately NOT `interrupt_exist_connections`. Dropping every socket
+        // whenever the group re-selects makes a jittery node look like "the
+        // browser is laggy": pages stall mid-load and reload, every minute. A
+        // page that really did land on a dead member is covered by the tab's
+        // own retry (`scheduleCountryAutoRetry`), which reloads it once the
+        // group has moved to a healthy member -- without touching anyone else.
+        interrupt_exist_connections: false,
       });
       routeRules.push({
         inbound: [inboundTag],
