@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import { dialog, ipcMain, net } from 'electron';
 import { resolveTargetNode } from '../../shared/countryGroups';
 import { assetRuntimeNodeId, buildExtractedAssetPatch, isAssetUsable, makeAssetSessionId, parseAssetImport, selectAssetsDueForRotation, shouldExpireAsset, shouldRotateAfterFailures } from '../../shared/proxyAsset';
+import { decideTunRestoreOnLaunch } from '../../shared/tunRestore';
 import type { AssetAuditAction, ProxyAsset, ProxyNode, Subscription, SubscriptionRefreshNotice, SystemProxyStatus, TunSettings } from '../../shared/types';
 import type { MainCtx } from './context';
 import { buildAssetNodes, isAssetNodeId } from '../core/assetNodes';
@@ -15,6 +15,7 @@ import type { SingboxManager } from '../core/singboxManager';
 import { SubscriptionAutoRefresher, computeSubscriptionNodeDiff } from '../core/subscriptionRefresher';
 import { clearProxyEnvVars, disableSystemProxy, extractLoopbackProxyPorts, getSystemProxyStatus, restoreSystemProxy } from '../core/systemProxy';
 import { parseProxyInput } from '../parsers/proxyParser';
+import { waitForPhysicalNetwork } from '../system/netProbe';
 
 let mainCtx: MainCtx;
 
@@ -697,6 +698,17 @@ export function initClashApiClient(): void {
   clashApiClient = new ClashApiClient();
 }
 
+/** TunSettings fields that change the generated TUN config (and need a reload). */
+const TUN_CONFIG_KEYS = [
+  'defaultOutbound',
+  'strictRoute',
+  'stack',
+  'ipv4OnlyDns',
+  'blockQuicOnProxy',
+  'bypassCn',
+  'adoptProxyPorts',
+] as const satisfies ReadonlyArray<keyof TunSettings>;
+
 /**
  * Drops every tracked connection in both cores.
  *
@@ -720,19 +732,48 @@ export async function flushCoreConnections(): Promise<void> {
   ]);
 }
 
-/** True once a physical interface holds a real (non-link-local) IPv4 address. */
-function hasUsablePhysicalIpv4(): boolean {
-  const interfaces = os.networkInterfaces() as Record<string, Array<{ family: string | number; internal: boolean; address: string }> | undefined>;
-  for (const [name, entries] of Object.entries(interfaces)) {
-    if (/PrismXTUN|prismx0|wintun/i.test(name)) continue;
-    for (const entry of entries ?? []) {
-      const isV4 = entry.family === 'IPv4' || (entry.family as unknown as number) === 4;
-      if (!isV4 || entry.internal) continue;
-      if (entry.address.startsWith('169.254.')) continue;
-      return true;
-    }
+/** How long after a wake to wait for the physical NIC before rebuilding anyway. */
+const RESUME_NETWORK_WAIT_MS = 10_000;
+
+/** One HEAD to baidu: the signal a user actually judges "the network is back" by. */
+async function probeBaiduOnce(timeoutMs: number): Promise<boolean> {
+  try {
+    const res = await fetch('https://www.baidu.com', {
+      method: 'HEAD',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return res.status > 0;
+  } catch {
+    // Transport failure (DNS, TCP, TLS, TUN black-hole): not reachable yet.
+    return false;
   }
-  return false;
+}
+
+/** Polls baidu until it answers (or `timeoutMs` runs out) and reports how long it took. */
+export async function waitForBaiduReachable(
+  timeoutMs = 6_000
+): Promise<{ ok: boolean; ms: number }> {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    if (await probeBaiduOnce(1_200)) return { ok: true, ms: Date.now() - startedAt };
+    await new Promise<void>((resolve) => setTimeout(resolve, 250));
+  }
+  return { ok: false, ms: Date.now() - startedAt };
+}
+
+function describeNetworkReadiness(readiness: {
+  reason: string;
+  gateway?: string;
+  gateways: string[];
+}): string {
+  if (readiness.reason === 'gateway-unreachable') {
+    const targets = readiness.gateways.length > 0 ? readiness.gateways.join(', ') : '(未知)';
+    return `默认网关 ${targets} 无应答`;
+  }
+  if (readiness.reason === 'no-ipv4') return '物理网卡还没有 IPv4 地址';
+  if (readiness.reason === 'no-gateway') return '读取不到默认网关';
+  if (readiness.reason === 'ping-unavailable') return '系统缺少 ping，无法探测网关';
+  return readiness.gateway ? `网关 ${readiness.gateway} 可达` : '就绪';
 }
 
 /**
@@ -744,24 +785,139 @@ function hasUsablePhysicalIpv4(): boolean {
  * dial then fails until it re-detects on its own, which took ~40s on a real
  * machine -- long enough that WeChat has already given up.
  *
- * So: wait until the physical adapter actually has an address again, drop the
- * stale connections, then force a core restart so the interface binding is
- * rebuilt. `force` bypasses the "config unchanged, skip reload" optimisation,
- * because here the config is fine and the process state is what is stale.
+ * Order matters:
+ *
+ * 1. Wait until the physical NIC can actually reach its default gateway. A
+ *    non-link-local address is NOT proof of connectivity: Modern Standby hands
+ *    the stale lease back first, so the old check declared "network ready"
+ *    while nothing was routable and restarted the core against a dead link.
+ * 2. Drop the connections the freeze left half-open.
+ * 3. Force a core restart so `auto_detect_interface` rebinds to the adapter's
+ *    new address (`force` bypasses the "config unchanged" optimisation, because
+ *    the config is fine and the process state is what is stale).
+ * 4. Poll baidu and log the whole timeline, so "how long until the network is
+ *    really back" is measurable instead of anecdotal. If the first poll fails,
+ *    rebuild once more: the adapter may have flapped again right after the
+ *    restart.
  */
 export async function recoverTunAfterResume(): Promise<void> {
   if (!mainCtx) return;
-  const deadline = Date.now() + 30_000;
-  while (!hasUsablePhysicalIpv4() && Date.now() < deadline) {
-    await new Promise<void>((resolve) => setTimeout(resolve, 400));
+  const ctx = mainCtx;
+  const startedAt = Date.now();
+
+  // Nothing to rebuild when the tunnel is off; still drop the sockets the sleep
+  // froze, because the browser core can be holding them just the same.
+  if (!ctx.singbox.getStatus().tunRunning) {
+    await flushCoreConnections().catch(() => {});
+    ctx.appendAppLog('info', '唤醒恢复：TUN 未运行，仅清理了挂起连接');
+    return;
   }
+
+  const network = await waitForPhysicalNetwork({
+    timeoutMs: RESUME_NETWORK_WAIT_MS,
+    intervalMs: 250,
+  });
+  const networkMs = Date.now() - startedAt;
+  if (!network.ready) {
+    ctx.appendAppLog(
+      'warn',
+      `唤醒恢复：等待物理网络 ${(networkMs / 1000).toFixed(1)}s 仍未就绪（${describeNetworkReadiness(network)}），仍重建 TUN`,
+    );
+  }
+
   await flushCoreConnections().catch(() => {});
-  if (!mainCtx.singbox.getStatus().tunRunning) return;
-  await mainCtx.singbox
-    .reloadTun(getRuntimeNodes(mainCtx), mainCtx.store.getAppRules(), mainCtx.store.getTunSettings(), {
-      force: true,
-    })
-    .catch(() => {});
+
+  let reloadMs = 0;
+  try {
+    const reloadStarted = Date.now();
+    await ctx.singbox.reloadTun(
+      getRuntimeNodes(ctx),
+      ctx.store.getAppRules(),
+      ctx.store.getTunSettings(),
+      { force: true },
+    );
+    reloadMs = Date.now() - reloadStarted;
+  } catch (err) {
+    ctx.appendAppLog(
+      'warn',
+      `唤醒恢复：重建 TUN 失败：${err instanceof Error ? err.message : String(err)}`,
+    );
+    return;
+  }
+
+  let probe = await waitForBaiduReachable(6_000);
+  let retried = false;
+  if (!probe.ok) {
+    retried = true;
+    await ctx.singbox
+      .reloadTun(getRuntimeNodes(ctx), ctx.store.getAppRules(), ctx.store.getTunSettings(), {
+        force: true,
+      })
+      .catch(() => {});
+    probe = await waitForBaiduReachable(6_000);
+  }
+
+  const totalMs = Date.now() - startedAt;
+  const summary =
+    `唤醒恢复：物理网络 ${(networkMs / 1000).toFixed(1)}s，TUN 重建 ${(reloadMs / 1000).toFixed(1)}s，` +
+    `baidu ${probe.ok ? `可达 ${probe.ms}ms` : `${probe.ms}ms 内不可达`}，合计 ${(totalMs / 1000).toFixed(1)}s` +
+    (retried ? '（重建重试 1 次）' : '');
+  ctx.appendAppLog(probe.ok ? 'info' : 'warn', summary);
+}
+
+/**
+ * Re-applies the TUN state the user left behind.
+ *
+ * A failure keeps `enabled` set so the next launch tries again, but it does not
+ * flip the UI into an error state the user did not ask for.
+ */
+export async function restoreTunAfterLaunch(mainCtx: MainCtx): Promise<boolean> {
+  const settings = mainCtx.store.getTunSettings();
+  const decision = decideTunRestoreOnLaunch({
+    enabled: settings.enabled,
+    restoreOnLaunch: settings.restoreOnLaunch,
+    tunRunning: mainCtx.singbox.getStatus().tunRunning,
+    nodeCount: getRuntimeNodes(mainCtx).length,
+  });
+
+  if (decision === 'disabled-by-setting') {
+    mainCtx.appendAppLog(
+      'info',
+      '上次退出时 TUN 处于开启状态，但「启动时自动恢复」已关闭，本次不自动开启',
+    );
+    return false;
+  }
+  if (decision === 'no-nodes') {
+    mainCtx.appendAppLog('info', '上次退出时 TUN 处于开启状态，但当前没有可用节点，跳过自动恢复');
+    return false;
+  }
+  if (decision !== 'restore') return false;
+
+  mainCtx.appendAppLog('info', '正在按上次退出时的状态自动恢复 TUN 分流…');
+  const startedAt = Date.now();
+  try {
+    const status = await startTunRouting(mainCtx);
+    const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+    if (status.tunRunning) {
+      mainCtx.appendAppLog('info', `TUN 分流已按上次状态自动恢复（${elapsed}s）`);
+      return true;
+    }
+    mainCtx.appendAppLog(
+      'warn',
+      `TUN 自动恢复未生效（${elapsed}s）：${status.tunError || '内核未进入运行状态'}`,
+    );
+    mainCtx.store.setTunSettings({ enabled: true });
+    return false;
+  } catch (err) {
+    // Keep the remembered state: the user asked for it, and the next launch
+    // (after fixing the cause) should still bring the tunnel back.
+    mainCtx.store.setTunSettings({ enabled: true });
+    mainCtx.appendAppLog(
+      'warn',
+      `TUN 自动恢复失败：${err instanceof Error ? err.message : String(err)}（可在「软件分流」里手动开启）`,
+    );
+    return false;
+  }
 }
 
 export function clearStartupHealthTimer(): void {
@@ -1440,6 +1596,7 @@ export function registerRouterIpc(ctx: MainCtx): void {
   );
 
   ipcMain.handle('tun:updateSettings', async (_event, patch: Partial<TunSettings>) => {
+    const before = mainCtx.store.getTunSettings();
     const next = mainCtx.store.setTunSettings(patch);
     if (patch.autoHealthCheckMinutes !== undefined) {
       mainCtx.healthMonitor?.updateInterval(next.autoHealthCheckMinutes ?? 5);
@@ -1447,7 +1604,10 @@ export function registerRouterIpc(ctx: MainCtx): void {
     if (patch.defaultOutbound) {
       mainCtx.ensureTargetFreshInBackground(patch.defaultOutbound);
     }
-    if (mainCtx.singbox.getStatus().tunRunning) {
+    // Only settings that actually land in the generated config are worth a
+    // reload: flipping "restore on launch" used to restart the core for nothing.
+    const configChanged = TUN_CONFIG_KEYS.some((key) => before[key] !== next[key]);
+    if (configChanged && mainCtx.singbox.getStatus().tunRunning) {
       await mainCtx.singbox.reloadTun(getRuntimeNodes(mainCtx), mainCtx.store.getAppRules(), next);
     }
     mainCtx.broadcastState();

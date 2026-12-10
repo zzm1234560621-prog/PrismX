@@ -403,28 +403,94 @@ export async function closePrismX(session: PrismXSession | null | undefined): Pr
 /**
  * Polls the CDP page list until a page URL matches. Tab pages appear in the
  * default browser context, alongside the React shell (`file://.../index.html`).
+ *
+ * `cdpPort` is optional but should be passed: it enables a last-resort
+ * re-enumeration when Playwright's live target feed missed a page (a tab created
+ * while the CDP handshake was still in flight), and it puts the raw target list
+ * into the error message so a real failure is diagnosable from CI logs alone.
  */
 export async function findPage(
   browser: Browser,
   match: (url: string) => boolean,
-  timeoutMs = 30_000
+  timeoutMs = 30_000,
+  options: { cdpPort?: number } = {}
 ): Promise<Page> {
   const deadline = Date.now() + timeoutMs;
   let seen: string[] = [];
   while (Date.now() < deadline) {
     seen = [];
-    for (const context of browser.contexts()) {
-      for (const page of context.pages()) {
-        const url = page.url();
-        seen.push(url);
-        if (match(url)) return page;
-      }
-    }
+    const hit = findInBrowser(browser, match, seen);
+    if (hit) return hit;
     await delay(250);
   }
+
+  const cdpPort = options.cdpPort;
+  if (cdpPort) {
+    const targets = await listCdpJsonTargets(cdpPort);
+    const targetUrls = targets
+      .map((target) => (typeof target.url === 'string' ? target.url : ''))
+      .filter(Boolean);
+    if (targetUrls.some((url) => match(url))) {
+      // The page exists in Chromium but this Playwright connection never
+      // learned about it. Enumerate again over a fresh connection.
+      const fresh = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`, {
+        timeout: 15_000,
+      });
+      const retryDeadline = Date.now() + 10_000;
+      try {
+        while (Date.now() < retryDeadline) {
+          const hit = findInBrowser(fresh, match, seen);
+          if (hit) return hit;
+          await delay(250);
+        }
+      } finally {
+        await fresh.close().catch(() => {});
+      }
+    }
+    throw new Error(
+      `No CDP page matched after ${timeoutMs}ms. Pages seen: ${seen.map((u) => u.slice(0, 120)).join(' | ') || '(none)'}` +
+        `. Raw CDP targets: ${targetUrls.map((u) => u.slice(0, 120)).join(' | ') || '(none)'}`
+    );
+  }
+
   throw new Error(
     `No CDP page matched after ${timeoutMs}ms. Pages seen: ${seen.map((u) => u.slice(0, 120)).join(' | ') || '(none)'}`
   );
+}
+
+function findInBrowser(
+  browser: Browser,
+  match: (url: string) => boolean,
+  seen: string[]
+): Page | null {
+  for (const context of browser.contexts()) {
+    for (const page of context.pages()) {
+      const url = page.url();
+      seen.push(url);
+      if (match(url)) return page;
+    }
+  }
+  return null;
+}
+
+interface CdpJsonTarget {
+  type?: string;
+  url?: string;
+  title?: string;
+}
+
+async function listCdpJsonTargets(port: number): Promise<CdpJsonTarget[]> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
+      signal: AbortSignal.timeout(2_000),
+    });
+    if (!res.ok) return [];
+    const parsed = (await res.json()) as unknown;
+    return Array.isArray(parsed) ? (parsed as CdpJsonTarget[]) : [];
+  } catch (err) {
+    void err;
+    return [];
+  }
 }
 
 export class AgentApi {

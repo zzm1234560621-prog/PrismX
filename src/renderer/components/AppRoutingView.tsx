@@ -997,6 +997,38 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 <option value="0">{t('关闭', 'Off')}</option>
               </select>
             </label>
+
+            <label className="toggle-switch">
+              <input
+                type="checkbox"
+                checked={tunSettings.restoreOnLaunch !== false}
+                onChange={(e) =>
+                  void api.updateTunSettings({ restoreOnLaunch: e.target.checked }).then(onRefresh)
+                }
+              />
+              <span>
+                {t(
+                  '启动 PrismX 时自动恢复上次的 TUN 状态（上次开着就自动开）',
+                  'Restore the last TUN state on launch (start it again if it was on)',
+                )}
+              </span>
+            </label>
+
+            <label className="toggle-switch">
+              <input
+                type="checkbox"
+                checked={tunSettings.adoptProxyPorts !== false}
+                onChange={(e) =>
+                  void api.updateTunSettings({ adoptProxyPorts: e.target.checked }).then(onRefresh)
+                }
+              />
+              <span>
+                {t(
+                  '自动接管本机其它代理客户端的回环端口（如 Antigravity，免重启即可分流）',
+                  "Adopt other local proxy clients' loopback ports (e.g. Antigravity routes without a restart)",
+                )}
+              </span>
+            </label>
           </div>
 
           {sysProxy?.enabled ? (

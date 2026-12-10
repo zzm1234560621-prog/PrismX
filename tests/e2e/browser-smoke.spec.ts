@@ -56,7 +56,9 @@ test('boots and loads a real page in a tab reachable over CDP', async () => {
   expect(created.tab.id).toBeTruthy();
   expect(created.tab.url).toBe(expectedUrl);
 
-  const tabPage = await findPage(session.browser, (url) => url.startsWith(expectedUrl), 30_000);
+  const tabPage = await findPage(session.browser, (url) => url.startsWith(expectedUrl), 30_000, {
+    cdpPort: session.profile.cdpPort,
+  });
   expect(tabPage.url()).toBe(expectedUrl);
 
   // Title comes from the real renderer; the same title is reported by the app.
@@ -100,7 +102,9 @@ test('failed navigation renders the app error page instead of a blank view', asy
 
   // `buildLoadErrorPageUrl()` in src/shared/errorPage.ts turns the failed
   // navigation into a `data:text/html` document inside the same WebContents.
-  const errorPage = await findPage(session.browser, (url) => url.startsWith('data:text/html'), 30_000);
+  const errorPage = await findPage(session.browser, (url) => url.startsWith('data:text/html'), 30_000, {
+    cdpPort: session.profile.cdpPort,
+  });
 
   await expect.poll(() => errorPage.title(), { timeout: 20_000 }).not.toBe('');
   const details = await errorPage.evaluate(() => ({

@@ -45,7 +45,7 @@ import { applyAutoLaunchSetting, isLaunchedMinimized } from './system/autoLaunch
 import { describeSecretStorage } from './system/secretStorage';
 import { getInstalledApps, registerAppsIpc } from './ipc/apps';
 import { disposeAppUpdater, initAppUpdater, registerSystemIpc, startUpdateScheduler, syncAllSessionsExtensions } from './ipc/system';
-import { assertAssetConcurrency, clearStartupHealthTimer, recoverTunAfterResume, expireAssets, findAssetByRuntimeId, getRuntimeNodes, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, registerRouterIpc, startAssetAutoRotation, startBrowserCoreSafely, stopAssetAutoRotation } from './ipc/router';
+import { assertAssetConcurrency, clearStartupHealthTimer, recoverTunAfterResume, expireAssets, findAssetByRuntimeId, getRuntimeNodes, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, registerRouterIpc, restoreTunAfterLaunch, startAssetAutoRotation, startBrowserCoreSafely, stopAssetAutoRotation } from './ipc/router';
 import { registerBrowserIpc } from './ipc/browser';
 import { createBrowserWindow, destroyTray, hasTray, initSystemTray, persistSessionSnapshot, pruneStalePartitions, refreshSystemTray, resolveRendererHtml, restoreOrCreateMainWindow, setupApplicationMenu } from './system/appShell';
 
@@ -842,11 +842,11 @@ async function initApp(): Promise<void> {
   // the lid. Close them so the stacks see a clean close and reconnect at once.
   if (!isSmokeTest && !capturePreviewDir) {
     powerMonitor.on('resume', () => {
-      // Small delay: the interface is not necessarily usable the instant the
-      // power event fires, and a flush during that window just fails again.
+      // Short delay only: the recovery polls the default gateway itself, so
+      // waiting here blindly (it used to be 2.5s) just pushed every wake later.
       setTimeout(() => {
         void recoverTunAfterResume().catch(() => {});
-      }, 2500).unref?.();
+      }, 500).unref?.();
     });
   }
   setupApplicationMenu(mainCtx);
@@ -897,6 +897,13 @@ async function initApp(): Promise<void> {
   }
 
   initHealthMonitor(mainCtx);
+  // Re-apply the TUN state the user left behind: `tunSettings.enabled` was
+  // always persisted when the switch was flipped, but nothing read it back at
+  // boot, so every launch came up with the tunnel off and the user had to click
+  // "开启软件分流" again after each deploy.
+  if (!isSmokeTest && !capturePreviewDir) {
+    void restoreTunAfterLaunch(mainCtx).catch(() => {});
+  }
   initSubscriptionAutoRefresher(mainCtx);
   startAssetAutoRotation(mainCtx);
   initAppUpdater(mainCtx, userDataDir);

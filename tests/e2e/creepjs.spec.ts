@@ -99,7 +99,8 @@ async function measureCreepJs(options: { ultimateStealth: boolean }): Promise<vo
   const tabPage = await findPage(
     session.browser,
     (url) => url.startsWith(CREEPJS_URL),
-    25_000
+    25_000,
+    { cdpPort: session.profile.cdpPort }
   ).catch((err: unknown) => {
     test.skip(
       true,

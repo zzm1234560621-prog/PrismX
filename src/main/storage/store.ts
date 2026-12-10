@@ -78,6 +78,8 @@ export function createDefaultTunSettings(platform: NodeJS.Platform = process.pla
     ipv4OnlyDns: true,
     blockQuicOnProxy: true,
     bypassCn: false,
+    restoreOnLaunch: true,
+    adoptProxyPorts: true,
   };
 }
 
@@ -277,6 +279,14 @@ function sanitizeTunSettings(
         ? value['blockQuicOnProxy']
         : defaults.blockQuicOnProxy,
     bypassCn: typeof value['bypassCn'] === 'boolean' ? value['bypassCn'] : defaults.bypassCn,
+    restoreOnLaunch:
+      typeof value['restoreOnLaunch'] === 'boolean'
+        ? value['restoreOnLaunch']
+        : defaults.restoreOnLaunch,
+    adoptProxyPorts:
+      typeof value['adoptProxyPorts'] === 'boolean'
+        ? value['adoptProxyPorts']
+        : defaults.adoptProxyPorts,
   };
 }
 

@@ -587,6 +587,18 @@ export interface TunSettings {
   ipv4OnlyDns?: boolean;
   blockQuicOnProxy?: boolean;
   bypassCn?: boolean;
+  /**
+   * Remember the last switch state and re-apply it on the next launch.
+   * Defaults to true: a TUN session that was on when the app quit is expected
+   * to come back on, instead of every deploy starting from "off".
+   */
+  restoreOnLaunch?: boolean;
+  /**
+   * Master switch for adopting another proxy client's loopback ports into TUN
+   * (so already-running apps such as Antigravity keep working through it).
+   * `false` means PrismX never adopts a foreign port; defaults to true.
+   */
+  adoptProxyPorts?: boolean;
 }
 
 export interface EnvProxyEntry {
