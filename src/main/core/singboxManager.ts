@@ -1133,7 +1133,7 @@ export class SingboxManager {
     nodes: ProxyNode[],
     rules: AppRouteRule[],
     tunSettings: TunSettings,
-    options?: { adoptCandidatePorts?: number[] }
+    options?: { adoptCandidatePorts?: number[]; force?: boolean }
   ): Promise<CoreStatus> {
     return this.enqueue('tun', () =>
       this.startTunUnlocked(nodes, rules, tunSettings, options)
@@ -1148,7 +1148,7 @@ export class SingboxManager {
     nodes: ProxyNode[],
     rules: AppRouteRule[],
     tunSettings: TunSettings,
-    options?: { adoptCandidatePorts?: number[] }
+    options?: { adoptCandidatePorts?: number[]; force?: boolean }
   ): Promise<CoreStatus> {
     return this.enqueue('tun', () =>
       this.reloadTunUnlocked(nodes, rules, tunSettings, options)
@@ -1159,7 +1159,7 @@ export class SingboxManager {
     nodes: ProxyNode[],
     rules: AppRouteRule[],
     tunSettings: TunSettings,
-    options?: { adoptCandidatePorts?: number[] }
+    options?: { adoptCandidatePorts?: number[]; force?: boolean }
   ): Promise<CoreStatus> {
     this.ensureSingbox();
     await this.stopTunUnlocked();
@@ -1248,7 +1248,7 @@ export class SingboxManager {
     nodes: ProxyNode[],
     rules: AppRouteRule[],
     tunSettings: TunSettings,
-    options?: { adoptCandidatePorts?: number[] }
+    options?: { adoptCandidatePorts?: number[]; force?: boolean }
   ): Promise<CoreStatus> {
     const clashApi = this.tunClashApi ?? (await this.allocateClashApiEndpoint());
     const adoptPorts =
@@ -1278,7 +1278,7 @@ export class SingboxManager {
       }
     );
     const fingerprint = JSON.stringify(config);
-    if (this.tunMode !== 'none' && fingerprint === this.tunConfigFingerprint) {
+    if (!options?.force && this.tunMode !== 'none' && fingerprint === this.tunConfigFingerprint) {
       // Restarting sing-box for a config that did not change is pure downtime:
       // every connection through the TUN dies for ~5s while the old process is
       // killed and the new one binds. Health checks used to trigger exactly

@@ -45,7 +45,7 @@ import { applyAutoLaunchSetting, isLaunchedMinimized } from './system/autoLaunch
 import { describeSecretStorage } from './system/secretStorage';
 import { getInstalledApps, registerAppsIpc } from './ipc/apps';
 import { disposeAppUpdater, initAppUpdater, registerSystemIpc, startUpdateScheduler, syncAllSessionsExtensions } from './ipc/system';
-import { assertAssetConcurrency, clearStartupHealthTimer, flushCoreConnections, expireAssets, findAssetByRuntimeId, getRuntimeNodes, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, registerRouterIpc, startAssetAutoRotation, startBrowserCoreSafely, stopAssetAutoRotation } from './ipc/router';
+import { assertAssetConcurrency, clearStartupHealthTimer, recoverTunAfterResume, expireAssets, findAssetByRuntimeId, getRuntimeNodes, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, registerRouterIpc, startAssetAutoRotation, startBrowserCoreSafely, stopAssetAutoRotation } from './ipc/router';
 import { registerBrowserIpc } from './ipc/browser';
 import { createBrowserWindow, destroyTray, hasTray, initSystemTray, persistSessionSnapshot, pruneStalePartitions, refreshSystemTray, resolveRendererHtml, restoreOrCreateMainWindow, setupApplicationMenu } from './system/appShell';
 
@@ -845,7 +845,7 @@ async function initApp(): Promise<void> {
       // Small delay: the interface is not necessarily usable the instant the
       // power event fires, and a flush during that window just fails again.
       setTimeout(() => {
-        void flushCoreConnections().catch(() => {});
+        void recoverTunAfterResume().catch(() => {});
       }, 2500).unref?.();
     });
   }

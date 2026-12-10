@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import { dialog, ipcMain, net } from 'electron';
 import { resolveTargetNode } from '../../shared/countryGroups';
 import { assetRuntimeNodeId, buildExtractedAssetPatch, isAssetUsable, makeAssetSessionId, parseAssetImport, selectAssetsDueForRotation, shouldExpireAsset, shouldRotateAfterFailures } from '../../shared/proxyAsset';
@@ -717,6 +718,50 @@ export async function flushCoreConnections(): Promise<void> {
     client.closeConnection(endpoints.browser).catch(() => {}),
     client.closeConnection(endpoints.tun).catch(() => {}),
   ]);
+}
+
+/** True once a physical interface holds a real (non-link-local) IPv4 address. */
+function hasUsablePhysicalIpv4(): boolean {
+  const interfaces = os.networkInterfaces() as Record<string, Array<{ family: string | number; internal: boolean; address: string }> | undefined>;
+  for (const [name, entries] of Object.entries(interfaces)) {
+    if (/PrismXTUN|prismx0|wintun/i.test(name)) continue;
+    for (const entry of entries ?? []) {
+      const isV4 = entry.family === 'IPv4' || (entry.family as unknown as number) === 4;
+      if (!isV4 || entry.internal) continue;
+      if (entry.address.startsWith('169.254.')) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Restores the tunnel after Modern Standby.
+ *
+ * Flushing connections alone is not enough: when the machine sleeps the Wi-Fi
+ * adapter drops its address, and on resume sing-box's `auto_detect_interface`
+ * stays bound to an interface that no longer holds the old address. Every TUN
+ * dial then fails until it re-detects on its own, which took ~40s on a real
+ * machine -- long enough that WeChat has already given up.
+ *
+ * So: wait until the physical adapter actually has an address again, drop the
+ * stale connections, then force a core restart so the interface binding is
+ * rebuilt. `force` bypasses the "config unchanged, skip reload" optimisation,
+ * because here the config is fine and the process state is what is stale.
+ */
+export async function recoverTunAfterResume(): Promise<void> {
+  if (!mainCtx) return;
+  const deadline = Date.now() + 30_000;
+  while (!hasUsablePhysicalIpv4() && Date.now() < deadline) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 400));
+  }
+  await flushCoreConnections().catch(() => {});
+  if (!mainCtx.singbox.getStatus().tunRunning) return;
+  await mainCtx.singbox
+    .reloadTun(getRuntimeNodes(mainCtx), mainCtx.store.getAppRules(), mainCtx.store.getTunSettings(), {
+      force: true,
+    })
+    .catch(() => {});
 }
 
 export function clearStartupHealthTimer(): void {
