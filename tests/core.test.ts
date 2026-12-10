@@ -38,7 +38,7 @@ import { getNodeSecurityWarnings } from '../src/shared/nodeSecurity.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { lookupExitInfo, measureNodeDownloadSpeed } from '../src/main/core/nodeTester.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { CN_BYPASS_DOMAIN_SUFFIXES, COUNTRY_AUTO_PORT_START, FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, MAC_DEFAULT_DIRECT_DNS, TUN_DNS_ADDRESS, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, computeCountryAutoPorts, matchRuleToProcess, stringifySingboxConfig, validateOutboundNodeForSingbox } from '../src/main/core/configBuilder.ts';
+import { CN_BYPASS_DOMAIN_SUFFIXES, COUNTRY_AUTO_PORT_START, FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, MAC_DEFAULT_DIRECT_DNS, TUN_DNS_ADDRESS, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, computeCountryAutoPorts, extractDedicatedAppDirPrefix, matchRuleToProcess, stringifySingboxConfig, validateOutboundNodeForSingbox } from '../src/main/core/configBuilder.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { allocateLocalPort, decodeBase64Flexible, isValidRealityPublicKey, parseProxyInput } from '../src/main/parsers/proxyParser.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -4992,6 +4992,85 @@ resolver #1
 
     if (SINGBOX_AVAILABLE) {
       assertCheckOk(runSingboxCheck(safariTunCfg, 'darwin-safari-tun'), 'macOS Safari TUN config');
+    }
+  });
+
+  test('install-dir rules keep matching after an app updates into a new version folder', () => {
+    // Gemini/VS Code/Discord (Electron) install into `app-<version>\`, Chrome
+    // into `Application\<version>\`. The rule stores the full exe path, and the
+    // install-dir prefix derived from it used to keep the version segment --
+    // so after the app updated itself the rule silently stopped matching and
+    // the app fell back to the default outbound ("Gemini 突然离线").
+    const [nodeA] = parseClean(vlessRealityUri());
+    const geminiDir = 'C:\\Users\\zzm12\\AppData\\Local\\Google\\Gemini';
+    const oldGemini = `${geminiDir}\\app-1.24.1\\Gemini.exe`;
+    const newGemini = `${geminiDir}\\app-1.26.0\\Gemini.exe`;
+
+    const prefix = extractDedicatedAppDirPrefix(oldGemini);
+    assert.ok(prefix);
+    assert.equal(prefix.prefix, `${geminiDir}\\`);
+    assert.equal(prefix.prefixLen, geminiDir.length);
+
+    const geminiRule: AppRouteRule = {
+      id: 'rule_gemini',
+      enabled: true,
+      label: 'Gemini',
+      matchType: 'process_path',
+      matchValue: oldGemini,
+      targetNodeId: nodeA.id,
+    };
+    assert.deepEqual(
+      matchRuleToProcess(geminiRule, newGemini, 'Gemini.exe'),
+      { tier: 1, prefixLen: prefix.prefixLen },
+      'the updated binary must still match the rule saved against the old version folder'
+    );
+
+    // Chrome keeps its binary one level deeper: Application\<version>\chrome.exe.
+    const chromeAppDir = 'C:\\Program Files\\Google\\Chrome\\Application';
+    assert.deepEqual(
+      extractDedicatedAppDirPrefix(`${chromeAppDir}\\123.0.6312.86\\chrome.exe`),
+      {
+        prefix: `${chromeAppDir}\\`,
+        prefixLen: chromeAppDir.length,
+        caseInsensitive: true,
+      }
+    );
+
+    // A plain install dir (no version segment) must be left untouched.
+    assert.equal(
+      extractDedicatedAppDirPrefix('C:\\Users\\zzm12\\AppData\\Local\\Programs\\PrismX\\PrismX.exe')?.prefix,
+      'C:\\Users\\zzm12\\AppData\\Local\\Programs\\PrismX\\'
+    );
+
+    // Stripping must never collapse the prefix to a shared root: a binary that
+    // lives directly under `Program Files\<version>\` has no dedicated dir.
+    assert.equal(
+      extractDedicatedAppDirPrefix('C:\\Program Files\\1.2.3\\app.exe'),
+      null
+    );
+
+    // The emitted TUN rule must carry the version-free regex, which is what
+    // actually makes an already-saved rule work again after the update.
+    const tunCfg = buildTunConfig(
+      [nodeA],
+      [geminiRule],
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, ipv4OnlyDns: true },
+      'win32'
+    );
+    const regexes = tunCfg.route.rules.flatMap((rule) => {
+      const value = (rule as Record<string, unknown>).process_path_regex;
+      return Array.isArray(value) ? (value as string[]) : [];
+    });
+    assert.ok(
+      regexes.includes(`(?i)^${geminiDir.replace(/\\/g, '\\\\')}\\\\`),
+      `expected a version-free install-dir regex, got: ${JSON.stringify(regexes)}`
+    );
+    assert.ok(
+      !regexes.some((rx) => rx.includes('app-1.24.1')),
+      'the generated regex must not be pinned to the version that was installed when the rule was created'
+    );
+    if (SINGBOX_AVAILABLE) {
+      assertCheckOk(runSingboxCheck(tunCfg, 'win-versioned-app'), 'TUN config with a version-free app rule');
     }
   });
 

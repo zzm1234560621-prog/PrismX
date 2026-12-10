@@ -429,10 +429,50 @@ export interface DedicatedAppDirPrefix {
 }
 
 /**
+ * Version-looking install directory segments: `app-1.24.1` (Gemini / Electron
+ * auto-updaters), `123.0.6312.86` (Chrome's `Application\<version>`),
+ * `2.3.1-beta.2`, `v2.3`.
+ */
+const VERSION_SEGMENT_RE =
+  /^(?:app-)?v?\d+(?:[._]\d+)+(?:[-+][0-9A-Za-z._-]+)?$/i;
+
+function isVersionSegment(segment: string): boolean {
+  return VERSION_SEGMENT_RE.test(segment);
+}
+
+/**
+ * Drops trailing version directory segments from a Windows install dir.
+ *
+ * Electron/Chrome auto-updaters install into a fresh versioned folder on every
+ * update (`…\Google\Gemini\app-1.24.1\` -> `…\Google\Gemini\app-1.26.0\`,
+ * `…\Chrome\Application\123.0.6312.86\`). A rule pinned to the old full path
+ * then stops matching the new binary, silently falls back to the default
+ * outbound, and the app behaves as if it has no network -- which is exactly how
+ * "Gemini 昨天还好好的，今天突然离线" happens. Stripping the version makes the
+ * derived install-dir prefix survive updates.
+ */
+function stripVersionedTail(dir: string): string | null {
+  const parts = dir.split('\\');
+  let index = parts.length - 1;
+  let stripped = false;
+  while (index > 0 && isVersionSegment(parts[index] ?? '')) {
+    index -= 1;
+    stripped = true;
+  }
+  if (!stripped) return null;
+  const next = parts.slice(0, index + 1).join('\\');
+  // Never collapse to a drive root (`C:`) or an empty prefix.
+  return next.length > 2 ? next : null;
+}
+
+/**
  * When a rule pins an app by its full `process_path` inside a dedicated install
  * folder or macOS `.app` bundle, match helper subprocesses inside that folder
  * too (e.g. Electron workers or `resources\bin\language_server.exe`), while
  * refusing shared system/temp/package-manager roots.
+ *
+ * A trailing version directory is stripped first (see `stripVersionedTail`), so
+ * the prefix keeps matching after the app updates itself in place.
  *
  * Exported so the live connection matcher in `clashApiClient` can apply the
  * exact same tier-1 precedence without duplicating the (subtle) directory rules.
@@ -444,8 +484,10 @@ export function extractDedicatedAppDirPrefix(exePath: string): DedicatedAppDirPr
     const normalized = exePath.replace(/\//g, '\\');
     const lastSep = normalized.lastIndexOf('\\');
     if (lastSep <= 2) return null;
-    const dir = normalized.slice(0, lastSep).replace(/\\+$/, '');
-    if (!dir || GENERIC_SHARED_DIRS_RE.test(dir)) return null;
+    let dir = normalized.slice(0, lastSep).replace(/\\+$/, '');
+    if (!dir) return null;
+    dir = stripVersionedTail(dir) ?? dir;
+    if (GENERIC_SHARED_DIRS_RE.test(dir)) return null;
     return { prefix: `${dir}\\`, prefixLen: dir.length, caseInsensitive: true };
   }
 
