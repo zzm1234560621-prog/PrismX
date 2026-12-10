@@ -12,6 +12,29 @@ let mainCtx: MainCtx;
 let cachedInstalledApps: InstalledAppInfo[] | null = null;
 let pendingAppScan: Promise<InstalledAppInfo[]> | null = null;
 
+/**
+ * Rebuilds the tunnel after a routing-rule change without making the caller wait.
+ *
+ * Every add/edit/delete has to restart the TUN core (sing-box has no hot reload
+ * for TUN), which takes several seconds and drops every connection. Awaiting
+ * that inside the IPC handler is what made "delete a rule" feel like a hang: the
+ * list only refreshed after the whole restart finished. Kick it off in the
+ * background, broadcast the new state immediately, and let the UI move on while
+ * the tunnel catches up.
+ */
+function rebuildTunAfterRuleChange(ctx: MainCtx): void {
+  if (!ctx.singbox.getStatus().tunRunning) return;
+  void ctx.singbox
+    .reloadTun(ctx.getRuntimeNodes(), ctx.store.getAppRules(), ctx.store.getTunSettings())
+    .catch((err) => {
+      ctx.appendAppLog(
+        'warn',
+        `规则变更后重建 TUN 失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    })
+    .finally(() => ctx.broadcastState());
+}
+
 export async function getInstalledApps(forceRefresh = false): Promise<InstalledAppInfo[]> {
   if (!forceRefresh && cachedInstalledApps) {
     return cachedInstalledApps;
@@ -107,29 +130,23 @@ export function registerAppsIpc(ctx: MainCtx): void {
       id: `rule_${crypto.randomBytes(5).toString('hex')}`,
     };
     mainCtx.store.setAppRules([...mainCtx.store.getAppRules(), newRule]);
-    if (mainCtx.singbox.getStatus().tunRunning) {
-      await mainCtx.singbox.reloadTun(mainCtx.getRuntimeNodes(), mainCtx.store.getAppRules(), mainCtx.store.getTunSettings());
-    }
     mainCtx.ensureTargetFreshInBackground(newRule.targetNodeId);
     mainCtx.broadcastState();
+    rebuildTunAfterRuleChange(mainCtx);
     return newRule;
   });
 
   ipcMain.handle('apps:updateRule', async (_event, rule: AppRouteRule) => {
     mainCtx.store.setAppRules(mainCtx.store.getAppRules().map((r) => (r.id === rule.id ? rule : r)));
-    if (mainCtx.singbox.getStatus().tunRunning) {
-      await mainCtx.singbox.reloadTun(mainCtx.getRuntimeNodes(), mainCtx.store.getAppRules(), mainCtx.store.getTunSettings());
-    }
     mainCtx.ensureTargetFreshInBackground(rule.targetNodeId);
     mainCtx.broadcastState();
+    rebuildTunAfterRuleChange(mainCtx);
   });
 
   ipcMain.handle('apps:deleteRule', async (_event, ruleId: string) => {
     mainCtx.store.setAppRules(mainCtx.store.getAppRules().filter((r) => r.id !== ruleId));
-    if (mainCtx.singbox.getStatus().tunRunning) {
-      await mainCtx.singbox.reloadTun(mainCtx.getRuntimeNodes(), mainCtx.store.getAppRules(), mainCtx.store.getTunSettings());
-    }
     mainCtx.broadcastState();
+    rebuildTunAfterRuleChange(mainCtx);
   });
 
   ipcMain.handle('apps:exportRules', async (event) => {
@@ -168,10 +185,8 @@ export function registerAppsIpc(ctx: MainCtx): void {
     const rawJson = fs.readFileSync(res.filePaths[0], 'utf8');
     const merged = parseAndMergeAppRules(rawJson, mainCtx.store.getAppRules(), mainCtx.getRuntimeNodes(), mode);
     mainCtx.store.setAppRules(merged.rules);
-    if (mainCtx.singbox.getStatus().tunRunning) {
-      await mainCtx.singbox.reloadTun(mainCtx.getRuntimeNodes(), mainCtx.store.getAppRules(), mainCtx.store.getTunSettings());
-    }
     mainCtx.broadcastState();
+    rebuildTunAfterRuleChange(mainCtx);
     mainCtx.appendAppLog(
       'info',
       `导入软件规则：新增 ${merged.added}，更新 ${merged.updated}，跳过 ${merged.skipped}`

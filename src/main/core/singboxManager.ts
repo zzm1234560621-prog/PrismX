@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -128,20 +128,47 @@ export function detectRivalProxyClientFromTasklistCsv(csv: string): string | nul
   return null;
 }
 
-/** Runs `tasklist` once and reports a rival proxy client, if any. */
-function detectRivalProxyClient(): string | null {
-  try {
-    const csv = execFileSync('tasklist.exe', ['/fo', 'csv', '/nh'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 5000,
-    });
-    return detectRivalProxyClientFromTasklistCsv(csv);
-  } catch {
-    // No tasklist (or it timed out): fall through and keep the previous
-    // behaviour rather than refusing to start a TUN session.
-    return null;
+/**
+ * How long a rival-client probe stays valid.
+ *
+ * The probe spawns `tasklist.exe`, which on a busy machine takes 1-3 seconds.
+ * It used to run *synchronously* from every TUN start/reload, which froze the
+ * Electron main thread long enough for Windows to paint "Not Responding" --
+ * deleting a routing rule (which rebuilds the tunnel) felt like a hang. A few
+ * seconds of staleness is harmless: the check exists to avoid stealing a port
+ * from a client that is already running, not to race one that starts mid-reload.
+ */
+const RIVAL_PROBE_CACHE_MS = 5_000;
+
+let rivalProbeCache: { at: number; rival: string | null } | null = null;
+
+/** Runs `tasklist` once (asynchronously, briefly cached) and reports a rival proxy client. */
+function detectRivalProxyClient(): Promise<string | null> {
+  if (rivalProbeCache && Date.now() - rivalProbeCache.at < RIVAL_PROBE_CACHE_MS) {
+    return Promise.resolve(rivalProbeCache.rival);
   }
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        'tasklist.exe',
+        ['/fo', 'csv', '/nh'],
+        { encoding: 'utf8', windowsHide: true, timeout: 4000 },
+        (error, stdout) => {
+          // No tasklist (or it timed out): fall through and keep the previous
+          // behaviour rather than refusing to start a TUN session.
+          if (error) {
+            resolve(null);
+            return;
+          }
+          const rival = detectRivalProxyClientFromTasklistCsv(String(stdout ?? ''));
+          rivalProbeCache = { at: Date.now(), rival };
+          resolve(rival);
+        }
+      );
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
 function errorMessage(error: unknown): string {
@@ -1109,7 +1136,7 @@ export class SingboxManager {
     // appears later, this returns [] and the next reload drops the adopted
     // inbounds again.
     if (process.platform === 'win32') {
-      const rival = detectRivalProxyClient();
+      const rival = await detectRivalProxyClient();
       if (rival) {
         const hadAdopted = alreadyAdopted.length > 0;
         if (hadAdopted || candidates.length > 0) {
