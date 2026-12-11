@@ -690,6 +690,8 @@ export class SingboxManager {
   private macDirectDnsServer?: string;
   private adoptedProxyPorts: number[] = [];
   private forwardingLoopWarned = false;
+  /** Throttle for the auto-repair triggered by sing-box's forwarding warning. */
+  private forwardingGuardAt = 0;
   private logTailTimer?: NodeJS.Timeout;
   private logTailOffset = 0;
   private shuttingDown = false;
@@ -2319,18 +2321,48 @@ export class SingboxManager {
       // a broken listener must never break core management
     }
 
-    if (
-      source === 'tun-core' &&
-      !this.forwardingLoopWarned &&
-      /forwarding is enabled on/i.test(message)
-    ) {
-      this.forwardingLoopWarned = true;
-      this.appendLog(
-        'tun-core',
-        'warn',
-        '检测到 Windows 物理网卡开启了 IP 转发（如移动热点 / ICS / 虚拟交换机），会导致 TUN 出口回环断网；请重启 TUN 或关闭移动热点'
-      );
+    if (source === 'tun-core' && /forwarding is enabled on/i.test(message)) {
+      this.handleForwardingLoopWarning();
     }
+  }
+
+  /**
+   * Repairs the Windows "forwarding enabled -> TUN loop" state when sing-box
+   * reports it.
+   *
+   * With IP forwarding enabled on the egress adapter, Windows ignores the
+   * outbound's interface binding: sing-box's own dials are routed back into
+   * PrismXTUN and the machine loses the network a few seconds after the tunnel
+   * looked healthy. The guard runs before every start, but a cold boot can bring
+   * the Wi-Fi adapter up (with forwarding enabled) *after* that, and then this
+   * warning is the only signal. Re-apply the guard instead of only telling the
+   * user to restart the tunnel.
+   */
+  private handleForwardingLoopWarning(): void {
+    if (process.platform !== 'win32') return;
+    // sing-box repeats the warning per adapter and per family.
+    const now = Date.now();
+    if (now - this.forwardingGuardAt < 45_000) return;
+    this.forwardingGuardAt = now;
+    const auth = this.helperAuth;
+    void (async () => {
+      try {
+        if (this.tunMode === 'helper' && auth) {
+          await this.requestTunHelper<{ disabled?: number }>(auth, 'POST', '/forwarding', {}, 12_000);
+        } else if (this.tunMode === 'direct') {
+          await this.suspendWindowsForwarding();
+        } else {
+          return;
+        }
+        this.appendLog(
+          'tun-core',
+          'info',
+          '检测到 Windows 网卡转发导致 TUN 回环，已自动关闭相关网卡的 IP 转发',
+        );
+      } catch (err) {
+        this.appendLog('tun-core', 'warn', `自动关闭网卡转发失败: ${errorMessage(err)}`);
+      }
+    })();
   }
 
   private emitStatus(): void {

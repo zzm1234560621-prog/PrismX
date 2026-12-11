@@ -577,9 +577,14 @@ function queryForwardingInterfaces() {
  * PrismXTUN. Temporarily disable forwarding in the memory-only `active` store
  * while TUN owns the default route, then restore it on stop.
  */
-function suspendWindowsForwarding() {
-  if (process.platform !== 'win32') return;
+function suspendWindowsForwarding(force = false) {
+  if (process.platform !== 'win32') return 0;
+  // A re-check must not trust the 30s cache: the point of re-running it is that
+  // an adapter changed state since the last probe (e.g. Wi-Fi finished
+  // connecting after the tunnel came up).
+  if (force) forwardingProbeCache = { at: 0, interfaces: [] };
 
+  let disabled = 0;
   for (const item of queryForwardingInterfaces()) {
     const { index, alias, family } = item;
     try {
@@ -591,6 +596,7 @@ function suspendWindowsForwarding() {
       if (!suspendedForwarding.some((e) => e.index === index && e.family === family)) {
         suspendedForwarding.push({ index, alias, family });
       }
+      disabled += 1;
       logLine(
         `[helper] temporarily disabled ${family} forwarding on ${alias} (ifIndex=${index}) to prevent Windows TUN routing loop`
       );
@@ -599,6 +605,45 @@ function suspendWindowsForwarding() {
         `[helper] failed to disable ${family} forwarding on ${alias} (ifIndex=${index}): ${err.message}`
       );
     }
+  }
+  return disabled;
+}
+
+/**
+ * Re-applies the forwarding guard shortly after the tunnel starts.
+ *
+ * The guard runs once before the first core start, but on a cold boot the Wi-Fi
+ * adapter often finishes connecting *after* that: it comes up with forwarding
+ * enabled, Windows then ignores sing-box's interface binding, its own outbound
+ * dials are routed back into PrismXTUN, and the machine loses the network a few
+ * seconds after the tunnel looked fine. Re-probing at fixed intervals covers
+ * that ordering without waiting for the user to notice.
+ */
+const FORWARDING_RECHECK_DELAYS_MS = [8_000, 25_000, 60_000];
+const forwardingRecheckTimers = [];
+
+function clearForwardingRechecks() {
+  for (const timer of forwardingRecheckTimers.splice(0, forwardingRecheckTimers.length)) {
+    clearTimeout(timer);
+  }
+}
+
+function scheduleForwardingRechecks() {
+  if (process.platform !== 'win32') return;
+  clearForwardingRechecks();
+  for (const delay of FORWARDING_RECHECK_DELAYS_MS) {
+    const timer = setTimeout(() => {
+      const index = forwardingRecheckTimers.indexOf(timer);
+      if (index >= 0) forwardingRecheckTimers.splice(index, 1);
+      if (stopping || exiting) return;
+      try {
+        suspendWindowsForwarding(true);
+      } catch (err) {
+        logLine(`[helper] forwarding re-check failed: ${err.message}`);
+      }
+    }, delay);
+    if (typeof timer.unref === 'function') timer.unref();
+    forwardingRecheckTimers.push(timer);
   }
 }
 
@@ -1009,8 +1054,9 @@ async function handleReload(res) {
       }
     }
 
-    suspendWindowsForwarding();
+    suspendWindowsForwarding(true);
     const record = spawnSingbox();
+    scheduleForwardingRechecks();
     if (record) {
       lastError = null;
       if (isRunning()) setupMacTunDns();
@@ -1036,6 +1082,7 @@ async function handleReload(res) {
 
 function handleStop(res) {
   stopping = true;
+  clearForwardingRechecks();
   logLine('[helper] stop requested');
 
   // A reload queued behind the running one will never execute now; answer it so
@@ -1105,6 +1152,17 @@ server = http.createServer((req, res) => {
     return;
   }
 
+  if (pathname === '/forwarding') {
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { ok: false, error: 'method not allowed' });
+      return;
+    }
+    req.resume();
+    const disabled = suspendWindowsForwarding(true);
+    sendJson(res, 200, { ok: true, disabled });
+    return;
+  }
+
   if (pathname === '/stop') {
     if (req.method !== 'POST') {
       sendJson(res, 405, { ok: false, error: 'method not allowed' });
@@ -1163,6 +1221,7 @@ function start() {
   if (isRunning()) {
     setupMacTunDns();
   }
+  scheduleForwardingRechecks();
 
   server.listen(0, '127.0.0.1', () => {
     const address = server.address();
