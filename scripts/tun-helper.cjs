@@ -507,7 +507,11 @@ function schedulePostStartDnsFlush() {
  * barely changes between reloads, so the discovery is cached and only the
  * (fast, idempotent) `netsh` disable is re-applied per reload.
  */
-const FORWARDING_PROBE_TIMEOUT_MS = 1500;
+// Under load a cold powershell.exe regularly needs more than 1.5s (the field log
+// shows spawnSync powershell.exe ETIMEDOUT right when the tunnel came up), and a
+// failed probe means forwarding stays enabled -- i.e. every dial loops back into
+// PrismXTUN. Give it a real budget; the result is cached for 30s anyway.
+const FORWARDING_PROBE_TIMEOUT_MS = 8000;
 const FORWARDING_PROBE_CACHE_MS = 30_000;
 let forwardingProbeCache = { at: 0, interfaces: [] };
 
@@ -516,32 +520,42 @@ function queryForwardingInterfaces() {
     return forwardingProbeCache.interfaces;
   }
 
+  // One `Get-NetRoute` (fast) + one `Get-NetIPInterface` (slow, ~2.4s here) and an
+  // in-memory intersect. The previous version called Get-NetIPInterface once per
+  // default-route index, which measured 4.5s on this machine -- longer than the
+  // 1.5s budget, so the guard silently never ran and the tunnel looped.
   const psScript = [
-    "$idxs = Get-NetRoute -DestinationPrefix '0.0.0.0/0','::/0' -ErrorAction SilentlyContinue |",
+    "$idxs = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0','::/0' -ErrorAction SilentlyContinue |",
     "  Where-Object { $_.InterfaceAlias -ne 'PrismXTUN' } |",
-    '  Select-Object -ExpandProperty InterfaceIndex -Unique;',
-    '$hits = @();',
-    'foreach ($i in $idxs) {',
-    '  Get-NetIPInterface -InterfaceIndex $i -ErrorAction SilentlyContinue |',
-    "    Where-Object { $_.Forwarding -eq 'Enabled' } |",
-    '    ForEach-Object {',
-    '      $hits += [PSCustomObject]@{ index = [int]$_.InterfaceIndex; alias = [string]$_.InterfaceAlias; family = [string]$_.AddressFamily }',
-    '    }',
-    '};',
+    '  Select-Object -ExpandProperty InterfaceIndex -Unique);',
+    '$hits = @(Get-NetIPInterface -Forwarding Enabled -ErrorAction SilentlyContinue |',
+    '  Where-Object { $idxs -contains $_.InterfaceIndex } |',
+    '  ForEach-Object {',
+    '    [PSCustomObject]@{ index = [int]$_.InterfaceIndex; alias = [string]$_.InterfaceAlias; family = [string]$_.AddressFamily }',
+    '  });',
     "if ($hits.Count -gt 0) { ConvertTo-Json -InputObject @($hits) -Compress } else { '[]' }",
   ].join(' ');
 
   let raw = '';
-  try {
-    raw = execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
-      { timeout: FORWARDING_PROBE_TIMEOUT_MS, windowsHide: true, encoding: 'utf8' }
-    ).trim();
-  } catch (err) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= 1; attempt += 1) {
+    try {
+      raw = execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+        { timeout: FORWARDING_PROBE_TIMEOUT_MS, windowsHide: true, encoding: 'utf8' }
+      ).trim();
+      lastError = null;
+      break;
+    } catch (err) {
+      lastError = err;
+      raw = '';
+    }
+  }
+  if (lastError) {
     // Do not cache a failed probe: the adapters may well need suspending once
     // PowerShell is responsive again.
-    logLine(`[helper] failed to query interface forwarding state: ${err.message}`);
+    logLine(`[helper] failed to query interface forwarding state: ${lastError.message}`);
     return forwardingProbeCache.interfaces;
   }
 
@@ -584,8 +598,18 @@ function suspendWindowsForwarding(force = false) {
   // connecting after the tunnel came up).
   if (force) forwardingProbeCache = { at: 0, interfaces: [] };
 
+  const probed = queryForwardingInterfaces();
+  // PowerShell can still time out under load. The egress adapters rarely change,
+  // so rather than leave forwarding enabled (which makes every dial loop back
+  // into PrismXTUN and kills the machine's network) re-apply the disable to the
+  // adapters we already know about.
+  if (probed.length === 0 && suspendedForwarding.length > 0) {
+    logLine('[helper] forwarding probe unavailable; re-applying the previous disable list');
+  }
+  const targets = probed.length > 0 ? probed : suspendedForwarding;
+
   let disabled = 0;
-  for (const item of queryForwardingInterfaces()) {
+  for (const item of targets) {
     const { index, alias, family } = item;
     try {
       execFileSync(
