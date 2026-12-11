@@ -6395,10 +6395,7 @@ describe('StateStore never silently destroys an unreadable state file', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-state-corrupt-'));
     try {
       const statePath = path.join(dir, 'state.json');
-      // A UTF-8 BOM is what `Set-Content -Encoding UTF8` (Windows PowerShell 5.1)
-      // writes, and JSON.parse rejects it -- the exact way a hand-edited file
-      // used to wipe itself on the next launch.
-      const corrupted = `\uFEFF${JSON.stringify({ nodes: [{ id: 'node_keepme' }] })}`;
+      const corrupted = '{"nodes":[{"id":"node_keepme"';
       fs.writeFileSync(statePath, corrupted, 'utf8');
 
       const store = new StateStore(dir);
@@ -6408,6 +6405,25 @@ describe('StateStore never silently destroys an unreadable state file', () => {
       const quarantined = fs.readdirSync(dir).filter((name) => name.startsWith('state.json.corrupt-'));
       assert.equal(quarantined.length, 1, 'the unreadable file must be preserved');
       assert.equal(fs.readFileSync(path.join(dir, quarantined[0]), 'utf8'), corrupted);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('loads a UTF-8 BOM-prefixed state file cleanly without quarantining it', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-state-bom-'));
+    try {
+      const statePath = path.join(dir, 'state.json');
+      // Windows PowerShell 5.1 `Set-Content -Encoding UTF8` prepends a UTF-8 BOM.
+      const withBom = `\uFEFF${JSON.stringify({ browserSettings: { searchEngine: 'duckduckgo' } })}`;
+      fs.writeFileSync(statePath, withBom, 'utf8');
+
+      const store = new StateStore(dir);
+      store.load();
+      assert.equal(store.getBrowserSettings().searchEngine, 'duckduckgo');
+      const quarantined = fs.readdirSync(dir).filter((name) => name.startsWith('state.json.corrupt-'));
+      assert.equal(quarantined.length, 0, 'BOM-prefixed valid JSON must not be quarantined');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -6465,6 +6481,15 @@ describe('StateStore never silently destroys an unreadable state file', () => {
       );
       const tunInbound = cfg.inbounds.find((i) => i.type === 'tun');
       assert.equal(tunInbound?.mtu, 1420, 'the configured MTU must reach the generated config');
+
+      // Changing MTU in the UI while TUN is running must trigger a reload.
+      const routerSource = fs.readFileSync(
+        path.join(process.cwd(), 'src', 'main', 'ipc', 'router.ts'),
+        'utf8',
+      );
+      const keysMatch = routerSource.match(/const TUN_CONFIG_KEYS = \[([\s\S]*?)\]/);
+      assert.ok(keysMatch, 'TUN_CONFIG_KEYS declaration must exist in router.ts');
+      assert.match(keysMatch[1], /'mtu'/, 'TUN_CONFIG_KEYS must include mtu so live changes reload TUN');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

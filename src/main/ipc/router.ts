@@ -703,6 +703,7 @@ const TUN_CONFIG_KEYS = [
   'defaultOutbound',
   'strictRoute',
   'stack',
+  'mtu',
   'ipv4OnlyDns',
   'blockQuicOnProxy',
   'bypassCn',

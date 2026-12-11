@@ -946,6 +946,10 @@ export class StateStore {
       return this.getSnapshot();
     }
 
+    // Strip a leading UTF-8 BOM (e.g. from Windows PowerShell's `-Encoding UTF8`)
+    // so hand-edited state files load cleanly instead of falling back to defaults.
+    raw = raw.replace(/^\uFEFF/, '');
+
     if (raw.trim().length === 0) {
       this.quarantineUnreadableState(`${this.statePath} 为空`);
       this.state = createDefaultState();

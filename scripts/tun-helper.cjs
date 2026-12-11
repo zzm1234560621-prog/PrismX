@@ -515,8 +515,8 @@ const FORWARDING_PROBE_TIMEOUT_MS = 8000;
 const FORWARDING_PROBE_CACHE_MS = 30_000;
 let forwardingProbeCache = { at: 0, interfaces: [] };
 
-function queryForwardingInterfaces() {
-  if (Date.now() - forwardingProbeCache.at < FORWARDING_PROBE_CACHE_MS) {
+function queryForwardingInterfaces(force = false) {
+  if (!force && Date.now() - forwardingProbeCache.at < FORWARDING_PROBE_CACHE_MS) {
     return forwardingProbeCache.interfaces;
   }
 
@@ -537,26 +537,18 @@ function queryForwardingInterfaces() {
   ].join(' ');
 
   let raw = '';
-  let lastError = null;
-  for (let attempt = 1; attempt <= 1; attempt += 1) {
-    try {
-      raw = execFileSync(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
-        { timeout: FORWARDING_PROBE_TIMEOUT_MS, windowsHide: true, encoding: 'utf8' }
-      ).trim();
-      lastError = null;
-      break;
-    } catch (err) {
-      lastError = err;
-      raw = '';
-    }
-  }
-  if (lastError) {
+  try {
+    raw = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+      { timeout: FORWARDING_PROBE_TIMEOUT_MS, windowsHide: true, encoding: 'utf8' }
+    ).trim();
+  } catch (err) {
     // Do not cache a failed probe: the adapters may well need suspending once
-    // PowerShell is responsive again.
-    logLine(`[helper] failed to query interface forwarding state: ${lastError.message}`);
-    return forwardingProbeCache.interfaces;
+    // PowerShell is responsive again. Return `null` so the caller can distinguish
+    // a failed probe from a healthy probe that found zero enabled adapters.
+    logLine(`[helper] failed to query interface forwarding state: ${err.message}`);
+    return null;
   }
 
   const interfaces = [];
@@ -576,7 +568,7 @@ function queryForwardingInterfaces() {
         });
       }
     } catch {
-      return forwardingProbeCache.interfaces;
+      return null;
     }
   }
 
@@ -593,20 +585,20 @@ function queryForwardingInterfaces() {
  */
 function suspendWindowsForwarding(force = false) {
   if (process.platform !== 'win32') return 0;
-  // A re-check must not trust the 30s cache: the point of re-running it is that
-  // an adapter changed state since the last probe (e.g. Wi-Fi finished
-  // connecting after the tunnel came up).
-  if (force) forwardingProbeCache = { at: 0, interfaces: [] };
 
-  const probed = queryForwardingInterfaces();
-  // PowerShell can still time out under load. The egress adapters rarely change,
-  // so rather than leave forwarding enabled (which makes every dial loop back
-  // into PrismXTUN and kills the machine's network) re-apply the disable to the
-  // adapters we already know about.
-  if (probed.length === 0 && suspendedForwarding.length > 0) {
-    logLine('[helper] forwarding probe unavailable; re-applying the previous disable list');
+  const probed = queryForwardingInterfaces(force);
+  // PowerShell can still time out under load. Only fall back to the previous
+  // disable list when the probe actually failed (`null`), not when it succeeded
+  // and cleanly reported zero adapters with forwarding enabled (`[]`).
+  let targets;
+  if (probed === null) {
+    if (suspendedForwarding.length > 0) {
+      logLine('[helper] forwarding probe unavailable; re-applying the previous disable list');
+    }
+    targets = suspendedForwarding;
+  } else {
+    targets = probed;
   }
-  const targets = probed.length > 0 ? probed : suspendedForwarding;
 
   let disabled = 0;
   for (const item of targets) {
