@@ -978,6 +978,21 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
             </label>
 
             <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>{t('TUN MTU：', 'TUN MTU:')}</span>
+              <select
+                className="select"
+                value={String(tunSettings.mtu ?? (hostPlatform === 'win32' ? 1500 : 9000))}
+                onChange={(e) =>
+                  void api.updateTunSettings({ mtu: Number(e.target.value) }).then(onRefresh)
+                }
+              >
+                <option value="1500">{t('1500（推荐 · 标准以太网）', '1500 (recommended · standard Ethernet)')}</option>
+                <option value="1420">{t('1420（PPPoE / 手机热点）', '1420 (PPPoE / phone hotspot)')}</option>
+                <option value="9000">{t('9000（旧默认 · 大包，实测更慢）', '9000 (old default · jumbo, measured slower)')}</option>
+              </select>
+            </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>
                 {t('国家最快自动巡检：', 'Country fastest auto health check:')}
               </span>

@@ -976,7 +976,7 @@ export function buildTunConfig(
       // the tunnel entirely. Capturing IPv6 and routing it like everything else closes
       // that hole; `ipv4OnlyDns` only suppresses AAAA answers, it is not a routing policy.
       address: [TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6],
-      mtu: TUN_MTU,
+      mtu: Number.isFinite(tunSettings?.mtu) && (tunSettings.mtu ?? 0) >= 1280 ? Number(tunSettings.mtu) : TUN_MTU,
       auto_route: true,
       strict_route: strictRoute,
       stack,

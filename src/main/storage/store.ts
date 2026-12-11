@@ -72,6 +72,10 @@ export function createDefaultTunSettings(platform: NodeJS.Platform = process.pla
     defaultOutbound: 'direct',
     strictRoute: false,
     stack: defaultTunStackFor(platform),
+    // 9000 is sing-box's textbook value, but on Windows + gVisor it cost ~5x
+    // throughput in the field (every >1500B packet got retransmitted); 1500
+    // matches the real path MTU everywhere a laptop actually runs.
+    mtu: platform === 'win32' ? 1500 : 9000,
     stackMigrated: true,
     stackUserChosen: false,
     autoHealthCheckMinutes: 5,
@@ -279,6 +283,11 @@ function sanitizeTunSettings(
         ? value['blockQuicOnProxy']
         : defaults.blockQuicOnProxy,
     bypassCn: typeof value['bypassCn'] === 'boolean' ? value['bypassCn'] : defaults.bypassCn,
+    mtu: (() => {
+      const raw = value['mtu'];
+      const n = typeof raw === 'number' ? raw : Number(raw);
+      return Number.isFinite(n) && n >= 1280 && n <= 9000 ? Math.round(n) : defaults.mtu;
+    })(),
     restoreOnLaunch:
       typeof value['restoreOnLaunch'] === 'boolean'
         ? value['restoreOnLaunch']

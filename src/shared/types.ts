@@ -580,6 +580,13 @@ export interface TunSettings {
   defaultOutbound: string; // 'direct' | nodeId
   strictRoute: boolean;
   stack?: TunStack;
+  /**
+   * TUN device MTU. Windows defaults to 1500: with the gVisor stack a 9000 MTU
+   * made every packet larger than the path MTU a retransmission candidate and
+   * cut measured throughput ~5x on a real machine. Kept configurable because a
+   * few setups (jumbo-frame LANs, some VPS NATs) do better with other values.
+   */
+  mtu?: number;
   stackMigrated?: boolean;
   /** True once the user explicitly picked a stack; platform re-defaulting never overrides it. */
   stackUserChosen?: boolean;

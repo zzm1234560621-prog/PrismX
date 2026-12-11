@@ -6437,3 +6437,35 @@ describe('StateStore never silently destroys an unreadable state file', () => {
     }
   });
 });
+  test('TUN MTU defaults to the real path MTU and is configurable', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-tun-mtu-'));
+    try {
+      const store = new StateStore(dir);
+      store.load();
+      // 9000 is sing-box's textbook value but cost ~5x throughput on Windows +
+      // gVisor in the field; the platform default is the real path MTU.
+      assert.equal(store.getTunSettings().mtu, process.platform === 'win32' ? 1500 : 9000);
+
+      store.setTunSettings({ mtu: 1420 });
+      const reloaded = new StateStore(dir);
+      reloaded.load();
+      assert.equal(reloaded.getTunSettings().mtu, 1420);
+
+      // Out-of-range values are clamped back to the platform default.
+      store.setTunSettings({ mtu: 100 });
+      assert.equal(store.getTunSettings().mtu, process.platform === 'win32' ? 1500 : 9000);
+
+      const [node] = parseClean(vlessRealityUri());
+      const cfg = buildTunConfig(
+        [node],
+        [],
+        { enabled: true, defaultOutbound: 'direct', strictRoute: false, ipv4OnlyDns: true, mtu: 1420 },
+        'win32',
+      );
+      const tunInbound = cfg.inbounds.find((i) => i.type === 'tun');
+      assert.equal(tunInbound?.mtu, 1420, 'the configured MTU must reach the generated config');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
