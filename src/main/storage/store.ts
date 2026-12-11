@@ -938,7 +938,7 @@ export class StateStore {
     }
 
     if (raw.trim().length === 0) {
-      this.warn(`${this.statePath} is empty; starting from defaults.`);
+      this.quarantineUnreadableState(`${this.statePath} 为空`);
       this.state = createDefaultState();
       return this.getSnapshot();
     }
@@ -947,15 +947,15 @@ export class StateStore {
     try {
       parsed = JSON.parse(raw);
     } catch (error) {
-      this.warn(
-        `${this.statePath} contains invalid JSON (${errorMessage(error)}); starting from defaults.`,
+      this.quarantineUnreadableState(
+        `${this.statePath} 不是合法 JSON（${errorMessage(error)}）`,
       );
       this.state = createDefaultState();
       return this.getSnapshot();
     }
 
     if (!isRecord(parsed)) {
-      this.warn(`${this.statePath} does not contain a JSON object; starting from defaults.`);
+      this.quarantineUnreadableState(`${this.statePath} 不是 JSON 对象`);
       this.state = createDefaultState();
       return this.getSnapshot();
     }
@@ -1382,12 +1382,32 @@ export class StateStore {
   }
 
   /** Atomically write the current in-memory state to `state.json`. */
+  /**
+   * Keeps a copy of a state file that could not be parsed.
+   *
+   * Falling back to defaults is fine, but the *next* persist then overwrites the
+   * only copy of the user's nodes/subscriptions -- which is exactly how a
+   * hand-edited or truncated `state.json` turns into permanent data loss. Copy it
+   * aside first, then continue with defaults.
+   */
+  private quarantineUnreadableState(reason: string): void {
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const target = `${this.statePath}.corrupt-${stamp}`;
+      fs.copyFileSync(this.statePath, target);
+      this.warn(`${reason}；已将原文件保留为 ${target}，并按默认值继续运行。`);
+    } catch (error) {
+      this.warn(`${reason}；保留原文件失败（${errorMessage(error)}），按默认值继续运行。`);
+    }
+  }
+
   private persist(): void {
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
     }
     const tmpPath = `${this.statePath}.tmp`;
+    const backupPath = `${this.statePath}.bak`;
     const serialized = this.secretCodec
       ? transformStateSecrets(
           this.state,
@@ -1401,6 +1421,13 @@ export class StateStore {
 
     try {
       fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
+      // One generation of rollback: the previous state survives the next write,
+      // so a bad file (or a bad day) can be recovered by hand.
+      try {
+        if (fs.existsSync(this.statePath)) fs.copyFileSync(this.statePath, backupPath);
+      } catch {
+        // A missing/locked backup must never block the real write.
+      }
       fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(tmpPath, this.statePath);
       if (process.platform !== 'win32') {

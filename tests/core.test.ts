@@ -6384,3 +6384,56 @@ describe('TUN reload coalescing (v1.6.2)', () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// State file safety net
+// ---------------------------------------------------------------------------
+
+describe('StateStore never silently destroys an unreadable state file', () => {
+  test('quarantines a state file that fails to parse instead of overwriting it', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-state-corrupt-'));
+    try {
+      const statePath = path.join(dir, 'state.json');
+      // A UTF-8 BOM is what `Set-Content -Encoding UTF8` (Windows PowerShell 5.1)
+      // writes, and JSON.parse rejects it -- the exact way a hand-edited file
+      // used to wipe itself on the next launch.
+      const corrupted = `\uFEFF${JSON.stringify({ nodes: [{ id: 'node_keepme' }] })}`;
+      fs.writeFileSync(statePath, corrupted, 'utf8');
+
+      const store = new StateStore(dir);
+      store.load();
+      assert.equal(store.getNodes().length, 0, 'unreadable state falls back to defaults');
+
+      const quarantined = fs.readdirSync(dir).filter((name) => name.startsWith('state.json.corrupt-'));
+      assert.equal(quarantined.length, 1, 'the unreadable file must be preserved');
+      assert.equal(fs.readFileSync(path.join(dir, quarantined[0]), 'utf8'), corrupted);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('keeps one previous generation as state.json.bak on every write', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-state-backup-'));
+    try {
+      const store = new StateStore(dir);
+      store.load();
+      store.setBrowserSettings({ searchEngine: 'google' }, true);
+      store.setBrowserSettings({ searchEngine: 'baidu' }, true);
+
+      const backupPath = path.join(dir, 'state.json.bak');
+      assert.equal(fs.existsSync(backupPath), true);
+      const backup = JSON.parse(fs.readFileSync(backupPath, 'utf8')) as {
+        browserSettings?: { searchEngine?: string };
+      };
+      assert.equal(
+        backup.browserSettings?.searchEngine,
+        'google',
+        'the backup holds the state from before the latest write',
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
