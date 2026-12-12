@@ -1,6 +1,6 @@
 {
   "name": "prismx",
-  "version": "1.6.10",
+  "version": "1.6.11",
   "description": "PrismX — Cross-platform (Windows, macOS & Linux) multi-IP Chromium browser with one-click Ultimate Stealth anti-detect mode (Client Hints, geolocation, OS persona, Canvas/WebGL/Audio/WebRTC), surgical per-app TUN router (FakeIP, configurable MTU, kernel urltest, Smart QUIC fallback & Bypass CN), OS Keychain-encrypted local store, and MCP/CDP AI agent workbench powered by sing-box.",
   "main": "dist/main/index.cjs",
   "scripts": {
