@@ -6540,3 +6540,82 @@ describe('StateStore never silently destroys an unreadable state file', () => {
     );
     assertCheckOk(runSingboxCheck(cfg, 'tun-ipv4only-ipv6-reject'), 'TUN config with ipv4OnlyDns IPv6 reject');
   });
+
+  test('resolves domestic CN/WeChat domains via local-dns before catch-all FakeIP even when bypassCn is off', () => {
+    const [vless] = parseClean(vlessRealityUri());
+    const rules: AppRouteRule[] = [
+      {
+        id: 'r-chrome',
+        enabled: true,
+        label: 'Chrome via node',
+        matchType: 'process_name',
+        matchValue: 'chrome.exe',
+        targetNodeId: vless.id,
+      },
+      {
+        id: 'r-wechat',
+        enabled: true,
+        label: 'WeChat direct',
+        matchType: 'process_name',
+        matchValue: 'Weixin.exe',
+        targetNodeId: 'direct',
+      },
+    ];
+    const cfg = buildTunConfig(
+      [vless],
+      rules,
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, bypassCn: false, ipv4OnlyDns: true },
+      'win32',
+    );
+    const dnsRules = cfg.dns.rules ?? [];
+    const cnLocalIdx = dnsRules.findIndex(
+      (r) =>
+        r.server === 'local-dns' &&
+        Array.isArray(r.domain_suffix) &&
+        (r.domain_suffix as string[]).includes('qpic.cn') &&
+        (r.domain_suffix as string[]).includes('qlogo.cn'),
+    );
+    const catchAllFakeipIdx = dnsRules.findIndex(
+      (r) =>
+        r.server === 'fakeip-dns' &&
+        !r.process_name &&
+        !r.process_path &&
+        !r.process_path_regex,
+    );
+    assert.ok(cnLocalIdx >= 0, 'domestic CN/WeChat domains must have a local-dns rule when defaultOutbound is direct');
+    assert.ok(
+      catchAllFakeipIdx > cnLocalIdx,
+      'domestic CN/WeChat local-dns rule must come before the catch-all fakeip-dns rule',
+    );
+    assertCheckOk(runSingboxCheck(cfg, 'tun-cn-local-dns-no-fakeip'), 'TUN config with CN local-dns before FakeIP');
+
+    // Users can explicitly turn off `localDnsForCn` to restore pure FakeIP behavior.
+    const disabledCfg = buildTunConfig(
+      [vless],
+      rules,
+      {
+        enabled: true,
+        defaultOutbound: 'direct',
+        strictRoute: false,
+        bypassCn: false,
+        localDnsForCn: false,
+        ipv4OnlyDns: true,
+      },
+      'win32',
+    );
+    const disabledCnLocal = (disabledCfg.dns.rules ?? []).some(
+      (r) =>
+        r.server === 'local-dns' &&
+        Array.isArray(r.domain_suffix) &&
+        (r.domain_suffix as string[]).includes('qpic.cn'),
+    );
+    assert.equal(disabledCnLocal, false, 'localDnsForCn: false must omit the CN local-dns rule');
+
+    const routerSource = fs.readFileSync(
+      path.join(process.cwd(), 'src', 'main', 'ipc', 'router.ts'),
+      'utf8',
+    );
+    const keysMatch = routerSource.match(/const TUN_CONFIG_KEYS = \[([\s\S]*?)\]/);
+    assert.ok(keysMatch, 'TUN_CONFIG_KEYS declaration must exist in router.ts');
+    assert.match(keysMatch[1], /'localDnsForCn'/, 'TUN_CONFIG_KEYS must include localDnsForCn');
+  });

@@ -87,7 +87,11 @@ export const CN_BYPASS_DOMAIN_SUFFIXES: string[] = [
   'myqcloud.com',
   'qcloud.com',
   'qpic.cn',
+  'qlogo.cn',
   'gtimg.com',
+  'tencent.com',
+  'weixinbridge.com',
+  'servicewechat.com',
   'sogou.com',
   'csdn.net',
   'gitee.com',
@@ -950,6 +954,7 @@ export function buildTunConfig(
   const defaultAllowsQuic = targetAllowsQuicMap.get(defaultOutbound) ?? false;
   const blockQuicOnProxy = Boolean(tunSettings?.blockQuicOnProxy);
   const bypassCn = Boolean(tunSettings?.bypassCn);
+  const localDnsForCn = tunSettings?.localDnsForCn !== false;
   const strictRoute = Boolean(tunSettings?.strictRoute);
   const ipv4OnlyDns = Boolean(tunSettings?.ipv4OnlyDns);
   // Fall back to the platform default (gVisor on Windows, kernel stack elsewhere).
@@ -1114,6 +1119,20 @@ export function buildTunConfig(
     }
   }
   if (referenced.length > 0) {
+    // On Windows, direct-routed apps like WeChat/QQ/Edge resolve domains via the
+    // system DNS Client service (`svchost.exe`), so their per-app `local-dns`
+    // rules above never match `svchost.exe`. Without an explicit `local-dns`
+    // rule for domestic domains before the catch-all FakeIP rule, `mmsns.qpic.cn`
+    // gets a synthetic `198.18.x.x` FakeIP — which WeChat's CDN client refuses
+    // to connect to, leaving Moments/chat images permanently gray.
+    // Domestic CN domains are never DNS-poisoned, so returning real IPs here
+    // fixes WeChat/QQ/domestic direct apps even when `bypassCn` is off.
+    if (!bypassCn && localDnsForCn && defaultOutboundTag === DIRECT_OUTBOUND_TAG) {
+      dnsRules.push({
+        domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
+        server: LOCAL_DNS_TAG,
+      });
+    }
     // Catch system DNS resolvers (e.g. Windows svchost.exe) with FakeIP so poisoned
     // ISP answers never reach proxy outbounds (`sing-box` maps FakeIPs back to domains).
     dnsRules.push({

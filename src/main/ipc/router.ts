@@ -707,6 +707,7 @@ const TUN_CONFIG_KEYS = [
   'ipv4OnlyDns',
   'blockQuicOnProxy',
   'bypassCn',
+  'localDnsForCn',
   'adoptProxyPorts',
 ] as const satisfies ReadonlyArray<keyof TunSettings>;
 

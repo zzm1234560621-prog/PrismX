@@ -595,6 +595,13 @@ export interface TunSettings {
   blockQuicOnProxy?: boolean;
   bypassCn?: boolean;
   /**
+   * Resolve common Mainland China / WeChat / QQ domains via `local-dns` (real IP,
+   * never FakeIP) before the catch-all FakeIP rule when `defaultOutbound` is
+   * `direct`, even if `bypassCn` is off. Fixes WeChat Moments/chat image CDNs
+   * that refuse `198.18.0.0/15` FakeIPs. Defaults to true.
+   */
+  localDnsForCn?: boolean;
+  /**
    * Remember the last switch state and re-apply it on the next launch.
    * Defaults to true: a TUN session that was on when the app quit is expected
    * to come back on, instead of every deploy starting from "off".

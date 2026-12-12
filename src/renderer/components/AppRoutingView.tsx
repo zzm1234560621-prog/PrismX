@@ -957,6 +957,22 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               </span>
             </label>
 
+            <label className="toggle-switch">
+              <input
+                type="checkbox"
+                checked={tunSettings.localDnsForCn !== false}
+                onChange={(e) =>
+                  void api.updateTunSettings({ localDnsForCn: e.target.checked }).then(onRefresh)
+                }
+              />
+              <span>
+                {t(
+                  '国内常用域名直连本地 DNS（不发 FakeIP，修复微信/QQ 图床加载）',
+                  'Resolve common CN domains via local DNS (no FakeIP; fixes WeChat/QQ images)',
+                )}
+              </span>
+            </label>
+
             <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>{t('TUN 协议栈：', 'TUN stack:')}</span>
               <select

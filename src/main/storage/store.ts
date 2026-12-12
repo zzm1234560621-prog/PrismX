@@ -82,6 +82,7 @@ export function createDefaultTunSettings(platform: NodeJS.Platform = process.pla
     ipv4OnlyDns: true,
     blockQuicOnProxy: true,
     bypassCn: false,
+    localDnsForCn: true,
     restoreOnLaunch: true,
     adoptProxyPorts: true,
   };
@@ -283,6 +284,10 @@ function sanitizeTunSettings(
         ? value['blockQuicOnProxy']
         : defaults.blockQuicOnProxy,
     bypassCn: typeof value['bypassCn'] === 'boolean' ? value['bypassCn'] : defaults.bypassCn,
+    localDnsForCn:
+      typeof value['localDnsForCn'] === 'boolean'
+        ? value['localDnsForCn']
+        : defaults.localDnsForCn,
     mtu: (() => {
       const raw = value['mtu'];
       const n = typeof raw === 'number' ? raw : Number(raw);
