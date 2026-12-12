@@ -1646,7 +1646,9 @@ export function registerRouterIpc(ctx: MainCtx): void {
 
   ipcMain.handle('systemProxy:status', () => getSystemProxyStatus());
 
-  ipcMain.handle('systemProxy:disable', () => disableSystemProxy());
+  ipcMain.handle('systemProxy:disable', (_event, options?: { permanent?: boolean }) =>
+    disableSystemProxy(options),
+  );
 
   ipcMain.handle('systemProxy:restore', () => restoreSystemProxy());
 

@@ -382,23 +382,28 @@ async function getMacSystemProxyStatus(): Promise<SystemProxyStatus> {
   };
 }
 
-async function disableMacSystemProxy(): Promise<SystemProxyStatus> {
+async function disableMacSystemProxy(permanent = false): Promise<SystemProxyStatus> {
+  if (permanent) {
+    savedMacState = null;
+  }
   const snapshot = await readMacProxySnapshot();
   if (snapshot === null || snapshot.length === 0) return getMacSystemProxyStatus();
 
   const enabledEntries = snapshot.filter((entry) => entry.enabled);
   if (enabledEntries.length === 0) return getMacSystemProxyStatus();
 
-  // Remember exactly which (service, proxy kind) pairs this app is about to switch off.
-  const byService = new Map<string, MacProxyKind[]>();
-  for (const entry of enabledEntries) {
-    const kinds = byService.get(entry.service) ?? [];
-    if (!kinds.includes(entry.spec.kind)) kinds.push(entry.spec.kind);
-    byService.set(entry.service, kinds);
+  if (!permanent) {
+    // Remember exactly which (service, proxy kind) pairs this app is about to switch off.
+    const byService = new Map<string, MacProxyKind[]>();
+    for (const entry of enabledEntries) {
+      const kinds = byService.get(entry.service) ?? [];
+      if (!kinds.includes(entry.spec.kind)) kinds.push(entry.spec.kind);
+      byService.set(entry.service, kinds);
+    }
+    savedMacState = {
+      services: [...byService.entries()].map(([service, kinds]) => ({ service, kinds })),
+    };
   }
-  savedMacState = {
-    services: [...byService.entries()].map(([service, kinds]) => ({ service, kinds })),
-  };
 
   try {
     for (const entry of enabledEntries) {
@@ -500,12 +505,17 @@ async function getLinuxSystemProxyStatus(): Promise<SystemProxyStatus> {
   };
 }
 
-async function disableLinuxSystemProxy(): Promise<SystemProxyStatus> {
+async function disableLinuxSystemProxy(permanent = false): Promise<SystemProxyStatus> {
+  if (permanent) {
+    savedLinuxState = null;
+  }
   const mode = await readLinuxProxyMode();
   if (mode === null) return getLinuxSystemProxyStatus();
   if (mode !== 'manual' && mode !== 'auto') return getLinuxSystemProxyStatus();
 
-  savedLinuxState = { mode };
+  if (!permanent) {
+    savedLinuxState = { mode };
+  }
   try {
     await runCommand('gsettings', ['set', GSETTINGS_PROXY_SCHEMA, 'mode', 'none'], 8000);
   } catch {
@@ -551,10 +561,20 @@ export async function getSystemProxyStatus(): Promise<SystemProxyStatus> {
   };
 }
 
-/** Temporarily disable the system proxy so per-app TUN routing is not bypassed. */
-export async function disableSystemProxy(): Promise<SystemProxyStatus> {
-  if (process.platform === 'darwin') return disableMacSystemProxy();
-  if (process.platform === 'linux') return disableLinuxSystemProxy();
+/**
+ * Disable the OS system proxy so per-app TUN routing is not bypassed.
+ * By default this saves the previous state for automatic restoration when TUN
+ * stops or PrismX exits; pass `{ permanent: true }` to turn it off without
+ * restoring it later (also discards any previously saved restore snapshot).
+ */
+export async function disableSystemProxy(options?: { permanent?: boolean }): Promise<SystemProxyStatus> {
+  const permanent = Boolean(options?.permanent);
+  if (process.platform === 'darwin') return disableMacSystemProxy(permanent);
+  if (process.platform === 'linux') return disableLinuxSystemProxy(permanent);
+
+  if (permanent) {
+    savedProxy = null;
+  }
 
   const current = await readWindowsProxy();
   if (!current.enabled && !current.autoConfigUrl) {
@@ -566,11 +586,13 @@ export async function disableSystemProxy(): Promise<SystemProxyStatus> {
     };
   }
 
-  savedProxy = {
-    enabled: current.enabled,
-    server: current.server,
-    ...(current.autoConfigUrl ? { autoConfigUrl: current.autoConfigUrl } : {}),
-  };
+  if (!permanent) {
+    savedProxy = {
+      enabled: current.enabled,
+      server: current.server,
+      ...(current.autoConfigUrl ? { autoConfigUrl: current.autoConfigUrl } : {}),
+    };
+  }
   try {
     // PAC scripts (`AutoConfigURL`) also bypass TUN routing, so they must be
     // suspended together with the fixed WinINet proxy setting.

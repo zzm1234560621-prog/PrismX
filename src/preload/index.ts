@@ -232,7 +232,7 @@ const api: ElectronAPI = {
   stopTun: () => ipcRenderer.invoke('tun:stop'),
   reloadTun: () => ipcRenderer.invoke('tun:reload'),
   getSystemProxyStatus: () => ipcRenderer.invoke('systemProxy:status'),
-  disableSystemProxy: () => ipcRenderer.invoke('systemProxy:disable'),
+  disableSystemProxy: (options?: { permanent?: boolean }) => ipcRenderer.invoke('systemProxy:disable', options),
   restoreSystemProxy: () => ipcRenderer.invoke('systemProxy:restore'),
   clearProxyEnvVars: () => ipcRenderer.invoke('systemProxy:clearEnv'),
 

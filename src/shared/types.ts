@@ -997,7 +997,7 @@ export interface ElectronAPI {
   stopTun: () => Promise<CoreStatus>;
   reloadTun: () => Promise<CoreStatus>;
   getSystemProxyStatus: () => Promise<SystemProxyStatus>;
-  disableSystemProxy: () => Promise<SystemProxyStatus>;
+  disableSystemProxy: (options?: { permanent?: boolean }) => Promise<SystemProxyStatus>;
   restoreSystemProxy: () => Promise<SystemProxyStatus>;
   clearProxyEnvVars: () => Promise<SystemProxyStatus>;
   getTrafficSnapshot: () => Promise<TrafficSnapshot>;

@@ -443,17 +443,22 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     return nodes.some((n) => n.id === nodeId) ? outboundLabel(nodes, nodeId, lang) : fallback;
   };
 
-  const handleDisableSystemProxy = async () => {
+  const handleDisableSystemProxy = async (permanent = false) => {
     if (proxyBusy) return;
     setProxyBusy(true);
     try {
-      const next = await api.disableSystemProxy();
+      const next = await api.disableSystemProxy(permanent ? { permanent: true } : undefined);
       setSysProxy(next);
       ui.notify(
-        t(
-          `已临时关闭 ${osLabel} 系统代理，关闭 TUN 或退出应用时将自动恢复`,
-          `Temporarily disabled the ${osLabel} system proxy; it will be restored when TUN stops or the app exits`,
-        ),
+        permanent
+          ? t(
+              `已永久关闭原有 ${osLabel} 系统代理（关闭 TUN 或退出应用时不会再自动恢复）`,
+              `Permanently disabled the original ${osLabel} system proxy (will not be restored when TUN stops or the app exits)`,
+            )
+          : t(
+              `已临时关闭 ${osLabel} 系统代理，关闭 TUN 或退出应用时将自动恢复`,
+              `Temporarily disabled the ${osLabel} system proxy; it will be restored when TUN stops or the app exits`,
+            ),
         'success',
       );
     } catch (err) {
@@ -1047,7 +1052,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
           </div>
 
           {sysProxy?.enabled ? (
-            <div className="inline-alert warn" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+            <div className="inline-alert warn" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
               <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <AlertIcon size={14} />
                 {t(
@@ -1055,18 +1060,28 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   `The ${osLabel} system proxy is enabled (${sysProxy.server || 'enabled'}). Apps that follow it will use the third-party proxy instead of per-process routing.`,
                 )}
               </span>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={proxyBusy}
-                onClick={() => void handleDisableSystemProxy()}
-              >
-                {proxyBusy ? <span className="spinner spinner-xs" /> : null}
-                {t('一键临时关闭系统代理', 'Temporarily Disable System Proxy')}
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={proxyBusy}
+                  onClick={() => void handleDisableSystemProxy(true)}
+                >
+                  {proxyBusy ? <span className="spinner spinner-xs" /> : null}
+                  {t('永久关闭原系统代理', 'Disable Permanently')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={proxyBusy}
+                  onClick={() => void handleDisableSystemProxy(false)}
+                >
+                  {t('临时关闭', 'Disable Temporarily')}
+                </button>
+              </div>
             </div>
           ) : sysProxy?.disabledByApp ? (
-            <div className="inline-alert" style={{ justifyContent: 'space-between', flexWrap: 'wrap', background: 'var(--bg-subtle)', border: '1px solid var(--border)' }}>
+            <div className="inline-alert" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, background: 'var(--bg-subtle)', border: '1px solid var(--border)' }}>
               <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <ShieldIcon size={14} />
                 {t(
@@ -1074,14 +1089,24 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   `The original ${osLabel} system proxy has been temporarily disabled for you. It will be restored when TUN stops or PrismX exits.`,
                 )}
               </span>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={proxyBusy}
-                onClick={() => void handleRestoreSystemProxy()}
-              >
-                {t('恢复原系统代理', 'Restore System Proxy')}
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={proxyBusy}
+                  onClick={() => void handleDisableSystemProxy(true)}
+                >
+                  {t('永久关闭（不再恢复）', 'Keep Disabled Permanently')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={proxyBusy}
+                  onClick={() => void handleRestoreSystemProxy()}
+                >
+                  {t('恢复原系统代理', 'Restore System Proxy')}
+                </button>
+              </div>
             </div>
           ) : null}
 
