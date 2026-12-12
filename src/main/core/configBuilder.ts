@@ -1,4 +1,4 @@
-import type { AppRouteRule, ProxyNode, TunSettings } from '../../shared/types';
+import type { AppRouteRule, ProxyNode, TunDnsMode, TunSettings } from '../../shared/types';
 import { defaultTunStackFor, isTunStack } from '../../shared/tunStack';
 import {
   detectNodeCountry,
@@ -955,6 +955,10 @@ export function buildTunConfig(
   const blockQuicOnProxy = Boolean(tunSettings?.blockQuicOnProxy);
   const bypassCn = Boolean(tunSettings?.bypassCn);
   const localDnsForCn = tunSettings?.localDnsForCn !== false;
+  const dnsMode: TunDnsMode = tunSettings?.dnsMode === 'real-ip' ? 'real-ip' : 'fakeip';
+  // FakeIP is only ever emitted for proxy targets. `real-ip` disables it outright
+  // so direct apps always receive real addresses from the resolver.
+  const useFakeip = dnsMode === 'fakeip' && referenced.length > 0;
   const strictRoute = Boolean(tunSettings?.strictRoute);
   const ipv4OnlyDns = Boolean(tunSettings?.ipv4OnlyDns);
   // Fall back to the platform default (gVisor on Windows, kernel stack elsewhere).
@@ -1071,7 +1075,7 @@ export function buildTunConfig(
       detour: group.tag,
     });
   }
-  if (referenced.length > 0) {
+  if (useFakeip) {
     dnsServers.push({
       tag: FAKEIP_DNS_TAG,
       type: 'fakeip',
@@ -1088,7 +1092,7 @@ export function buildTunConfig(
     // Return empty NOERROR for AAAA queries so apps never stall dialing IPv6 on IPv4-only proxies
     dnsRules.push({ query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' });
   }
-  if (referenced.length > 0) {
+  if (useFakeip) {
     // Suppress HTTPS/SVCB (type 65/64) records under FakeIP so browsers do not
     // stall on ISP DNS via svchost.exe or bypass FakeIP via real ipv4hint/ipv6hint.
     dnsRules.push({ query_type: ['HTTPS', 'SVCB'], action: 'predefined', rcode: 'NOERROR' });
@@ -1111,9 +1115,11 @@ export function buildTunConfig(
     if (item.targetId === DIRECT_OUTBOUND_TAG) {
       dnsRules.push({ ...item.match, server: LOCAL_DNS_TAG });
     } else if (item.dnsTag) {
-      // Return <1ms synthetic FakeIP for A/AAAA so the remote proxy node resolves the
-      // domain locally without paying a per-domain DoH round-trip first.
-      dnsRules.push({ ...item.match, query_type: fakeipQueryTypes, server: FAKEIP_DNS_TAG });
+      if (useFakeip) {
+        // Return <1ms synthetic FakeIP for A/AAAA so the remote proxy node resolves the
+        // domain locally without paying a per-domain DoH round-trip first.
+        dnsRules.push({ ...item.match, query_type: fakeipQueryTypes, server: FAKEIP_DNS_TAG });
+      }
       // Non-A/AAAA lookups (TXT/HTTPS/SVCB) still detour cleanly through the rule's node/group.
       dnsRules.push({ ...item.match, server: item.dnsTag });
     }
@@ -1127,18 +1133,43 @@ export function buildTunConfig(
     // to connect to, leaving Moments/chat images permanently gray.
     // Domestic CN domains are never DNS-poisoned, so returning real IPs here
     // fixes WeChat/QQ/domestic direct apps even when `bypassCn` is off.
-    if (!bypassCn && localDnsForCn && defaultOutboundTag === DIRECT_OUTBOUND_TAG) {
+    if (useFakeip) {
+      if (!bypassCn && localDnsForCn && defaultOutboundTag === DIRECT_OUTBOUND_TAG) {
+        dnsRules.push({
+          domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
+          server: LOCAL_DNS_TAG,
+        });
+      }
+      // Catch system DNS resolvers (e.g. Windows svchost.exe) with FakeIP so poisoned
+      // ISP answers never reach proxy outbounds (`sing-box` maps FakeIPs back to domains).
       dnsRules.push({
-        domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
-        server: LOCAL_DNS_TAG,
+        query_type: fakeipQueryTypes,
+        server: FAKEIP_DNS_TAG,
       });
+    } else {
+      // Real-IP mode: FakeIP is never emitted. Keep domestic domains on the local
+      // resolver so they get genuine CN IPs (and are not sent through the proxy).
+      if (!bypassCn && localDnsForCn) {
+        dnsRules.push({
+          domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
+          server: LOCAL_DNS_TAG,
+        });
+      }
+      // Unmatched foreign domains (e.g. Windows svchost.exe querying google.com)
+      // cannot use FakeIP here, so resolve them through the proxy's DoH server.
+      // That returns real, unpoisoned IPs while the connection itself still rides
+      // the proxy outbound.
+      const fallbackRemoteDnsTag =
+        defaultDnsTag !== LOCAL_DNS_TAG
+          ? defaultDnsTag
+          : expandedRules.find((item) => Boolean(item.dnsTag))?.dnsTag ??
+            dnsServers.find(
+              (server) => server.tag !== LOCAL_DNS_TAG && server.tag !== FAKEIP_DNS_TAG
+            )?.tag;
+      if (fallbackRemoteDnsTag) {
+        dnsRules.push({ server: fallbackRemoteDnsTag });
+      }
     }
-    // Catch system DNS resolvers (e.g. Windows svchost.exe) with FakeIP so poisoned
-    // ISP answers never reach proxy outbounds (`sing-box` maps FakeIPs back to domains).
-    dnsRules.push({
-      query_type: fakeipQueryTypes,
-      server: FAKEIP_DNS_TAG,
-    });
   }
 
   const dns: DnsConfig = {
@@ -1151,23 +1182,23 @@ export function buildTunConfig(
 
   // --- route -----------------------------------------------------------------
   // FakeIP assigns synthetic addresses inside `198.18.0.0/15` (and `fc00::/18`),
-  // which `sing-box` considers `ip_is_private`. Exclude those CIDRs when FakeIP
-  // is active so per-app proxy rules evaluate instead of short-circuiting to `direct`.
+  // which `sing-box` considers `ip_is_private`. Exclude those CIDRs only while
+  // FakeIP is active so per-app proxy rules evaluate instead of short-circuiting
+  // to `direct`. In `real-ip` mode there are no synthetic addresses to exclude.
   const fakeipCidrs = ipv4OnlyDns
     ? [FAKEIP_INET4_RANGE]
     : [FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE];
-  const privateDirectRule: RouteRuleConfig =
-    referenced.length > 0
-      ? {
-          type: 'logical',
-          mode: 'and',
-          rules: [
-            { ip_is_private: true },
-            { ip_cidr: fakeipCidrs, invert: true },
-          ],
-          outbound: DIRECT_OUTBOUND_TAG,
-        }
-      : { ip_is_private: true, outbound: DIRECT_OUTBOUND_TAG };
+  const privateDirectRule: RouteRuleConfig = useFakeip
+    ? {
+        type: 'logical',
+        mode: 'and',
+        rules: [
+          { ip_is_private: true },
+          { ip_cidr: fakeipCidrs, invert: true },
+        ],
+        outbound: DIRECT_OUTBOUND_TAG,
+      }
+    : { ip_is_private: true, outbound: DIRECT_OUTBOUND_TAG };
 
   const routeRules: RouteRuleConfig[] = [
     { action: 'sniff' },

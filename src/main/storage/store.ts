@@ -72,6 +72,7 @@ export function createDefaultTunSettings(platform: NodeJS.Platform = process.pla
     defaultOutbound: 'direct',
     strictRoute: false,
     stack: defaultTunStackFor(platform),
+    dnsMode: 'fakeip',
     // 9000 is sing-box's textbook value, but on Windows + gVisor it cost ~5x
     // throughput in the field (every >1500B packet got retransmitted); 1500
     // matches the real path MTU everywhere a laptop actually runs.
@@ -273,6 +274,7 @@ function sanitizeTunSettings(
     defaultOutbound,
     strictRoute:
       typeof value['strictRoute'] === 'boolean' ? value['strictRoute'] : defaults.strictRoute,
+    dnsMode: value['dnsMode'] === 'real-ip' ? 'real-ip' : defaults.dnsMode,
     stack,
     stackMigrated: true,
     stackUserChosen,

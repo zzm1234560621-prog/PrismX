@@ -575,11 +575,19 @@ export interface FindResultPayload {
 
 export type TunStack = 'gvisor' | 'mixed' | 'system';
 
+/** TUN DNS resolution strategy: `fakeip` (default) or `real-ip` (FakeIP fully disabled). */
+export type TunDnsMode = 'fakeip' | 'real-ip';
+
 export interface TunSettings {
   enabled: boolean;
   defaultOutbound: string; // 'direct' | nodeId
   strictRoute: boolean;
   stack?: TunStack;
+  /**
+   * `'fakeip'` 默认；`'real-ip'` 完全禁用 FakeIP，所有直连软件 100% 拿到真实 IP。
+   * `'fakeip'` (default) uses synthetic answers; `'real-ip'` disables FakeIP entirely.
+   */
+  dnsMode?: TunDnsMode;
   /**
    * TUN device MTU. Windows defaults to 1500: with the gVisor stack a 9000 MTU
    * made every packet larger than the path MTU a retransmission candidate and

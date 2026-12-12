@@ -6619,3 +6619,129 @@ describe('StateStore never silently destroys an unreadable state file', () => {
     assert.ok(keysMatch, 'TUN_CONFIG_KEYS declaration must exist in router.ts');
     assert.match(keysMatch[1], /'localDnsForCn'/, 'TUN_CONFIG_KEYS must include localDnsForCn');
   });
+
+test('TUN dnsMode real-ip disables FakeIP, resolves CN locally, falls back to proxy DoH, and persists', async () => {
+  const [vless] = parseClean(vlessRealityUri());
+  const rules: AppRouteRule[] = [
+    {
+      id: 'r-chrome',
+      enabled: true,
+      label: 'Chrome via node',
+      matchType: 'process_name',
+      matchValue: 'chrome.exe',
+      targetNodeId: vless.id,
+    },
+    {
+      id: 'r-wechat',
+      enabled: true,
+      label: 'WeChat direct',
+      matchType: 'process_name',
+      matchValue: 'Weixin.exe',
+      targetNodeId: 'direct',
+    },
+  ];
+  const cfg = buildTunConfig(
+    [vless],
+    rules,
+    {
+      enabled: true,
+      defaultOutbound: 'direct',
+      strictRoute: false,
+      dnsMode: 'real-ip',
+      bypassCn: false,
+      localDnsForCn: true,
+      ipv4OnlyDns: true,
+    },
+    'win32',
+  );
+
+  // No FakeIP server at all, and no DNS rule that still points at one.
+  assert.equal(
+    cfg.dns.servers.some((server) => server.tag === FAKEIP_DNS_TAG),
+    false,
+    'real-ip mode must not emit the fakeip-dns server',
+  );
+  assert.equal(
+    (cfg.dns.rules ?? []).some((rule) => rule.server === FAKEIP_DNS_TAG),
+    false,
+    'real-ip mode must not emit any fakeip-dns DNS rule',
+  );
+
+  // Domestic CN domains (incl. WeChat image CDNs) still resolve via local DNS.
+  const cnLocalRule = (cfg.dns.rules ?? []).find(
+    (rule) =>
+      rule.server === LOCAL_DNS_TAG &&
+      Array.isArray(rule.domain_suffix) &&
+      (rule.domain_suffix as string[]).includes('qpic.cn'),
+  );
+  assert.ok(cnLocalRule, 'CN domains including qpic.cn must resolve via local-dns in real-ip mode');
+
+  // Unmatched foreign domains (svchost.exe -> google.com) fall back to a
+  // proxy DoH server (`dns-*`) instead of FakeIP.
+  const catchAllRemoteRule = (cfg.dns.rules ?? []).find(
+    (rule) =>
+      typeof rule.server === 'string' &&
+      rule.server.startsWith('dns-') &&
+      Object.keys(rule).length === 1,
+  );
+  assert.ok(catchAllRemoteRule, 'unmatched foreign domains must fall back to a proxy DoH server');
+  assert.match(
+    String(catchAllRemoteRule.server),
+    /^dns-/,
+    'the foreign-domain fallback must be a proxy DoH server tag',
+  );
+
+  // Without FakeIP there are no synthetic 198.18.0.0/15 addresses to exclude.
+  const privateDirectRule = cfg.route.rules.find(
+    (rule) =>
+      rule.ip_is_private === true ||
+      (rule.type === 'logical' &&
+        Array.isArray(rule.rules) &&
+        (rule.rules as Array<Record<string, unknown>>).some((sub) => sub.ip_is_private === true)),
+  );
+  assert.ok(privateDirectRule, 'the config must keep a private-address direct rule');
+  assert.equal(privateDirectRule.outbound, 'direct');
+  assert.equal(
+    JSON.stringify(privateDirectRule).includes(FAKEIP_INET4_RANGE),
+    false,
+    'real-ip mode must not exclude the FakeIP range from ip_is_private',
+  );
+  assert.equal(
+    privateDirectRule.type,
+    undefined,
+    'real-ip mode must use the plain ip_is_private rule, not a logical exclusion rule',
+  );
+
+  assertCheckOk(runSingboxCheck(cfg, 'tun-real-ip-dns'), 'TUN config with real-ip DNS mode');
+
+  // Default is fakeip; switching to real-ip must survive a restart.
+  const { StateStore } = await import('../src/main/storage/store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-tun-dns-mode-'));
+  try {
+    const store = new StateStore(dir);
+    store.load();
+    assert.equal(store.getTunSettings().dnsMode, 'fakeip', 'StateStore must default to fakeip');
+
+    store.setTunSettings({ dnsMode: 'real-ip' });
+    assert.equal(store.getTunSettings().dnsMode, 'real-ip');
+
+    const reloaded = new StateStore(dir);
+    reloaded.load();
+    assert.equal(
+      reloaded.getTunSettings().dnsMode,
+      'real-ip',
+      'real-ip must be persisted and reloaded',
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Switching DNS mode while TUN is running must trigger a config reload.
+  const routerSource = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'main', 'ipc', 'router.ts'),
+    'utf8',
+  );
+  const keysMatch = routerSource.match(/const TUN_CONFIG_KEYS = \[([\s\S]*?)\]/);
+  assert.ok(keysMatch, 'TUN_CONFIG_KEYS declaration must exist in router.ts');
+  assert.match(keysMatch[1], /'dnsMode'/, 'TUN_CONFIG_KEYS must include dnsMode');
+});

@@ -1014,6 +1014,29 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
             </label>
 
             <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>{t('DNS 模式：', 'DNS mode:')}</span>
+              <select
+                className="select"
+                value={tunSettings.dnsMode === 'real-ip' ? 'real-ip' : 'fakeip'}
+                onChange={(e) =>
+                  void api
+                    .updateTunSettings({ dnsMode: e.target.value as 'fakeip' | 'real-ip' })
+                    .then(onRefresh)
+                }
+              >
+                <option value="fakeip">
+                  {t('FakeIP（默认 · 代理首开更快）', 'FakeIP (default · faster proxy start)')}
+                </option>
+                <option value="real-ip">
+                  {t(
+                    'Real-IP 真实 IP（禁用 FakeIP · 全直连软件 100% 兼容）',
+                    'Real-IP (no FakeIP · 100% direct-app compatibility)',
+                  )}
+                </option>
+              </select>
+            </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span style={{ fontSize: 12.5, color: 'var(--text-soft)' }}>
                 {t('国家最快自动巡检：', 'Country fastest auto health check:')}
               </span>
