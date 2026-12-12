@@ -1018,11 +1018,16 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               <select
                 className="select"
                 value={tunSettings.dnsMode === 'real-ip' ? 'real-ip' : 'fakeip'}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const nextMode = e.target.value as 'fakeip' | 'real-ip';
                   void api
-                    .updateTunSettings({ dnsMode: e.target.value as 'fakeip' | 'real-ip' })
-                    .then(onRefresh)
-                }
+                    .updateTunSettings(
+                      nextMode === 'real-ip' && tunSettings.localDnsForCn === false
+                        ? { dnsMode: nextMode, localDnsForCn: true }
+                        : { dnsMode: nextMode },
+                    )
+                    .then(onRefresh);
+                }}
               >
                 <option value="fakeip">
                   {t('FakeIP（默认 · 代理首开更快）', 'FakeIP (default · faster proxy start)')}

@@ -1070,7 +1070,10 @@ async function handleReload(res) {
       }
     }
 
-    suspendWindowsForwarding(true);
+    // Reuse the 30s forwarding probe cache on reload so toggling settings does
+    // not stall sing-box respawn behind a 2-4s synchronous powershell.exe call;
+    // scheduleForwardingRechecks() still runs fresh forced probes at 8/25/60s.
+    suspendWindowsForwarding(false);
     const record = spawnSingbox();
     scheduleForwardingRechecks();
     if (record) {

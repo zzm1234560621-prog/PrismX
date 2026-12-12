@@ -1620,13 +1620,25 @@ export function registerRouterIpc(ctx: MainCtx): void {
     if (patch.defaultOutbound) {
       mainCtx.ensureTargetFreshInBackground(patch.defaultOutbound);
     }
+    // Push the updated settings to the renderer immediately so checkboxes and
+    // dropdowns respond in <10ms instead of freezing while sing-box reloads.
+    mainCtx.broadcastState();
+
     // Only settings that actually land in the generated config are worth a
     // reload: flipping "restore on launch" used to restart the core for nothing.
     const configChanged = TUN_CONFIG_KEYS.some((key) => before[key] !== next[key]);
     if (configChanged && mainCtx.singbox.getStatus().tunRunning) {
-      await mainCtx.singbox.reloadTun(getRuntimeNodes(mainCtx), mainCtx.store.getAppRules(), next);
+      void mainCtx.singbox
+        .reloadTun(getRuntimeNodes(mainCtx), mainCtx.store.getAppRules(), mainCtx.store.getTunSettings())
+        .then(() => mainCtx.broadcastState())
+        .catch((err) => {
+          mainCtx.appendAppLog(
+            'warn',
+            `后台重载 TUN 配置失败: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          mainCtx.broadcastState();
+        });
     }
-    mainCtx.broadcastState();
     return next;
   });
 
