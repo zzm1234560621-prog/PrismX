@@ -4167,7 +4167,7 @@ describe('Universal algorithmic speed optimizations (v1.2.0)', () => {
     );
     assert.equal(
       tunCfg.route.rules.some(
-        (r) => Array.isArray(r.process_name) && (r.process_name as string[]).includes('local.exe') && r.action === 'reject'
+        (r) => Array.isArray(r.process_name) && (r.process_name as string[]).includes('local.exe') && r.network === 'udp' && r.action === 'reject'
       ),
       false
     );
@@ -6493,4 +6493,50 @@ describe('StateStore never silently destroys an unreadable state file', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('ipv4OnlyDns rejects direct IPv6 even when host reports a global IPv6 address', () => {
+    const [vless] = parseClean(vlessRealityUri());
+    const rules: AppRouteRule[] = [
+      {
+        id: 'r-wechat',
+        enabled: true,
+        label: 'WeChat direct',
+        matchType: 'process_name',
+        matchValue: 'Weixin.exe',
+        targetNodeId: 'direct',
+      },
+      {
+        id: 'r-chrome',
+        enabled: true,
+        label: 'Chrome via node',
+        matchType: 'process_name',
+        matchValue: 'chrome.exe',
+        targetNodeId: vless.id,
+      },
+    ];
+    const cfg = buildTunConfig(
+      [vless],
+      rules,
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, ipv4OnlyDns: true },
+      'win32',
+      { hostIpv6Available: true },
+    );
+    const rejects = cfg.route.rules.filter(
+      (rule) => rule['ip_version'] === 6 && rule['action'] === 'reject',
+    );
+    const namesOf = (rule: Record<string, unknown>): string[] => {
+      const raw = rule['process_name'];
+      if (Array.isArray(raw)) return raw.filter((v): v is string => typeof v === 'string');
+      return typeof raw === 'string' ? [raw] : [];
+    };
+    assert.ok(
+      rejects.some((rule) => namesOf(rule as Record<string, unknown>).includes('Weixin.exe')),
+      'direct-routed WeChat must get an IPv6 reject rule when ipv4OnlyDns is on',
+    );
+    assert.ok(
+      !rejects.some((rule) => namesOf(rule as Record<string, unknown>).includes('chrome.exe')),
+      'proxy-routed Chrome must keep IPv6 intact',
+    );
+    assertCheckOk(runSingboxCheck(cfg, 'tun-ipv4only-ipv6-reject'), 'TUN config with ipv4OnlyDns IPv6 reject');
   });

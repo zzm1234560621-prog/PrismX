@@ -1158,23 +1158,31 @@ export function buildTunConfig(
     { process_name: ['sing-box.exe', 'sing-box'], outbound: DIRECT_OUTBOUND_TAG },
   ];
 
-  // A host without a global IPv6 address cannot dial public IPv6 at all, yet
-  // apps that ship their own resolver (WeChat and its helpers are the classic
-  // case) keep trying hardcoded addresses. Each attempt fails in ~5ms, is
-  // retried in a loop, and writes one ERROR line into the TUN log -- hundreds of
-  // them per quarter hour on an ordinary desktop. Rejecting them explicitly is
-  // the same outcome for the app without the doomed dial or the log storm.
+  // A host without a global IPv6 address cannot dial public IPv6 at all, and many
+  // dual-stack ISP networks hand out global IPv6 prefixes (e.g. 2408::) whose
+  // actual IPv6 egress is blackholed. Apps with hardcoded IPv6 servers (WeChat
+  // and its helpers are the classic case) then hit a 5s TCP i/o timeout on every
+  // direct IPv6 dial before falling back to IPv4. Rejecting direct IPv6 up front
+  // — both when the host lacks global IPv6 and when the user has enabled
+  // `ipv4OnlyDns` — makes them fall back to IPv4 in <1ms instead of hanging 5s.
   //
   // Only `direct`-targeted traffic is affected. Anything routed to a proxy keeps
   // its IPv6 untouched, because there the *node* terminates the connection and
   // the address family of this host is irrelevant.
-  const rejectIpv6Direct = options?.hostIpv6Available === false;
+  const rejectIpv6Direct = ipv4OnlyDns || options?.hostIpv6Available === false;
 
   if (bypassCn && referenced.length > 0) {
     for (const item of expandedRules) {
       if (item.targetId === 'block') {
         routeRules.push({ ...item.match, action: 'reject' });
       }
+    }
+    if (rejectIpv6Direct) {
+      routeRules.push({
+        domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
+        ip_version: 6,
+        action: 'reject',
+      });
     }
     routeRules.push({
       domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
