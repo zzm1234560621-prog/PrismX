@@ -304,6 +304,9 @@ jobs:
           - **自动更新**：内置更新器按架构严格匹配安装包，请下载与你的机器架构一致的版本，否则更新会被跳过并提示无可用安装包。
 
           ### Highlights / 更新亮点
+          - **1.6.14 — 补齐微信 \`weixin.com\` 与国内主流视频 CDN 本地 DNS 列表，修复视频号提示「检查是否配置了代理」与视频卡顿**:
+            - **微信长连接不再落入 FakeIP**: 补入 \`weixin.com\`、\`wechatos.net\`、\`tenpay.com\`、\`qcloudcdn.com\`、\`tencent-cloud.net\`、\`cdntips.net\`、\`cdn-go.cn\`、\`idqqimg.com\`，修复 \`longcloud.weixin.com\` 被解析成 \`198.18.x.x\` 导致微信视频号报错「暂无法观看此视频，可尝试切换网络或检查是否配置了代理」。
+            - **国内视频 CDN 直连本地解析**: 补入字节/抖音/头条（\`douyinvod.com\`、\`toutiaostatic.com\`、\`zijieapi.com\`、\`snssdk.com\`、\`bytegoofy.com\`、\`zjcdn.com\` 等）、快手、爱奇艺、优酷、芒果、虎牙、斗鱼、小红书、微博、B站接口域名，\`Real-IP\` 模式下不再被海外代理 DNS 解析到新加坡节点。
           - **1.6.13 — 切换软件分流设置秒响应，热重载不再卡顿**:
             - **开关/下拉切换零阻塞**: \`tun:updateSettings\` 改为立刻保存并推送界面状态（\`< 10ms\` 响应），内核重载放后台合并执行，连续切换多个选项不再冻住界面。
             - **热重载提速**: \`tun-helper\` 重载复用 30 秒转发探测缓存，不再每次切设置都同步阻塞 2~4 秒跑 \`powershell.exe\`（8/25/60 秒异步复检仍保持强制刷新）。
