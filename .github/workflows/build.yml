@@ -304,6 +304,11 @@ jobs:
           - **自动更新**：内置更新器按架构严格匹配安装包，请下载与你的机器架构一致的版本，否则更新会被跳过并提示无可用安装包。
 
           ### Highlights / 更新亮点
+          - **1.6.15 — 全链路算法修复、主进程与前端性能重构、自动更新与 MCP 加固**:
+            - **核心选路/测速/订阅与唤醒修复**: 稳定 \`urltest\` 成员顺序消除每 5 分钟 TUN 无故断网；国家组迟滞选路真正生效，修复 \`Ukraine/Fukuoka/Busan\` 等国家正则误判与多流测速卡死流失真；订阅刷新保留节点 ID/端口与历史测速且无变动跳过重启；修复睡眠唤醒空网关负缓存与 Windows \`ping\` 假阳性。
+            - **主进程与指纹性能重构**: 每 HTTP 请求改 \`WeakMap\` O(1) 缓存请求头，消除全量遍历与重复指纹计算；解耦 GPU/CPU 核数绑定并修复 \`window.chrome\` 终极隐身补丁死代码；\`StateStore\` 改异步防抖落盘、分区 GC 保护持久化 Profile、Windows 代理探测改原生 \`reg.exe\`、规则变更 600ms 防抖合并 TUN 重载。
+            - **前端渲染与交互体验升级**: 修复原生 \`WebContentsView\` 遮挡权限条与 Toast；日志外置环形缓冲 store 消除全树重渲染；应用分流页改共享可搜索出站选择器（消除 40,000+ DOM 节点）并隔离 1.5s 流量轮询；补齐抽屉搜索、乐观更新与破坏性操作二次确认。
+            - **自动更新器、扩展管理与 MCP 加固**: 修复 Windows \`/DIR=\` 空格路径与 macOS \`osascript\` 参数转义、SHA-256 校验改为 fail-closed；扩展解压拦截 symlink zip-slip 并默认关闭 \`allowFileAccess\`；MCP Server 支持并发派发、请求超时、macOS 自动发现与断连自动重读端点配置。
           - **1.6.14 — 补齐微信 \`weixin.com\` 与国内主流视频 CDN 本地 DNS 列表，修复视频号提示「检查是否配置了代理」与视频卡顿**:
             - **微信长连接不再落入 FakeIP**: 补入 \`weixin.com\`、\`wechatos.net\`、\`tenpay.com\`、\`qcloudcdn.com\`、\`tencent-cloud.net\`、\`cdntips.net\`、\`cdn-go.cn\`、\`idqqimg.com\`，修复 \`longcloud.weixin.com\` 被解析成 \`198.18.x.x\` 导致微信视频号报错「暂无法观看此视频，可尝试切换网络或检查是否配置了代理」。
             - **国内视频 CDN 直连本地解析**: 补入字节/抖音/头条（\`douyinvod.com\`、\`toutiaostatic.com\`、\`zijieapi.com\`、\`snssdk.com\`、\`bytegoofy.com\`、\`zjcdn.com\` 等）、快手、爱奇艺、优酷、芒果、虎牙、斗鱼、小红书、微博、B站接口域名，\`Real-IP\` 模式下不再被海外代理 DNS 解析到新加坡节点。
