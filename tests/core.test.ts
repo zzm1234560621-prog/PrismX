@@ -6584,6 +6584,10 @@ describe('StateStore never silently destroys an unreadable state file', () => {
     );
     assert.ok(cnLocalIdx >= 0, 'domestic CN/WeChat domains must have a local-dns rule when defaultOutbound is direct');
     assert.ok(
+      (dnsRules[cnLocalIdx].domain_suffix as string[]).includes('weixin.com'),
+      'WeChat root domain weixin.com must be resolved via local-dns instead of falling into FakeIP',
+    );
+    assert.ok(
       catchAllFakeipIdx > cnLocalIdx,
       'domestic CN/WeChat local-dns rule must come before the catch-all fakeip-dns rule',
     );
