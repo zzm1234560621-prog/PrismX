@@ -74,12 +74,39 @@ function normalizeIntervalMinutes(minutes: number): number {
   return Math.min(Math.max(minutes, MIN_INTERVAL_MINUTES), MAX_INTERVAL_MINUTES);
 }
 
+const REFRESH_CONCURRENCY = 3;
+const BACKOFF_BASE_MS = 2 * 60_000;
+
+/** Run async workers with a bounded pool, preserving input order for side effects. */
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIndex = 0;
+  const runners = Array.from(
+    { length: Math.min(Math.max(1, Math.floor(concurrency)), items.length) },
+    async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        await worker(items[index]);
+      }
+    },
+  );
+  await Promise.all(runners);
+}
+
 export class SubscriptionAutoRefresher {
   private readonly options: SubscriptionAutoRefresherOptions;
   private timer?: ReturnType<typeof setInterval>;
   private started = false;
   private running = false;
+  private pendingForceAll = false;
   private intervalMinutes = 0;
+  /** Per-subscription exponential backoff after a failed refresh. */
+  private readonly failureState = new Map<string, { failures: number; nextRetryAt: number }>();
 
   constructor(options: SubscriptionAutoRefresherOptions) {
     this.options = options;
@@ -106,34 +133,61 @@ export class SubscriptionAutoRefresher {
   /**
    * Refresh due subscriptions. `forceAll` ignores both the interval and each
    * subscription's `updatedAt`, which is used for manual "refresh all" actions.
-   * Concurrent calls are ignored through the `running` lock.
+   * Concurrent calls are coalesced: a manual force that arrives while a
+   * scheduled pass is running is remembered and replayed afterwards instead of
+   * being dropped.
    */
   async runDueRefreshes(forceAll = false): Promise<void> {
-    if (this.running) return;
+    if (this.running) {
+      if (forceAll) this.pendingForceAll = true;
+      return;
+    }
 
     const intervalMs = this.intervalMinutes * 60_000;
     if (!forceAll && intervalMs <= 0) return;
 
     this.running = true;
+    if (forceAll) this.failureState.clear();
     try {
       const subscriptions = this.readSubscriptions();
       const now = Date.now();
-      for (const subscription of subscriptions) {
-        if (!subscription || typeof subscription.id !== 'string' || !subscription.id) continue;
+      const due = subscriptions.filter((subscription) => {
+        if (!subscription || typeof subscription.id !== 'string' || !subscription.id) {
+          return false;
+        }
+        if (forceAll) return true;
         const lastUpdatedAt =
           typeof subscription.updatedAt === 'number' && Number.isFinite(subscription.updatedAt)
             ? subscription.updatedAt
             : 0;
-        if (!forceAll && now - lastUpdatedAt < intervalMs) continue;
+        if (now - lastUpdatedAt < intervalMs) return false;
+        const failure = this.failureState.get(subscription.id);
+        // Exponential backoff: retry at 2m, 4m, 8m ... capped at the configured
+        // interval so a dead subscription cannot hammer its provider every tick.
+        return !failure || now >= failure.nextRetryAt;
+      });
 
+      await runWithConcurrency(due, REFRESH_CONCURRENCY, async (subscription) => {
+        const id = subscription.id;
         try {
-          await this.options.refreshOne(subscription.id, !forceAll);
+          await this.options.refreshOne(id, !forceAll);
+          this.failureState.delete(id);
         } catch (error) {
+          const failures = (this.failureState.get(id)?.failures ?? 0) + 1;
+          const backoffMs = Math.min(
+            intervalMs > 0 ? intervalMs : BACKOFF_BASE_MS,
+            BACKOFF_BASE_MS * 2 ** (failures - 1),
+          );
+          this.failureState.set(id, { failures, nextRetryAt: Date.now() + backoffMs });
           this.reportError(error);
         }
-      }
+      });
     } finally {
       this.running = false;
+      if (this.pendingForceAll) {
+        this.pendingForceAll = false;
+        void this.runDueRefreshes(true).catch((error) => this.reportError(error));
+      }
     }
   }
 

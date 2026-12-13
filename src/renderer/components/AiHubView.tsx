@@ -27,6 +27,7 @@ import {
   ZapIcon,
 } from '../lib/Icons';
 import { useUi } from '../lib/ui';
+import { ConfirmButton } from './ConfirmButton';
 
 type HubSection = 'home' | 'skills' | 'agents' | 'history' | 'settings';
 
@@ -186,8 +187,33 @@ export default function AiHubView({
     }
   };
 
-  const handleCopyMcpConfig = async () => {
-    if (!mcpInfo) return;
+  const handleDeleteSkill = async (skill: AiSkill) => {
+    try {
+      await api.deleteAiSkill(skill.id);
+      await onRefresh();
+      ui.notify(t(`已删除技能：${skill.name}`, `Skill deleted: ${skill.name}`), 'success');
+    } catch (err) {
+      ui.notify(
+        t(`删除技能失败：${errorMessage(err)}`, `Failed to delete skill: ${errorMessage(err)}`),
+        'error',
+      );
+    }
+  };
+
+  const handleClearAiTasks = async () => {
+    try {
+      await api.clearAiTasks();
+      await onRefresh();
+      ui.notify(t('已清空 AI 任务历史', 'AI task history cleared'), 'success');
+    } catch (err) {
+      ui.notify(
+        t(`清空任务历史失败：${errorMessage(err)}`, `Failed to clear task history: ${errorMessage(err)}`),
+        'error',
+      );
+    }
+  };
+
+  const handleCopyMcpConfig = async () => {    if (!mcpInfo) return;
     const cfg = JSON.stringify(
       {
         mcpServers: {
@@ -319,9 +345,12 @@ export default function AiHubView({
           <div className="aihub-scroll">
             <div className="aihub-banner">
               <div>
-                <strong>多 IP 优势 · 并发 AI 执行引擎</strong>
+                <strong>{t('多 IP 优势 · 并发 AI 执行引擎', 'Multi-IP advantage · concurrent AI execution engine')}</strong>
                 <span style={{ marginLeft: 8, color: 'var(--text-soft)' }}>
-                  同一任务可同时分配给美国 / 日本 / 新加坡等独立 IP 标签页并行完成，Cookie 与出口完全隔离。
+                  {t(
+                    '同一任务可同时分配给美国 / 日本 / 新加坡等独立 IP 标签页并行完成，Cookie 与出口完全隔离。',
+                    'One task can run in parallel across independent US / Japan / Singapore IP tabs, with fully isolated cookies and exits.',
+                  )}
                 </span>
               </div>
               <button
@@ -329,15 +358,23 @@ export default function AiHubView({
                 className="btn btn-secondary btn-sm"
                 onClick={() => setSection('skills')}
               >
-                管理技能 →
+                {t('管理技能 →', 'Manage Skills →')}
               </button>
             </div>
 
             <div className="aihub-hero">
-              <h1>AI 多 IP 驾驶舱</h1>
+              <h1>{t('AI 多 IP 驾驶舱', 'AI Multi-IP Cockpit')}</h1>
               <p>
-                你的 AI Agent（MCP / CDP / HTTP API）与 {snapshot.nodes.length} 个代理节点已就绪。
-                {activeTab ? ` 当前活动标签页：${truncate(activeTab.title, 28)}` : ''}
+                {t(
+                  `你的 AI Agent（MCP / CDP / HTTP API）与 ${snapshot.nodes.length} 个代理节点已就绪。`,
+                  `Your AI Agents (MCP / CDP / HTTP API) and ${snapshot.nodes.length} proxy node(s) are ready.`,
+                )}
+                {activeTab
+                  ? t(
+                      ` 当前活动标签页：${truncate(activeTab.title, 28)}`,
+                      ` Active tab: ${truncate(activeTab.title, 28)}`,
+                    )
+                  : ''}
               </p>
             </div>
 
@@ -346,31 +383,43 @@ export default function AiHubView({
               <div className="aihub-metrics-top">
                 <div>
                   <div className="aihub-big-stat">
-                    已节省 <strong>{minutesSaved}</strong> 分钟
+                    {t('已节省', 'Saved')} <strong>{minutesSaved}</strong> {t('分钟', 'min')}
                   </div>
                   <div className="aihub-sub-stat">
-                    已节省 <strong>{formatCompactNumber(aiStats.tokensSaved)}</strong> AI Tokens
-                    <span className="aihub-saved-badge">· 压缩率 {savedPct}%</span>
+                    {t('已节省', 'Saved')} <strong>{formatCompactNumber(aiStats.tokensSaved)}</strong> AI Tokens
+                    <span className="aihub-saved-badge">
+                      {t(`· 压缩率 ${savedPct}%`, `· ${savedPct}% compression`)}
+                    </span>
                   </div>
                 </div>
                 <div className="aihub-metrics-right">
                   <span className="chip chip-ok">
-                    API {agentStatus.running ? `127.0.0.1:${agentStatus.port}` : '已停止'}
+                    API {agentStatus.running ? `127.0.0.1:${agentStatus.port}` : t('已停止', 'Stopped')}
                   </span>
                   <span className="chip">
-                    CDP {agentStatus.cdpActive ? `:${agentStatus.cdpPort}` : '未启用'}
+                    CDP {agentStatus.cdpActive ? `:${agentStatus.cdpPort}` : t('未启用', 'Disabled')}
                   </span>
                 </div>
               </div>
-              <div className="aihub-progress-track" aria-label="Token 节省比例">
+              <div className="aihub-progress-track" aria-label={t('Token 节省比例', 'Token savings ratio')}>
                 <div
                   className="aihub-progress-fill"
                   style={{ width: `${Math.max(12, Math.min(100, savedPct))}%` }}
                 />
               </div>
               <div className="aihub-progress-labels">
-                <span>结构化快照节省 {formatCompactNumber(aiStats.tokensSaved)}</span>
-                <span>累计消耗 {formatCompactNumber(aiStats.tokensUsed)} · 执行 {aiStats.totalTasks} 任务</span>
+                <span>
+                  {t(
+                    `结构化快照节省 ${formatCompactNumber(aiStats.tokensSaved)}`,
+                    `Saved via structured snapshots ${formatCompactNumber(aiStats.tokensSaved)}`,
+                  )}
+                </span>
+                <span>
+                  {t(
+                    `累计消耗 ${formatCompactNumber(aiStats.tokensUsed)} · 执行 ${aiStats.totalTasks} 任务`,
+                    `Used ${formatCompactNumber(aiStats.tokensUsed)} · ${aiStats.totalTasks} task(s) run`,
+                  )}
+                </span>
               </div>
             </section>
 
@@ -378,9 +427,12 @@ export default function AiHubView({
             <section className="card">
               <div className="card-head">
                 <div>
-                  <h2>多 IP 一键并发执行 Skill</h2>
+                  <h2>{t('多 IP 一键并发执行 Skill', 'Run a Skill across multiple IPs')}</h2>
                   <p className="card-sub">
-                    勾选多个国家/节点作为出口，一条命令在多个独立 IP 标签页并发跑完并汇总结果。
+                    {t(
+                      '勾选多个国家/节点作为出口，一条命令在多个独立 IP 标签页并发跑完并汇总结果。',
+                      'Pick multiple countries/nodes as exits; one command runs concurrently in independent IP tabs and aggregates the results.',
+                    )}
                   </p>
                 </div>
                 {selectedSkill ? (
@@ -393,8 +445,11 @@ export default function AiHubView({
                     <PlayIcon size={13} />
                     <span>
                       {runningSkillId === selectedSkill.id
-                        ? '并发执行中…'
-                        : `在 ${selectedTargets.length} 路 IP 并发运行`}
+                        ? t('并发执行中…', 'Running concurrently…')
+                        : t(
+                            `在 ${selectedTargets.length} 路 IP 并发运行`,
+                            `Run on ${selectedTargets.length} IP route(s)`,
+                          )}
                     </span>
                   </button>
                 ) : null}
@@ -454,10 +509,16 @@ export default function AiHubView({
                 <div className="aihub-run-results">
                   <div className="kv-row" style={{ marginBottom: 6 }}>
                     <strong>
-                      上次并发结果：{lastRunResult.skillName} ({lastRunResult.durationMs}ms)
+                      {t(
+                        `上次并发结果：${lastRunResult.skillName} (${lastRunResult.durationMs}ms)`,
+                        `Last run: ${lastRunResult.skillName} (${lastRunResult.durationMs}ms)`,
+                      )}
                     </strong>
                     <span className="mono" style={{ fontSize: 11.5 }}>
-                      {lastRunResult.results.filter((r) => r.ok).length}/{lastRunResult.results.length} 成功
+                      {t(
+                        `${lastRunResult.results.filter((r) => r.ok).length}/${lastRunResult.results.length} 成功`,
+                        `${lastRunResult.results.filter((r) => r.ok).length}/${lastRunResult.results.length} succeeded`,
+                      )}
                     </span>
                   </div>
                   <div className="aihub-result-grid">
@@ -467,7 +528,7 @@ export default function AiHubView({
                           <span className="badge badge-accent">{r.resolvedNodeName}</span>
                           {r.exitIp ? <span className="mono">{r.exitIp}</span> : null}
                           <span className={`badge ${r.ok ? 'badge-success' : 'badge-warn'}`}>
-                            {r.ok ? '成功' : '失败'}
+                            {r.ok ? t('成功', 'Success') : t('失败', 'Failed')}
                           </span>
                         </div>
                         <div className="aihub-result-body">
@@ -484,21 +545,29 @@ export default function AiHubView({
             <section className="card">
               <div className="card-head">
                 <div>
-                  <h2>最近 AI 任务</h2>
-                  <p className="card-sub">任意 Agent 执行过的任务都可以一键存为可跨多 IP 复用的 Skill。</p>
+                  <h2>{t('最近 AI 任务', 'Recent AI Tasks')}</h2>
+                  <p className="card-sub">
+                    {t(
+                      '任意 Agent 执行过的任务都可以一键存为可跨多 IP 复用的 Skill。',
+                      'Any task an Agent has run can be saved as a reusable multi-IP Skill in one click.',
+                    )}
+                  </p>
                 </div>
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
                   onClick={() => setSection('history')}
                 >
-                  查看全部历史 →
+                  {t('查看全部历史 →', 'View Full History →')}
                 </button>
               </div>
 
               {aiTasks.length === 0 ? (
                 <div className="empty-inline">
-                  暂无 AI 任务记录。点击上方「并发运行」或让外部 Agent 通过 MCP / HTTP API 控制浏览器后，任务会自动出现在这里。
+                  {t(
+                    '暂无 AI 任务记录。点击上方「并发运行」或让外部 Agent 通过 MCP / HTTP API 控制浏览器后，任务会自动出现在这里。',
+                    'No AI task records yet. Run a skill above or let an external Agent control the browser via MCP / HTTP API, and tasks will appear here automatically.',
+                  )}
                 </div>
               ) : (
                 <div className="aihub-task-list">
@@ -512,7 +581,7 @@ export default function AiHubView({
                         </div>
                         <div className="aihub-task-meta">
                           <span>{formatClock(new Date(task.startedAt).toISOString())}</span>
-                          <span>· 耗时 {(task.durationMs / 1000).toFixed(1)}s</span>
+                          <span>{t(`· 耗时 ${(task.durationMs / 1000).toFixed(1)}s`, `· ${(task.durationMs / 1000).toFixed(1)}s elapsed`)}</span>
                           {task.summary ? <span>· {truncate(task.summary, 70)}</span> : null}
                         </div>
                       </div>
@@ -523,11 +592,11 @@ export default function AiHubView({
                           onClick={() => void handleMakeSkillFromTask(task.id)}
                         >
                           <SparkIcon size={12} />
-                          <span>存为 Skill</span>
+                          <span>{t('存为 Skill', 'Save as Skill')}</span>
                         </button>
                         <span className={`badge ${task.status === 'done' ? 'badge-success' : 'badge-warn'}`}>
                           <CheckIcon size={11} />
-                          {task.status === 'done' ? 'Done' : 'Error'}
+                          {task.status === 'done' ? t('完成', 'Done') : t('错误', 'Error')}
                         </span>
                       </div>
                     </div>
@@ -540,8 +609,13 @@ export default function AiHubView({
           <div className="aihub-scroll">
             <div className="view-header" style={{ padding: 0, border: 0 }}>
               <div>
-                <h1>多 IP 自动化技能库 (Skills)</h1>
-                <p>先选定目标出口 IP 集合，再一键并发运行任意技能，结果自动汇总。</p>
+                <h1>{t('多 IP 自动化技能库 (Skills)', 'Multi-IP Automation Skills')}</h1>
+                <p>
+                  {t(
+                    '先选定目标出口 IP 集合，再一键并发运行任意技能，结果自动汇总。',
+                    'Pick a set of target exit IPs, then run any skill concurrently with aggregated results.',
+                  )}
+                </p>
               </div>
               <button
                 type="button"
@@ -549,24 +623,24 @@ export default function AiHubView({
                 onClick={() => setNewSkillOpen((v) => !v)}
               >
                 <PlusIcon size={14} />
-                <span>新建技能</span>
+                <span>{t('新建技能', 'New Skill')}</span>
               </button>
             </div>
 
             {newSkillOpen ? (
               <section className="card">
-                <h2 style={{ marginTop: 0 }}>创建自定义多 IP 技能</h2>
+                <h2 style={{ marginTop: 0 }}>{t('创建自定义多 IP 技能', 'Create a Custom Multi-IP Skill')}</h2>
                 <div className="aihub-var-row">
                   <label className="aihub-var-field">
-                    <span>技能名称</span>
+                    <span>{t('技能名称', 'Skill name')}</span>
                     <input
                       value={newSkillName}
                       onChange={(e) => setNewSkillName(e.target.value)}
-                      placeholder="例如：多地区价格巡检"
+                      placeholder={t('例如：多地区价格巡检', 'e.g. Multi-region price check')}
                     />
                   </label>
                   <label className="aihub-var-field">
-                    <span>目标网址（支持 {'{{url}}'} 变量）</span>
+                    <span>{t('目标网址（支持 {{url}} 变量）', 'Target URL (supports the {{url}} variable)')}</span>
                     <input
                       value={newSkillUrl}
                       onChange={(e) => setNewSkillUrl(e.target.value)}
@@ -575,11 +649,11 @@ export default function AiHubView({
                   </label>
                 </div>
                 <label className="aihub-var-field" style={{ marginTop: 8 }}>
-                  <span>技能描述</span>
+                  <span>{t('技能描述', 'Skill description')}</span>
                   <input
                     value={newSkillDesc}
                     onChange={(e) => setNewSkillDesc(e.target.value)}
-                    placeholder="说明该技能的用途…"
+                    placeholder={t('说明该技能的用途…', 'Describe what this skill does…')}
                   />
                 </label>
                 <div className="drawer-btn-row" style={{ marginTop: 10 }}>
@@ -588,14 +662,14 @@ export default function AiHubView({
                     className="btn btn-primary btn-sm"
                     onClick={() => void handleCreateSkill()}
                   >
-                    保存技能
+                    {t('保存技能', 'Save Skill')}
                   </button>
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
                     onClick={() => setNewSkillOpen(false)}
                   >
-                    取消
+                    {t('取消', 'Cancel')}
                   </button>
                 </div>
               </section>
@@ -603,7 +677,12 @@ export default function AiHubView({
 
             <section className="card">
               <div className="kv-row" style={{ marginBottom: 8 }}>
-                <strong>选择并发出口 IP 目标（已选 {selectedTargets.length} 路）</strong>
+                <strong>
+                  {t(
+                    `选择并发出口 IP 目标（已选 ${selectedTargets.length} 路）`,
+                    `Choose concurrent exit IP targets (${selectedTargets.length} selected)`,
+                  )}
+                </strong>
               </div>
               <div className="aihub-target-chips">
                 {availableTargets.map((t) => (
@@ -627,7 +706,7 @@ export default function AiHubView({
                     <div>
                       <h2 style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                         <span>{skill.name}</span>
-                        {skill.builtIn ? <span className="badge">内置</span> : null}
+                        {skill.builtIn ? <span className="badge">{t('内置', 'Built-in')}</span> : null}
                       </h2>
                       <p className="card-sub">{skill.description}</p>
                     </div>
@@ -639,20 +718,21 @@ export default function AiHubView({
                         onClick={() => void handleRunSkill(skill)}
                       >
                         <PlayIcon size={12} />
-                        <span>{runningSkillId === skill.id ? '运行中…' : '多 IP 并发运行'}</span>
+                        <span>
+                          {runningSkillId === skill.id
+                            ? t('运行中…', 'Running…')
+                            : t('多 IP 并发运行', 'Run on Multiple IPs')}
+                        </span>
                       </button>
                       {!skill.builtIn ? (
-                        <button
-                          type="button"
+                        <ConfirmButton
                           className="icon-btn"
-                          title="删除技能"
-                          onClick={async () => {
-                            await api.deleteAiSkill(skill.id);
-                            await onRefresh();
-                          }}
+                          title={t('删除技能', 'Delete skill')}
+                          confirmChildren={t('确认删除?', 'Confirm delete?')}
+                          onConfirm={() => handleDeleteSkill(skill)}
                         >
                           <TrashIcon size={14} />
-                        </button>
+                        </ConfirmButton>
                       ) : null}
                     </div>
                   </div>
@@ -677,10 +757,15 @@ export default function AiHubView({
                   ) : null}
 
                   <div className="aihub-task-meta" style={{ marginTop: 8 }}>
-                    <span>步骤数：{skill.steps.length}</span>
-                    <span>· 已运行 {skill.runCount} 次</span>
+                    <span>{t(`步骤数：${skill.steps.length}`, `Steps: ${skill.steps.length}`)}</span>
+                    <span>{t(`· 已运行 ${skill.runCount} 次`, `· Run ${skill.runCount} time(s)`)}</span>
                     {skill.lastRunAt ? (
-                      <span>· 最近：{formatClock(new Date(skill.lastRunAt).toISOString())}</span>
+                      <span>
+                        {t(
+                          `· 最近：${formatClock(new Date(skill.lastRunAt).toISOString())}`,
+                          `· Last run: ${formatClock(new Date(skill.lastRunAt).toISOString())}`,
+                        )}
+                      </span>
                     ) : null}
                   </div>
                 </div>
@@ -691,8 +776,13 @@ export default function AiHubView({
           <div className="aihub-scroll">
             <div className="view-header" style={{ padding: 0, border: 0 }}>
               <div>
-                <h1>已连接的 Agent 与接入协议</h1>
-                <p>支持 MCP Server、Chrome DevTools Protocol (CDP) 与本地 REST HTTP API。</p>
+                <h1>{t('已连接的 Agent 与接入协议', 'Connected Agents & Protocols')}</h1>
+                <p>
+                  {t(
+                    '支持 MCP Server、Chrome DevTools Protocol (CDP) 与本地 REST HTTP API。',
+                    'Supports the MCP Server, Chrome DevTools Protocol (CDP) and a local REST HTTP API.',
+                  )}
+                </p>
               </div>
               {mcpInfo ? (
                 <button
@@ -701,15 +791,15 @@ export default function AiHubView({
                   onClick={() => void handleCopyMcpConfig()}
                 >
                   <CopyIcon size={13} />
-                  <span>复制 MCP JSON 配置</span>
+                  <span>{t('复制 MCP JSON 配置', 'Copy MCP JSON Config')}</span>
                 </button>
               ) : null}
             </div>
 
             <section className="card">
-              <h2>活跃客户端 ({connectedAgents.length})</h2>
+              <h2>{t(`活跃客户端 (${connectedAgents.length})`, `Active Clients (${connectedAgents.length})`)}</h2>
               {connectedAgents.length === 0 ? (
-                <div className="empty-inline">暂未检测到外部 Agent 请求。</div>
+                <div className="empty-inline">{t('暂未检测到外部 Agent 请求。', 'No external Agent requests detected yet.')}</div>
               ) : (
                 <div className="aihub-result-grid">
                   {connectedAgents.map((ag) => (
@@ -719,8 +809,13 @@ export default function AiHubView({
                         <span className="badge badge-accent">{ag.protocol.toUpperCase()}</span>
                       </div>
                       <div className="aihub-task-meta" style={{ marginTop: 6 }}>
-                        <span>请求次数：{ag.requestCount}</span>
-                        <span>· 最近活跃：{formatClock(new Date(ag.lastSeenAt).toISOString())}</span>
+                        <span>{t(`请求次数：${ag.requestCount}`, `Requests: ${ag.requestCount}`)}</span>
+                        <span>
+                          {t(
+                            `· 最近活跃：${formatClock(new Date(ag.lastSeenAt).toISOString())}`,
+                            `· Last active: ${formatClock(new Date(ag.lastSeenAt).toISOString())}`,
+                          )}
+                        </span>
                       </div>
                     </div>
                   ))}
@@ -730,8 +825,10 @@ export default function AiHubView({
 
             {mcpInfo ? (
               <section className="card">
-                <h2>三步接入任意外部 AI（Antigravity / Claude / Cursor / Codex / Playwright）</h2>
-                <pre className="ai-code-block" style={{ maxHeight: 280 }}>{`# 1. MCP Server (推荐：支持 browser_snapshot / browser_run_skill 多 IP 并发)
+                <h2>{t('三步接入任意外部 AI（Antigravity / Claude / Cursor / Codex / Playwright）', 'Connect any external AI in three steps (Antigravity / Claude / Cursor / Codex / Playwright)')}</h2>
+                <pre className="ai-code-block" style={{ maxHeight: 280 }}>
+                  {t(
+                    `# 1. MCP Server (推荐：支持 browser_snapshot / browser_run_skill 多 IP 并发)
 command: ${mcpInfo.nodePath}
 args: ["${mcpInfo.serverScriptPath}"]
 env: { "ELECTRON_RUN_AS_NODE": "1", "PRISMX_API_URL": "${mcpInfo.apiUrl}" }
@@ -742,7 +839,21 @@ const browser = await chromium.connectOverCDP("${mcpInfo.cdpUrl}");
 # 3. 本地 HTTP API（创建日本出口标签页 / 抓取快照 / 并发跑 Skill）
 curl -X POST ${mcpInfo.apiUrl}/api/v1/tabs -H "Content-Type: application/json" -d "{\\"nodeId\\":\\"country:JP\\",\\"url\\":\\"https://api.ip.sb/geoip\\"}"
 curl ${mcpInfo.apiUrl}/api/v1/tabs/active/snapshot
-curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"targets\\":[\\"direct\\",\\"country:JP\\",\\"country:SG\\"]}"`}</pre>
+curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"targets\\":[\\"direct\\",\\"country:JP\\",\\"country:SG\\"]}"`,
+                    `# 1. MCP Server (recommended: browser_snapshot / browser_run_skill with multi-IP concurrency)
+command: ${mcpInfo.nodePath}
+args: ["${mcpInfo.serverScriptPath}"]
+env: { "ELECTRON_RUN_AS_NODE": "1", "PRISMX_API_URL": "${mcpInfo.apiUrl}" }
+
+# 2. Playwright / Puppeteer standard CDP
+const browser = await chromium.connectOverCDP("${mcpInfo.cdpUrl}");
+
+# 3. Local HTTP API (create a Japan-exit tab / capture snapshots / run a Skill concurrently)
+curl -X POST ${mcpInfo.apiUrl}/api/v1/tabs -H "Content-Type: application/json" -d "{\\"nodeId\\":\\"country:JP\\",\\"url\\":\\"https://api.ip.sb/geoip\\"}"
+curl ${mcpInfo.apiUrl}/api/v1/tabs/active/snapshot
+curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"targets\\":[\\"direct\\",\\"country:JP\\",\\"country:SG\\"]}"`,
+                  )}
+                </pre>
               </section>
             ) : null}
           </div>
@@ -750,26 +861,28 @@ curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"ta
           <div className="aihub-scroll">
             <div className="view-header" style={{ padding: 0, border: 0 }}>
               <div>
-                <h1>AI 任务历史 ({aiTasks.length})</h1>
-                <p>查看所有由 MCP、HTTP API 或多 IP 技能流触发的任务记录。</p>
+                <h1>{t(`AI 任务历史 (${aiTasks.length})`, `AI Task History (${aiTasks.length})`)}</h1>
+                <p>
+                  {t(
+                    '查看所有由 MCP、HTTP API 或多 IP 技能流触发的任务记录。',
+                    'Review every task triggered by MCP, the HTTP API or multi-IP skill runs.',
+                  )}
+                </p>
               </div>
               {aiTasks.length > 0 ? (
-                <button
-                  type="button"
+                <ConfirmButton
                   className="btn btn-secondary btn-sm"
-                  onClick={async () => {
-                    await api.clearAiTasks();
-                    await onRefresh();
-                  }}
+                  confirmChildren={t('确认清空?', 'Confirm clear?')}
+                  onConfirm={handleClearAiTasks}
                 >
                   <TrashIcon size={13} />
-                  <span>清空历史</span>
-                </button>
+                  <span>{t('清空历史', 'Clear History')}</span>
+                </ConfirmButton>
               ) : null}
             </div>
 
             {aiTasks.length === 0 ? (
-              <div className="empty-state">暂无历史任务。</div>
+              <div className="empty-state">{t('暂无历史任务。', 'No task history yet.')}</div>
             ) : (
               <div className="aihub-task-list">
                 {aiTasks.map((task) => (
@@ -782,8 +895,13 @@ curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"ta
                       </div>
                       <div className="aihub-task-meta">
                         <span>{formatClock(new Date(task.startedAt).toISOString())}</span>
-                        <span>· 耗时 {(task.durationMs / 1000).toFixed(1)}s</span>
-                        <span>· 节省 {formatCompactNumber(task.tokensSaved)} tokens</span>
+                        <span>{t(`· 耗时 ${(task.durationMs / 1000).toFixed(1)}s`, `· ${(task.durationMs / 1000).toFixed(1)}s elapsed`)}</span>
+                        <span>
+                          {t(
+                            `· 节省 ${formatCompactNumber(task.tokensSaved)} tokens`,
+                            `· Saved ${formatCompactNumber(task.tokensSaved)} tokens`,
+                          )}
+                        </span>
                       </div>
                       {task.summary ? (
                         <div className="aihub-result-body" style={{ marginTop: 4 }}>
@@ -798,7 +916,7 @@ curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"ta
                         onClick={() => void handleMakeSkillFromTask(task.id)}
                       >
                         <SparkIcon size={12} />
-                        <span>存为 Skill</span>
+                        <span>{t('存为 Skill', 'Save as Skill')}</span>
                       </button>
                     </div>
                   </div>
@@ -810,8 +928,13 @@ curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"ta
           <div className="aihub-scroll">
             <div className="view-header" style={{ padding: 0, border: 0 }}>
               <div>
-                <h1>AI 接口与安全设置</h1>
-                <p>控制本地 Agent HTTP 服务、鉴权 Token、元素高亮与实时动作日志。</p>
+                <h1>{t('AI 接口与安全设置', 'AI API & Security Settings')}</h1>
+                <p>
+                  {t(
+                    '控制本地 Agent HTTP 服务、鉴权 Token、元素高亮与实时动作日志。',
+                    'Control the local Agent HTTP server, auth token, element highlighting and live action logs.',
+                  )}
+                </p>
               </div>
             </div>
 
@@ -826,7 +949,7 @@ curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"ta
                       await onRefresh();
                     }}
                   />
-                  <span>启用本地 Agent HTTP API (127.0.0.1)</span>
+                  <span>{t('启用本地 Agent HTTP API (127.0.0.1)', 'Enable local Agent HTTP API (127.0.0.1)')}</span>
                 </label>
 
                 <label className="drawer-toggle">
@@ -838,7 +961,12 @@ curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"ta
                       await onRefresh();
                     }}
                   />
-                  <span>Agent 点击 / 输入时蓝色高亮目标元素</span>
+                  <span>
+                    {t(
+                      'Agent 点击 / 输入时蓝色高亮目标元素',
+                      'Highlight target elements in blue when the Agent clicks or types',
+                    )}
+                  </span>
                 </label>
 
                 <label className="drawer-toggle">
@@ -855,7 +983,7 @@ curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"ta
                       await onRefresh();
                     }}
                   />
-                  <span>要求 Bearer Token 鉴权</span>
+                  <span>{t('要求 Bearer Token 鉴权', 'Require Bearer Token authentication')}</span>
                 </label>
 
                 {aiSettings.requireAuth ? (
@@ -866,7 +994,7 @@ curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"ta
                       className="btn btn-secondary btn-sm"
                       onClick={async () => {
                         await copyText(aiSettings.authToken);
-                        ui.notify('已复制 Bearer Token', 'success');
+                        ui.notify(t('已复制 Bearer Token', 'Bearer Token copied'), 'success');
                       }}
                     >
                       <CopyIcon size={12} />
@@ -876,7 +1004,7 @@ curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"ta
 
                 <div className="ai-port-row">
                   <label>
-                    <span>HTTP API 端口</span>
+                    <span>{t('HTTP API 端口', 'HTTP API port')}</span>
                     <input
                       value={apiPortDraft}
                       onChange={(e) => setApiPortDraft(e.target.value)}
@@ -884,7 +1012,7 @@ curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"ta
                     />
                   </label>
                   <label>
-                    <span>CDP 远程调试端口（重启生效）</span>
+                    <span>{t('CDP 远程调试端口（重启生效）', 'CDP remote debugging port (restart required)')}</span>
                     <input
                       value={cdpPortDraft}
                       onChange={(e) => setCdpPortDraft(e.target.value)}
@@ -903,7 +1031,7 @@ curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"ta
                           cdpPort: Number(cdpPortDraft) || 9222,
                         });
                         await onRefresh();
-                        ui.notify('端口配置已保存', 'success');
+                        ui.notify(t('端口配置已保存', 'Port settings saved'), 'success');
                       } catch (err) {
                         ui.notify(errorMessage(err), 'error');
                       } finally {
@@ -911,7 +1039,7 @@ curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"ta
                       }
                     }}
                   >
-                    应用保存
+                    {t('应用保存', 'Apply & Save')}
                   </button>
                 </div>
               </div>
@@ -919,19 +1047,19 @@ curl -X POST ${mcpInfo.apiUrl}/api/v1/skills/skill_multi_ip_check/run -d "{\\"ta
 
             <section className="card">
               <div className="card-head">
-                <h2>实时 AI 动作日志 ({agentLogs.length})</h2>
+                <h2>{t(`实时 AI 动作日志 (${agentLogs.length})`, `Live AI Action Logs (${agentLogs.length})`)}</h2>
                 {agentLogs.length > 0 ? (
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
                     onClick={() => void onClearAgentLogs()}
                   >
-                    清空日志
+                    {t('清空日志', 'Clear Logs')}
                   </button>
                 ) : null}
               </div>
               {agentLogs.length === 0 ? (
-                <div className="empty-inline">暂无实时动作日志。</div>
+                <div className="empty-inline">{t('暂无实时动作日志。', 'No live action logs yet.')}</div>
               ) : (
                 <div className="ai-log-list" style={{ maxHeight: 320 }}>
                   {agentLogs.slice(0, 60).map((entry) => (

@@ -100,6 +100,32 @@ function decodeBase64Utf8(input: string): string {
   return '';
 }
 
+/** Default port implied by a proxy URI scheme that omits an explicit port. */
+function defaultPortForScheme(protocol: string): number {
+  const scheme = protocol.toLowerCase().replace(/:$/, '');
+  if (scheme === 'https') return 443;
+  if (scheme === 'http') return 80;
+  if (scheme.startsWith('socks')) return 1080;
+  return 0;
+}
+
+/** Splits `[v6]:port` / `host:port` without mistaking IPv6 colons for the port separator. */
+function splitHostPort(value: string): { server: string; port: number } | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const bracketed = /^\[([^\]]+)\]:(\d{1,5})$/.exec(trimmed);
+  if (bracketed) {
+    const server = normalizeHost(bracketed[1]);
+    const port = parsePort(bracketed[2]);
+    return isValidHost(server) && port ? { server, port } : null;
+  }
+  const sep = trimmed.lastIndexOf(':');
+  if (sep <= 0) return null;
+  const server = normalizeHost(trimmed.slice(0, sep));
+  const port = parsePort(trimmed.slice(sep + 1));
+  return isValidHost(server) && port ? { server, port } : null;
+}
+
 /** Extracts `host:port` from a non-http proxy URI for display purposes. */
 function sniffRawUriServerPort(uri: string): { server: string; port: number } | null {
   if (/^vmess:\/\//i.test(uri)) {
@@ -114,18 +140,39 @@ function sniffRawUriServerPort(uri: string): { server: string; port: number } | 
       // fall through to regex
     }
   }
-  const match = /@([^/?#:@\s]+):(\d{1,5})/.exec(uri) ?? /^[a-z0-9]+:\/\/[^/?#]*@?\[?([^/?#:@\]]+)\]?:(\d{1,5})/i.exec(uri);
-  if (!match) return null;
-  const port = parsePort(match[2]);
-  if (!port) return null;
-  const server = normalizeHost(match[1]);
-  if (!isValidHost(server)) return null;
-  return { server, port };
+
+  // `[userinfo@]host:port[?query][#fragment]` — IPv6 hosts are bracketed.
+  const withoutScheme = uri.replace(/^[a-z0-9+.-]+:\/\//i, '');
+  const body = withoutScheme.split(/[?#]/)[0];
+  const at = body.lastIndexOf('@');
+  if (at >= 0) {
+    const parsed = splitHostPort(body.slice(at + 1));
+    if (parsed) return parsed;
+  }
+
+  // Legacy `ss://<base64>` links (no `@` in the URI): the whole
+  // `method:password@host:port` payload is base64-encoded.
+  if (/^ss:\/\//i.test(uri) && at < 0) {
+    const decoded = decodeBase64Utf8(body.trim());
+    if (decoded) {
+      const innerAt = decoded.lastIndexOf('@');
+      const parsed = splitHostPort(innerAt >= 0 ? decoded.slice(innerAt + 1) : decoded);
+      if (parsed) return parsed;
+    }
+  }
+
+  return splitHostPort(body);
 }
 
 function splitLabel(line: string): { body: string; label: string } {
   const hash = line.lastIndexOf('#');
   if (hash < 0) return { body: line.trim(), label: '' };
+  // Only URI-form links may carry a `#fragment` label. In a bare
+  // `host:port:user:pass` line a `#` belongs to the password unless it follows
+  // whitespace, so it must not truncate the line.
+  const isUri = line.includes('://');
+  const whitespaceBefore = hash > 0 && /\s/.test(line[hash - 1]);
+  if (!isUri && !whitespaceBefore) return { body: line.trim(), label: '' };
   return {
     body: line.slice(0, hash).trim(),
     label: safeDecode(line.slice(hash + 1)).trim().slice(0, 80),
@@ -190,7 +237,7 @@ export function parseAssetImport(
         continue;
       }
       const server = normalizeHost(url.hostname);
-      const port = parsePort(url.port);
+      const port = parsePort(url.port || defaultPortForScheme(url.protocol));
       if (!isValidHost(server) || !port) {
         errors.push(`缺少有效主机或端口：${body.slice(0, 48)}`);
         continue;
@@ -207,6 +254,29 @@ export function parseAssetImport(
         ...(password ? { password } : {}),
       });
       continue;
+    }
+
+    // [IPv6]:port[:user:pass] — a bare IPv6 host cannot be split on ':'.
+    const ipv6 = /^\[([0-9a-fA-F:.]+)\]:(\d{1,5})(?::(.*))?$/.exec(body);
+    if (ipv6) {
+      const server = normalizeHost(ipv6[1]);
+      const port = parsePort(ipv6[2]);
+      if (isValidHost(server) && port) {
+        const rest = ipv6[3] ?? '';
+        const sep = rest.indexOf(':');
+        const username = sep >= 0 ? rest.slice(0, sep) : rest;
+        const password = sep >= 0 ? rest.slice(sep + 1) : '';
+        const baseName = label || `${server}:${port}`;
+        assets.push({
+          name: namePrefix ? `${namePrefix} ${baseName}` : baseName,
+          protocol: defaultProtocol,
+          server,
+          port,
+          ...(username ? { username } : {}),
+          ...(password ? { password } : {}),
+        });
+        continue;
+      }
     }
 
     // user:pass@host:port
@@ -281,17 +351,34 @@ export function applyAssetSession(input: {
   sessionTemplate?: string;
   sessionId?: string;
 }): { username?: string; password?: string } {
-  const sid = input.sessionId || input.sessionTemplate || '';
+  const passthrough = (): { username?: string; password?: string } => ({
+    ...(input.username ? { username: input.username } : {}),
+    ...(input.password ? { password: input.password } : {}),
+  });
+
+  const sessionId = input.sessionId || '';
   const template = input.sessionTemplate || '';
-  if (!template) {
-    return {
-      ...(input.username ? { username: input.username } : {}),
-      ...(input.password ? { password: input.password } : {}),
-    };
-  }
+  // Nothing to render without a concrete session id.
+  if (!sessionId) return passthrough();
+
+  const templateHasPlaceholder = /\{(sid|session)\}/i.test(template);
+  // Final sid: interpolate the current session id into the template when the
+  // template itself carries a placeholder (e.g. `user-{sid}` + `abcd` -> `user-abcd`).
+  const finalSid = templateHasPlaceholder
+    ? template.replace(/\{(sid|session)\}/gi, () => sessionId)
+    : sessionId;
+  // Credential placeholders always resolve to the concrete session id, so a template
+  // like `user-session-{sid}` is never interpolated into a credential twice.
+  const sid = sessionId;
+
   const render = (value: string | undefined): string | undefined => {
     if (typeof value !== 'string') return undefined;
-    return value.replace(/\{(sid|session|random)\}/gi, sid);
+    // A credential that is *only* the placeholder adopts the fully rendered template.
+    const placeholderOnly = /^\{(sid|session)\}$/i.exec(value.trim());
+    if (placeholderOnly && templateHasPlaceholder) {
+      return value.replace(placeholderOnly[0], () => finalSid);
+    }
+    return value.replace(/\{(sid|session|random)\}/gi, () => sid);
   };
   const username = render(input.username);
   const password = render(input.password);

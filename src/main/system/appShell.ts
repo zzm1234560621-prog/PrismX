@@ -15,6 +15,7 @@ import type { MainCtx, WindowContext } from '../ipc/context';
 import { getRuntimeNodes, startTunRouting, stopTunRouting } from '../ipc/router';
 
 let appTray: Tray | null = null;
+let lastTrayState: { tunRunning: boolean; keepRunningInBackground: boolean } | null = null;
 let windowSeq = 0;
 let hasLoggedBackgroundHide = false;
 let sessionPersistTimer: NodeJS.Timeout | null = null;
@@ -33,6 +34,7 @@ export function destroyTray(): void {
     }
     appTray = null;
   }
+  lastTrayState = null;
 }
 
 export function resolveRendererHtml(): string {
@@ -107,7 +109,7 @@ export async function pruneStalePartitions(mainCtx: MainCtx): Promise<void> {
     let removed = 0;
     for (let index = 0; index < plan.remove.length; index += 1) {
       try {
-        fs.rmSync(path.join(partitionRoot, plan.remove[index]), { recursive: true, force: true });
+        await fs.promises.rm(path.join(partitionRoot, plan.remove[index]), { recursive: true, force: true });
         removed += 1;
       } catch {
         // A partition may be locked by a just-closed tab; it is retried next boot.
@@ -165,6 +167,8 @@ export function restoreOrCreateMainWindow(mainCtx: MainCtx, targetView?: WindowV
     void createBrowserWindow(mainCtx, { initialTab: { url: 'about:home', nodeId: 'direct' } }).then((ctx) => {
       if (targetView === 'routing') {
         mainCtx.safeSend(ctx.win, 'events:shortcutAction', 'open-routing');
+      } else if (targetView === 'settings') {
+        mainCtx.safeSend(ctx.win, 'events:shortcutAction', 'open-settings');
       }
     });
   }
@@ -189,6 +193,15 @@ export function refreshSystemTray(mainCtx: MainCtx): void {
   const tunRunning = Boolean(mainCtx.singbox?.getStatus().tunRunning);
   const keepBg = mainCtx.store ? mainCtx.store.getBrowserSettings().keepRunningInBackground !== false : true;
   appTray.setToolTip(tunRunning ? 'PrismX — 软件分流 (TUN) 后台运行中' : 'PrismX');
+
+  // Rebuilding the native menu on every state broadcast is wasteful (and can
+  // briefly close an open tray menu); only rebuild when the visible state changed.
+  const stateChanged =
+    !lastTrayState ||
+    lastTrayState.tunRunning !== tunRunning ||
+    lastTrayState.keepRunningInBackground !== keepBg;
+  if (!stateChanged) return;
+  lastTrayState = { tunRunning, keepRunningInBackground: keepBg };
 
   const menu = Menu.buildFromTemplate([
     { label: `PrismX v${app.getVersion()}`, enabled: false },
@@ -232,8 +245,8 @@ export function initSystemTray(mainCtx: MainCtx): void {
     appTray = new Tray(createTrayNativeImage());
     if (process.platform !== 'darwin') {
       appTray.on('click', () => restoreOrCreateMainWindow(mainCtx));
-      appTray.on('double-click', () => restoreOrCreateMainWindow(mainCtx));
     }
+    lastTrayState = null;
     refreshSystemTray(mainCtx);
   } catch (err) {
     mainCtx.appendAppLog('warn', `创建系统托盘图标失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -539,7 +552,7 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
       preload: path.resolve(__dirname, '..', 'preload', 'index.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
@@ -568,6 +581,9 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
     historyBroadcastTimer.unref?.();
   };
 
+  /** Permission prompts raised by this window; rejected when the window closes. */
+  const pendingPermissionIds = new Set<string>();
+
   const tm = new TabManager(win, () => getRuntimeNodes(mainCtx), {
     enableSpareTab: !mainCtx.isSmokeTest,
     getBrowserSettings: () => mainCtx.store.getBrowserSettings(),
@@ -586,6 +602,7 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
     },
     onPermissionRequest: (handle) => {
       mainCtx.pendingPermissionPrompts.set(handle.payload.id, handle);
+      pendingPermissionIds.add(handle.payload.id);
       mainCtx.safeSend(win, 'events:permissionRequest', handle.payload);
       if (!win.isFocused()) {
         mainCtx.appendAppLog('info', `网页请求权限：${handle.payload.origin} (${handle.payload.permission})`);
@@ -687,6 +704,23 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
   });
 
   win.on('closed', () => {
+    if (historyBroadcastTimer) {
+      clearTimeout(historyBroadcastTimer);
+      historyBroadcastTimer = null;
+    }
+    // The renderer that owns these prompts is gone: deny instead of leaking a
+    // pending promise (and the tab's WebContents) forever.
+    for (const id of pendingPermissionIds) {
+      const pending = mainCtx.pendingPermissionPrompts.get(id);
+      if (!pending) continue;
+      mainCtx.pendingPermissionPrompts.delete(id);
+      try {
+        pending.resolve(false);
+      } catch {
+        // A prompt already settled during teardown.
+      }
+    }
+    pendingPermissionIds.clear();
     lastShortcutByWindow.delete(ctx.id);
     tm.destroy();
     mainCtx.windows.delete(wcId);
@@ -703,6 +737,9 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
     const session = options!.restoreSession!;
     const activeIndex = Math.min(Math.max(0, session.activeIndex), session.tabs.length - 1);
     let activeId: string | null = null;
+    // Count restored tabs per profile and update the store once after the loop:
+    // rewriting the whole profile list for every tab is wasteful during restore.
+    const profileUsage = new Map<string, number>();
     for (let index = 0; index < session.tabs.length; index += 1) {
       const record = session.tabs[index];
       const profile = mainCtx.resolveProfileForTab(record.profileId);
@@ -720,14 +757,7 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
           background: index !== activeIndex,
         });
         if (record.profileId) {
-          mainCtx.store.setProfiles(
-            mainCtx.store.getProfiles().map((item) =>
-              item.id === record.profileId
-                ? { ...item, lastUsedAt: Date.now(), runCount: (item.runCount ?? 0) + 1 }
-                : item
-            ),
-            false
-          );
+          profileUsage.set(record.profileId, (profileUsage.get(record.profileId) ?? 0) + 1);
         }
         if (index === activeIndex) activeId = created.id;
       } catch (err) {
@@ -738,6 +768,18 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
       }
     }
     if (activeId) tm.activateTab(activeId);
+    if (profileUsage.size > 0) {
+      const now = Date.now();
+      mainCtx.store.setProfiles(
+        mainCtx.store.getProfiles().map((item) => {
+          const runs = profileUsage.get(item.id);
+          return runs
+            ? { ...item, lastUsedAt: now, runCount: (item.runCount ?? 0) + runs }
+            : item;
+        }),
+        false,
+      );
+    }
     if (session.tabs.length > 0) {
       mainCtx.appendAppLog('info', `已恢复上次会话的 ${session.tabs.length} 个标签页`);
       mainCtx.store.setProfiles(mainCtx.store.getProfiles(), true);

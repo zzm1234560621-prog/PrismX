@@ -62,6 +62,14 @@ export interface StateStoreOptions {
   secretCodec?: StateSecretCodec;
 }
 
+/**
+ * How a mutating method flushes to disk:
+ *  - `true`: synchronous atomic write before returning (durable across exit);
+ *  - `'debounced'`: coalesced async write via {@link StateStore.schedulePersist};
+ *  - `false`: leave the write to the caller.
+ */
+export type StatePersistMode = boolean | 'debounced';
+
 const DEFAULT_FILE_NAME = 'state.json';
 const ENCRYPTED_PREFIX = 'enc:v1:';
 
@@ -530,6 +538,7 @@ function sanitizeProxyAssets(value: unknown, warn: (message: string) => void): P
     const stickyMinutes = typeof entry.stickyMinutes === 'number' && entry.stickyMinutes > 0
       ? Math.min(24 * 60, Math.round(entry.stickyMinutes))
       : undefined;
+    const health = sanitizeAssetHealth(entry.health);
     result.push({
       id,
       name: (typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : id).slice(0, 120),
@@ -578,7 +587,7 @@ function sanitizeProxyAssets(value: unknown, warn: (message: string) => void): P
       ...(Number.isInteger(localPort) && localPort >= 1024 && localPort <= 65535
         ? { localPort }
         : {}),
-      ...(sanitizeAssetHealth(entry.health) ? { health: sanitizeAssetHealth(entry.health) } : {}),
+      ...(health ? { health } : {}),
       createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : Date.now(),
       ...(typeof entry.updatedAt === 'number' ? { updatedAt: entry.updatedAt } : {}),
     });
@@ -687,6 +696,7 @@ function sanitizeProfiles(value: unknown, warn: (message: string) => void): Brow
     const color = typeof entry.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(entry.color.trim())
       ? entry.color.trim()
       : undefined;
+    const fingerprint = sanitizeProfileFingerprint(entry.fingerprint);
     result.push({
       id,
       name: (typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : id).slice(0, 80),
@@ -701,9 +711,7 @@ function sanitizeProfiles(value: unknown, warn: (message: string) => void): Brow
       partition,
       fingerprintProtection: Boolean(entry.fingerprintProtection),
       ...(zoom !== undefined ? { zoomFactor: zoom } : {}),
-      ...(sanitizeProfileFingerprint(entry.fingerprint)
-        ? { fingerprint: sanitizeProfileFingerprint(entry.fingerprint) }
-        : {}),
+      ...(fingerprint ? { fingerprint } : {}),
       createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : Date.now(),
       ...(typeof entry.lastUsedAt === 'number' ? { lastUsedAt: entry.lastUsedAt } : {}),
       ...(typeof entry.runCount === 'number' && entry.runCount >= 0
@@ -817,6 +825,49 @@ function decryptSecretValue(
   }
 }
 
+function transformNodeSecrets(
+  node: ProxyNode,
+  fn: (value: unknown) => unknown,
+): ProxyNode {
+  // A node has secrets both at the top level (`rawUri`) and inside its sing-box
+  // outbound (`password` / `uuid` / `private_key`, plus nested obfs/REALITY keys).
+  // Clone only those paths instead of serializing the whole node.
+  const copy: ProxyNode = { ...node };
+  if (typeof node.rawUri === 'string') {
+    copy.rawUri = String(fn(node.rawUri) ?? '');
+  }
+  const outbound = node.singboxOutbound;
+  if (outbound && typeof outbound === 'object') {
+    const nextOutbound = { ...outbound };
+    if (typeof outbound['password'] === 'string') {
+      nextOutbound['password'] = fn(outbound['password']);
+    }
+    if (typeof outbound['uuid'] === 'string') {
+      nextOutbound['uuid'] = fn(outbound['uuid']);
+    }
+    if (typeof outbound['private_key'] === 'string') {
+      nextOutbound['private_key'] = fn(outbound['private_key']);
+    }
+    const obfs = outbound['obfs'];
+    if (isRecord(obfs) && typeof obfs['password'] === 'string') {
+      nextOutbound['obfs'] = { ...obfs, password: fn(obfs['password']) };
+    }
+    const tls = outbound['tls'];
+    if (
+      isRecord(tls) &&
+      isRecord(tls['reality']) &&
+      typeof tls['reality']['public_key'] === 'string'
+    ) {
+      nextOutbound['tls'] = {
+        ...tls,
+        reality: { ...tls['reality'], public_key: fn(tls['reality']['public_key']) },
+      };
+    }
+    copy.singboxOutbound = nextOutbound;
+  }
+  return copy;
+}
+
 function transformStateSecrets(
   state: PersistedState,
   mode: 'encrypt' | 'decrypt',
@@ -824,62 +875,45 @@ function transformStateSecrets(
   warn: (message: string) => void,
   cache?: Map<string, string>,
 ): PersistedState {
-  const copy = clone(state);
   const fn = (val: unknown): unknown =>
     mode === 'encrypt'
       ? encryptSecretValue(val, codec, cache)
       : decryptSecretValue(val, codec, warn, cache);
 
-  if (copy.aiSettings && typeof copy.aiSettings.authToken === 'string') {
-    copy.aiSettings.authToken = String(fn(copy.aiSettings.authToken) ?? '');
+  // Shallow-copy the top level and rebuild only the branches that carry secrets.
+  // A full `JSON.parse(JSON.stringify(state))` deep-cloned every history entry,
+  // bookmark and audit record on every single write.
+  const copy: PersistedState = { ...state };
+
+  if (state.aiSettings && typeof state.aiSettings.authToken === 'string') {
+    copy.aiSettings = {
+      ...state.aiSettings,
+      authToken: String(fn(state.aiSettings.authToken) ?? ''),
+    };
   }
-  if (Array.isArray(copy.subscriptions)) {
-    for (const sub of copy.subscriptions) {
-      if (sub && typeof sub.url === 'string') {
-        sub.url = String(fn(sub.url) ?? '');
-      }
-    }
+  if (Array.isArray(state.subscriptions)) {
+    copy.subscriptions = state.subscriptions.map((sub) => {
+      if (!sub || typeof sub.url !== 'string') return sub;
+      return { ...sub, url: String(fn(sub.url) ?? '') };
+    });
   }
-  if (Array.isArray(copy.nodes)) {
-    for (const node of copy.nodes) {
-      if (!node) continue;
-      if (typeof node.rawUri === 'string') {
-        node.rawUri = String(fn(node.rawUri) ?? '');
-      }
-      const outbound = node.singboxOutbound;
-      if (outbound && typeof outbound === 'object') {
-        if (typeof outbound['password'] === 'string') {
-          outbound['password'] = fn(outbound['password']);
-        }
-        if (typeof outbound['uuid'] === 'string') {
-          outbound['uuid'] = fn(outbound['uuid']);
-        }
-        if (typeof outbound['private_key'] === 'string') {
-          outbound['private_key'] = fn(outbound['private_key']);
-        }
-        const obfs = outbound['obfs'];
-        if (isRecord(obfs) && typeof obfs['password'] === 'string') {
-          obfs['password'] = fn(obfs['password']);
-        }
-        const tls = outbound['tls'];
-        if (isRecord(tls) && isRecord(tls['reality']) && typeof tls['reality']['public_key'] === 'string') {
-          tls['reality']['public_key'] = fn(tls['reality']['public_key']);
-        }
-      }
-    }
+  if (Array.isArray(state.nodes)) {
+    copy.nodes = state.nodes.map((node) => (node ? transformNodeSecrets(node, fn) : node));
   }
   // Proxy assets hold the same kind of credentials as nodes (residential gateways
   // embed user:pass in the URL), so they must be encrypted at rest as well.
-  if (Array.isArray(copy.proxyAssets)) {
-    for (const asset of copy.proxyAssets) {
-      if (!asset) continue;
+  if (Array.isArray(state.proxyAssets)) {
+    copy.proxyAssets = state.proxyAssets.map((asset) => {
+      if (!asset) return asset;
+      let next = asset;
       if (typeof asset.password === 'string') {
-        asset.password = String(fn(asset.password) ?? '');
+        next = { ...next, password: String(fn(asset.password) ?? '') };
       }
       if (typeof asset.rawUri === 'string') {
-        asset.rawUri = String(fn(asset.rawUri) ?? '');
+        next = { ...next, rawUri: String(fn(asset.rawUri) ?? '') };
       }
-    }
+      return next;
+    });
   }
   return copy;
 }
@@ -893,6 +927,12 @@ export class StateStore {
   private state: PersistedState = createDefaultState();
   private loaded = false;
   private persistTimer: NodeJS.Timeout | null = null;
+  /** In-flight single-flight async write; concurrent requests coalesce onto it. */
+  private asyncWrite: Promise<void> | null = null;
+  /** Set when a persist request arrived while an async write was in flight. */
+  private asyncQueued = false;
+  /** Bumped by every write so a superseded async pass drops its stale payload. */
+  private writeGeneration = 0;
   private readonly encryptedSecretCache = new Map<string, string>();
 
   constructor(userDataDir: string, options: StateStoreOptions = {}) {
@@ -1142,9 +1182,19 @@ export class StateStore {
     return this.state.browserSettings;
   }
 
-  setBrowserSettings(patch: Partial<BrowserSettings>, persist = true): BrowserSettings {
+  /**
+   * Merge a browser-settings patch.
+   *
+   * Settings are rare but must survive an immediate reload (and an app quit), so
+   * the default stays synchronous; high-frequency callers can pass `'debounced'`
+   * to use the coalescing async queue instead.
+   */
+  setBrowserSettings(
+    patch: Partial<BrowserSettings>,
+    persist: StatePersistMode = true,
+  ): BrowserSettings {
     this.state.browserSettings = sanitizeBrowserSettings({ ...this.state.browserSettings, ...patch });
-    if (persist) this.persist();
+    this.persistOrSchedule(persist);
     return this.state.browserSettings;
   }
 
@@ -1162,7 +1212,7 @@ export class StateStore {
     return this.state.history;
   }
 
-  addHistoryEntry(entry: HistoryItem, persist = true): HistoryItem[] {
+  addHistoryEntry(entry: HistoryItem, persist: StatePersistMode = 'debounced'): HistoryItem[] {
     const filtered = this.state.history.filter(
       (h) =>
         !(
@@ -1172,7 +1222,7 @@ export class StateStore {
         ),
     );
     this.state.history = [entry, ...filtered].slice(0, 500);
-    if (persist) this.persist();
+    this.persistOrSchedule(persist);
     return this.state.history;
   }
 
@@ -1366,7 +1416,7 @@ export class StateStore {
 
   addAiUsage(
     delta: Partial<AiUsageStats>,
-    persist = true
+    persist: StatePersistMode = 'debounced'
   ): AiUsageStats {
     this.state.aiStats = {
       totalTasks: this.state.aiStats.totalTasks + Math.max(0, Math.round(delta.totalTasks ?? 0)),
@@ -1375,8 +1425,18 @@ export class StateStore {
       tokensUsed: this.state.aiStats.tokensUsed + Math.max(0, Math.round(delta.tokensUsed ?? 0)),
       secondsSaved: this.state.aiStats.secondsSaved + Math.max(0, Math.round(delta.secondsSaved ?? 0)),
     };
-    if (persist) this.persist();
+    this.persistOrSchedule(persist);
     return this.state.aiStats;
+  }
+
+  /** Flush according to a caller-visible persist mode (see {@link StatePersistMode}). */
+  private persistOrSchedule(persist: StatePersistMode, delayMs = 500): void {
+    if (persist === false) return;
+    if (persist === 'debounced') {
+      this.schedulePersist(delayMs);
+      return;
+    }
+    this.persist();
   }
 
   schedulePersist(delayMs = 500): void {
@@ -1385,23 +1445,52 @@ export class StateStore {
     }
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null;
-      try {
-        this.persist();
-      } catch (err) {
-        this.warn(errorMessage(err));
-      }
+      void this.persistAsync().catch((err) => this.warn(errorMessage(err)));
     }, Math.max(50, delayMs));
   }
 
-  flush(): void {
+  /**
+   * Coalescing asynchronous flush.
+   *
+   * Concurrent callers share one in-flight write, and a request that arrives
+   * while a write is in flight is satisfied by exactly one trailing rewrite that
+   * snapshots the latest in-memory state (no lost updates).
+   */
+  persistAsync(): Promise<void> {
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
-      this.persist();
     }
+    if (this.asyncWrite) {
+      this.asyncQueued = true;
+      return this.asyncWrite;
+    }
+    const run = this.runPersistAsyncQueue();
+    this.asyncWrite = run;
+    return run;
   }
 
-  /** Atomically write the current in-memory state to `state.json`. */
+  /**
+   * Synchronously flush any pending debounced/async write.
+   *
+   * Kept synchronous on purpose: it is called on app exit (`before-quit`) and by
+   * unit tests that read `state.json` immediately after a mutation.
+   */
+  flushSync(): void {
+    const pending =
+      this.persistTimer !== null || this.asyncWrite !== null || this.asyncQueued;
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (pending) this.persist();
+  }
+
+  /** Backwards-compatible alias for {@link flushSync}. */
+  flush(): void {
+    this.flushSync();
+  }
+
   /**
    * Keeps a copy of a state file that could not be parsed.
    *
@@ -1421,23 +1510,19 @@ export class StateStore {
     }
   }
 
+  /** Atomically write the current in-memory state to `state.json` (blocking). */
   private persist(): void {
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
     }
+    // This synchronous write satisfies every queued async request; bumping the
+    // generation tells any in-flight async pass to discard its now-stale payload.
+    this.asyncQueued = false;
+    this.writeGeneration += 1;
     const tmpPath = `${this.statePath}.tmp`;
     const backupPath = `${this.statePath}.bak`;
-    const serialized = this.secretCodec
-      ? transformStateSecrets(
-          this.state,
-          'encrypt',
-          this.secretCodec,
-          this.warn,
-          this.encryptedSecretCache,
-        )
-      : this.state;
-    const payload = JSON.stringify(serialized, null, 2);
+    const payload = this.serializeState();
 
     try {
       fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
@@ -1460,6 +1545,97 @@ export class StateStore {
     } catch (error) {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // Best-effort cleanup only; the original failure is what matters.
+      }
+      throw new Error(
+        `Failed to persist state to ${this.statePath}: ${errorMessage(error)}`,
+        { cause: error instanceof Error ? error : undefined },
+      );
+    }
+  }
+
+  /** Encrypt secrets (when a codec is configured) and serialize the live state. */
+  private serializeState(): string {
+    const serialized = this.secretCodec
+      ? transformStateSecrets(
+          this.state,
+          'encrypt',
+          this.secretCodec,
+          this.warn,
+          this.encryptedSecretCache,
+        )
+      : this.state;
+    return JSON.stringify(serialized, null, 2);
+  }
+
+  /**
+   * Single-flight async writer loop.
+   *
+   * While a pass is writing, further requests only set `asyncQueued`; once the
+   * pass finishes, one extra pass snapshots the newest state (the "tail rewrite").
+   */
+  private async runPersistAsyncQueue(): Promise<void> {
+    try {
+      do {
+        this.asyncQueued = false;
+        await this.writeStateAsync();
+      } while (this.asyncQueued);
+    } finally {
+      this.asyncQueued = false;
+      this.asyncWrite = null;
+    }
+  }
+
+  /**
+   * Async twin of {@link persist}: copies the previous generation to `.bak`,
+   * writes a sibling temp file and renames it over `state.json`.
+   *
+   * Every pass carries a generation stamp so a synchronous `persist()` that lands
+   * mid-flight always wins instead of being overwritten by a stale async payload.
+   */
+  private async writeStateAsync(): Promise<void> {
+    const tmpPath = `${this.statePath}.tmp.async`;
+    const backupPath = `${this.statePath}.bak`;
+    const generation = (this.writeGeneration += 1);
+    const payload = this.serializeState();
+
+    try {
+      await fs.promises.mkdir(path.dirname(this.statePath), { recursive: true });
+      if (generation !== this.writeGeneration) return;
+      // One generation of rollback: the previous state survives the next write.
+      try {
+        await fs.promises.copyFile(this.statePath, backupPath);
+      } catch {
+        // A missing/locked backup must never block the real write.
+      }
+      if (generation !== this.writeGeneration) return;
+      await fs.promises.writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+      if (generation !== this.writeGeneration) {
+        try {
+          await fs.promises.unlink(tmpPath);
+        } catch {
+          // Best-effort cleanup only.
+        }
+        return;
+      }
+      await fs.promises.rename(tmpPath, this.statePath);
+      if (generation !== this.writeGeneration) {
+        // A synchronous write landed while our rename was in flight; re-apply the
+        // current state rather than leaving the stale payload on disk.
+        this.persist();
+        return;
+      }
+      if (process.platform !== 'win32') {
+        try {
+          await fs.promises.chmod(this.statePath, 0o600);
+        } catch {
+          // ignore on filesystems without POSIX mode bits
+        }
+      }
+    } catch (error) {
+      try {
+        await fs.promises.unlink(tmpPath);
       } catch {
         // Best-effort cleanup only; the original failure is what matters.
       }

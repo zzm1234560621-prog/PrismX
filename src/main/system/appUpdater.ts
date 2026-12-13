@@ -197,6 +197,86 @@ function escapePosixSingleQuoted(value: string): string {
   return `'${String(value || '').replace(/'/g, "'\"'\"'")}'`;
 }
 
+/** Per-request HTTP deadline for metadata/checksum fetches. */
+const HTTP_REQUEST_TIMEOUT_MS = 30_000;
+
+/**
+ * Combines abort signals (user cancel + per-request timeout) without relying on
+ * `AbortSignal.any`, which is unavailable on some older Node/Electron runtimes.
+ */
+function anyAbortSignal(signals: Array<AbortSignal | undefined>): AbortSignal {
+  const list = signals.filter((signal): signal is AbortSignal => Boolean(signal));
+  if (list.length === 0) return new AbortController().signal;
+  if (list.length === 1) return list[0];
+  const controller = new AbortController();
+  for (const signal of list) {
+    if (signal.aborted) {
+      controller.abort(signal.reason);
+      break;
+    }
+    signal.addEventListener('abort', () => controller.abort(signal.reason), { once: true });
+  }
+  return controller.signal;
+}
+
+function abortedByUserError(): Error {
+  const err = new Error('下载已取消');
+  err.name = 'AbortError';
+  return err;
+}
+
+/**
+ * Waits for a write-stream event but also settles on `error`, premature `close` and abort.
+ * Awaiting a bare `'drain'` event would hang forever as soon as the underlying write fails.
+ */
+function waitForStreamEvent(
+  ws: fs.WriteStream,
+  event: 'drain' | 'finish',
+  readError: () => Error | null,
+  signal?: AbortSignal,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const cleanup = (): void => {
+      ws.off(event, onDone);
+      ws.off('error', onError);
+      ws.off('close', onClose);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const settle = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn();
+    };
+    const onDone = (): void => settle(() => resolve());
+    const onError = (err: Error): void => settle(() => reject(err));
+    const onClose = (): void =>
+      settle(() => reject(readError() ?? new Error('更新包写入流在完成前被关闭')));
+    const onAbort = (): void => settle(() => reject(abortedByUserError()));
+
+    const existing = readError();
+    if (existing) {
+      settle(() => reject(existing));
+      return;
+    }
+    if (signal?.aborted) {
+      settle(() => reject(abortedByUserError()));
+      return;
+    }
+    // `close` already fired when the stream is destroyed before we subscribe.
+    if (ws.destroyed && event !== 'finish') {
+      settle(() => reject(new Error('更新包写入流在完成前被关闭')));
+      return;
+    }
+
+    ws.once(event, onDone);
+    ws.once('error', onError);
+    ws.once('close', onClose);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Builds the Windows command that runs the update script after the app exits.
  *
@@ -264,7 +344,10 @@ export function buildWindowsUpdateScript(opts: {
       ].join('\r\n')
     : [
         `Add-Content -Path $logPath -Value "Running silent installer..."`,
-        `$installerArgs = @('/SILENT', '/SP-', '/SUPPRESSMSGBOXES', '/CLOSEAPPLICATIONS', '/NORESTART', "/DIR=$installDir")`,
+        // Start-Process joins the argument array with spaces and does not re-quote entries, so an
+        // unquoted /DIR= would split "C:\Program Files\PrismX" into two arguments. Embed escaped
+        // double quotes so the installer receives a single /DIR="..." token.
+        `$installerArgs = @('/SILENT', '/SP-', '/SUPPRESSMSGBOXES', '/CLOSEAPPLICATIONS', '/NORESTART', "/DIR=\`"$installDir\`"")`,
         `$proc = Start-Process -FilePath $assetPath -ArgumentList $installerArgs -Wait -PassThru`,
         `Add-Content -Path $logPath -Value ("Installer exited with code " + $proc.ExitCode)`,
         `if ($proc.ExitCode -ne 0) { throw ("Installer failed with code " + $proc.ExitCode) }`,
@@ -378,7 +461,10 @@ export function buildMacUpdateScript(opts: {
     '  ditto "$STAGE_DIR/PrismX.app" "$TARGET_APP" >>"$LOG" 2>&1',
     '  xattr -cr "$TARGET_APP" >/dev/null 2>&1 || true',
     'else',
-    '  osascript -e "do shell script \\"rm -rf \'$TARGET_APP\' && ditto \'$STAGE_DIR/PrismX.app\' \'$TARGET_APP\' && (xattr -cr \'$TARGET_APP\' || true)\\" with administrator privileges" >>"$LOG" 2>&1',
+    // Never interpolate the app path into AppleScript source (a quote or backslash in the path
+    // would break out of the `do shell script` string). Pass the paths as osascript run
+    // arguments and let AppleScript's `quoted form of` escape them for the shell instead.
+    `  osascript -e 'on run argv' -e 'do shell script ("rm -rf " & quoted form of item 1 of argv & " && ditto " & quoted form of item 2 of argv & " " & quoted form of item 1 of argv & " && (xattr -cr " & quoted form of item 1 of argv & " || true)") with administrator privileges' -e 'end run' -- "$TARGET_APP" "$STAGE_DIR/PrismX.app" >>"$LOG" 2>&1`,
     'fi',
     'echo "Relaunching $TARGET_APP" >> "$LOG"',
     'open -n "$TARGET_APP" >>"$LOG" 2>&1 || true',
@@ -531,6 +617,8 @@ export class AppUpdater {
             Accept: 'application/vnd.github+json',
             'User-Agent': `PrismX/${this.status.currentVersion}`,
           },
+          // A hung release-metadata request must not leave the updater in 'checking' forever.
+          signal: AbortSignal.timeout(HTTP_REQUEST_TIMEOUT_MS),
         });
         if (!response.ok) {
           throw new Error(`GitHub Release API HTTP ${response.status}`);
@@ -703,6 +791,13 @@ export class AppUpdater {
 
         fs.rmSync(partPath, { force: true });
         const ws = fs.createWriteStream(partPath);
+        // Attach immediately: without an 'error' listener a failed write crashes the process, and
+        // a drain wait that only listens for 'drain' would hang forever on disk-full/EIO.
+        let streamError: Error | null = null;
+        ws.on('error', (err) => {
+          streamError = err;
+        });
+        const readStreamError = (): Error | null => streamError;
         let received = 0;
         let lastSpeedAt = Date.now();
         let lastSpeedBytes = 0;
@@ -721,7 +816,7 @@ export class AppUpdater {
               if (value && value.byteLength > 0) {
                 const canContinue = ws.write(Buffer.from(value));
                 if (!canContinue) {
-                  await new Promise<void>((resolve) => ws.once('drain', resolve));
+                  await waitForStreamEvent(ws, 'drain', readStreamError, abort.signal);
                 }
                 received += value.byteLength;
                 const now = Date.now();
@@ -747,11 +842,8 @@ export class AppUpdater {
             ws.write(buf);
             received = buf.byteLength;
           }
-          await new Promise<void>((resolve, reject) => {
-            ws.on('finish', resolve);
-            ws.on('error', reject);
-            ws.end();
-          });
+          ws.end();
+          await waitForStreamEvent(ws, 'finish', readStreamError, abort.signal);
         } catch (streamErr) {
           try {
             ws.destroy();
@@ -768,35 +860,45 @@ export class AppUpdater {
             speedBps: 0,
             viaProxy,
           });
+          // Fail closed: when the release advertises a checksum file, the install must not
+          // proceed unless the asset entry is present and its digest matches. A failed fetch,
+          // a non-200 response or a missing entry is an error — never a reason to skip
+          // verification.
+          let sumsText: string;
           try {
             const { response: sumRes } = await this.opts.fetchUrl(checksumAsset.browser_download_url, {
               headers: { 'User-Agent': `PrismX/${this.status.currentVersion}` },
-              signal: abort.signal,
+              signal: anyAbortSignal([abort.signal, AbortSignal.timeout(HTTP_REQUEST_TIMEOUT_MS)]),
             });
-            if (sumRes.ok) {
-              const sumsText = await sumRes.text();
-              const sums = parseSha256Sums(sumsText);
-              const expected = sums.get(asset.name.toLowerCase());
-              if (expected) {
-                const actual = await computeFileSha256(partPath);
-                if (actual !== expected) {
-                  fs.rmSync(partPath, { force: true });
-                  throw new Error(`SHA-256 校验失败（期望 ${expected.slice(0, 12)}，实际 ${actual.slice(0, 12)}）`);
-                }
-              }
+            if (!sumRes.ok) {
+              throw new Error(`HTTP ${sumRes.status}`);
             }
+            sumsText = await sumRes.text();
           } catch (verifyErr) {
-            if (verifyErr instanceof Error && verifyErr.message.includes('SHA-256')) {
-              throw verifyErr;
-            }
+            fs.rmSync(partPath, { force: true });
             if (abort.signal.aborted) {
               throw verifyErr;
             }
-            this.opts.onLog?.(
-              'warn',
-              `跳过在线校验和检查：${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
+            const reason = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
+            throw new Error(
+              `无法校验更新包：拉取校验文件 ${checksumAsset.name} 失败（${reason}），已中止安装`,
             );
           }
+
+          const expected = parseSha256Sums(sumsText).get(asset.name.toLowerCase());
+          if (!expected) {
+            fs.rmSync(partPath, { force: true });
+            throw new Error(
+              `无法校验更新包：校验文件 ${checksumAsset.name} 中未找到 ${asset.name} 的 SHA-256 条目，已中止安装`,
+            );
+          }
+          const actual = await computeFileSha256(partPath);
+          if (actual !== expected) {
+            fs.rmSync(partPath, { force: true });
+            throw new Error(`SHA-256 校验失败（期望 ${expected.slice(0, 12)}，实际 ${actual.slice(0, 12)}）`);
+          }
+        } else {
+          this.opts.onLog?.('warn', '发布版本未提供校验文件，已跳过 SHA-256 校验');
         }
 
         fs.rmSync(finalPath, { force: true });

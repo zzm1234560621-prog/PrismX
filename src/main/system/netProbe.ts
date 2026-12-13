@@ -131,6 +131,11 @@ function uniqueProbeableGateways(values: string[]): string[] {
 export function parseWindowsDefaultGateways(output: string): string[] {
   const found: string[] = [];
   for (const line of output.split(/\r?\n/)) {
+    // Everything below this heading is a *persistent* route: it may belong to a
+    // subnet the machine is not on any more, so pinging it would hang the wake
+    // probe on a dead gateway. Windows prints the heading in English ("Persistent
+    // Routes") or localized (e.g. "永久路由").
+    if (/^\s*(?:Persistent Routes|永久路由)/i.test(line)) break;
     const summary = /Default Gateway[^:]*:\s*(\d{1,3}(?:\.\d{1,3}){3})/i.exec(line);
     if (summary?.[1]) found.push(summary[1]);
     const tokens = line.trim().split(/\s+/);
@@ -249,7 +254,12 @@ export async function listDefaultGateways(): Promise<string[]> {
     // let the caller fall back to the address-based heuristic.
     gateways = [];
   }
-  gatewayCache = { at: Date.now(), gateways };
+  // Never cache an empty list. `GATEWAY_CACHE_MS` (4s) is longer than
+  // `NO_GATEWAY_GRACE_MS` (3s), so a cached `[]` would keep reporting
+  // `no-gateway` past the grace window and make the wake probe time out even
+  // after the route table had recovered. Clearing also drops a stale non-empty
+  // list that this sample just proved wrong.
+  gatewayCache = gateways.length > 0 ? { at: Date.now(), gateways } : null;
   return gateways;
 }
 
@@ -271,7 +281,12 @@ function pingArgs(gateway: string, timeoutMs: number): string[] {
 /** Sends one ICMP echo to the gateway. Any answer means the L2 path is alive. */
 export async function pingGateway(gateway: string, timeoutMs = 900): Promise<boolean> {
   try {
-    await execText('ping', pingArgs(gateway, timeoutMs), timeoutMs + 600);
+    const stdout = await execText('ping', pingArgs(gateway, timeoutMs), timeoutMs + 600);
+    // Windows' ping exits 0 even when it only reports "Destination host
+    // unreachable" (e.g. no ARP reply from the old gateway after a subnet
+    // change), which would look like a live link. A real echo reply always
+    // carries "TTL=<n>", so require that on Windows.
+    if (process.platform === 'win32' && !/TTL=/i.test(stdout)) return false;
     return true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
@@ -310,6 +325,11 @@ export async function checkPhysicalNetwork(
       addressCount: addresses.length,
     };
   }
+
+  // No gateway answered: the cached route table is probably stale (subnet
+  // change, DHCP reassignment during wake). Drop it so the next sample re-reads
+  // the routing table instead of re-pinging old gateways for 4s.
+  gatewayCache = null;
 
   if (pingBinaryMissing) {
     return { ready: false, reason: 'ping-unavailable', gateways, addressCount: addresses.length };
@@ -355,6 +375,11 @@ export async function waitForPhysicalNetwork(
     if (sample.reason === 'no-gateway') {
       if (noGatewaySince === null) noGatewaySince = Date.now();
       else if (Date.now() - noGatewaySince >= NO_GATEWAY_GRACE_MS) break;
+    } else {
+      // The default route is back (or was never missing): restart the grace
+      // window so a later transient drop cannot inherit the old timestamp and
+      // end the wait early.
+      noGatewaySince = null;
     }
     if (Date.now() >= deadline) break;
     await new Promise<void>((resolve) => setTimeout(resolve, intervalMs));

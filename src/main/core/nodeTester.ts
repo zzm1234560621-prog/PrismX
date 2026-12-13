@@ -426,13 +426,22 @@ async function measureMultiStreamDownload(
     ),
   );
 
-  const bytes = samples.reduce((sum, sample) => sum + sample.bytes, 0);
-  const firstByteAt = samples.reduce(
+  // Only streams that actually delivered data may define the measurement
+  // window. A stalled stream that contributes 0 bytes and only settles on the
+  // 8s timeout must not stretch `endedAt` (and therefore cut the reported
+  // throughput by roughly the stream count).
+  const validSamples = samples.filter(
+    (sample) => sample.bytes > 0 && sample.firstByteAt !== null,
+  );
+  if (validSamples.length === 0) return null;
+
+  const bytes = validSamples.reduce((sum, sample) => sum + sample.bytes, 0);
+  const firstByteAt = validSamples.reduce(
     (earliest, sample) =>
       sample.firstByteAt !== null && sample.firstByteAt < earliest ? sample.firstByteAt : earliest,
     Number.POSITIVE_INFINITY,
   );
-  const endedAt = samples.reduce((latest, sample) => Math.max(latest, sample.endedAt), 0);
+  const endedAt = validSamples.reduce((latest, sample) => Math.max(latest, sample.endedAt), 0);
   if (bytes <= 0 || !Number.isFinite(firstByteAt) || endedAt <= firstByteAt) return null;
 
   const seconds = Math.max(0.05, (endedAt - firstByteAt) / 1000);
@@ -508,7 +517,11 @@ async function probeProxyWarmLatency(
     }
     if (signal?.aborted) return first.latencyMs;
 
-    const remaining = Math.max(1500, deadline - Date.now());
+    // Never let the warm-up probe outlive the caller's deadline: the old
+    // `Math.max(1500, ...)` floor exceeded `timeoutMs` for short probes and
+    // made a slow node look healthy long after the caller gave up.
+    const remaining = deadline - Date.now();
+    if (remaining < 250) return first.latencyMs;
     try {
       const second = await proxyHttpGet(localPort, probeUrl, remaining, signal, {
         agent,

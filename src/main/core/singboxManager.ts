@@ -593,6 +593,29 @@ function canBindLoopbackPort(port: number): Promise<boolean> {
   });
 }
 
+/** Bounded-concurrency map used for port probes (a 200-node subscription opens no more than 16 sockets). */
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const runners = Array.from(
+    { length: Math.min(Math.max(1, Math.floor(concurrency)), items.length) },
+    async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await worker(items[index], index);
+      }
+    }
+  );
+  await Promise.all(runners);
+  return results;
+}
+
 /** Terminate a child process, escalating to taskkill on Windows. */
 async function terminateChild(child: ChildProcess, timeoutMs = 4000): Promise<void> {
   if (child.exitCode !== null || child.signalCode) return;
@@ -869,15 +892,19 @@ export class SingboxManager {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
-    try {
-      await this.stopTun();
-    } catch (error) {
-      this.appendLog('app', 'warn', `关闭 TUN 时出错: ${errorMessage(error)}`);
+    const [tunResult, browserResult] = await Promise.allSettled([
+      this.stopTun(),
+      this.stopBrowserCore(),
+    ]);
+    if (tunResult.status === 'rejected') {
+      this.appendLog('app', 'warn', `关闭 TUN 时出错: ${errorMessage(tunResult.reason)}`);
     }
-    try {
-      await this.stopBrowserCore();
-    } catch (error) {
-      this.appendLog('app', 'warn', `关闭浏览器内核时出错: ${errorMessage(error)}`);
+    if (browserResult.status === 'rejected') {
+      this.appendLog(
+        'app',
+        'warn',
+        `关闭浏览器内核时出错: ${errorMessage(browserResult.reason)}`,
+      );
     }
     this.stopLogTail();
     for (const stale of [this.statusFile, this.sessionFile, this.tunConfigPath, this.browserConfigPath]) {
@@ -932,22 +959,45 @@ export class SingboxManager {
     const used = new Set<number>();
     let changed = 0;
 
+    // Probe each distinct port once, concurrently. Sequential `canBind` calls
+    // took several seconds for a 200-node subscription.
+    const distinctPorts = [
+      ...new Set(
+        input
+          .map((node) => Number(node.localPort))
+          .filter((port) => Number.isInteger(port) && port >= 1024 && port <= 65535),
+      ),
+    ];
+    const probeResults = await mapWithConcurrency(distinctPorts, 16, (port) =>
+      canBindLoopbackPort(port),
+    );
+    const bindable = new Map<number, boolean>();
+    distinctPorts.forEach((port, index) => bindable.set(port, probeResults[index] === true));
+
     for (const node of input) {
       const port = Number(node.localPort);
       const valid = Number.isInteger(port) && port >= 1024 && port <= 65535;
-      const free = valid && !used.has(port) && (await canBindLoopbackPort(port));
+      const free = valid && !used.has(port) && bindable.get(port) === true;
       if (free) {
         used.add(port);
         out.push(node);
         continue;
       }
       let replacement = 0;
-      try {
-        replacement = await this.findFreeLoopbackPort();
-      } catch {
-        replacement = 0;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        try {
+          const candidate = await this.findFreeLoopbackPort();
+          if (candidate <= 0 || used.has(candidate)) continue;
+          // `findFreeLoopbackPort` closes its probe socket before returning, so
+          // another process can grab the port in between. Verify before use.
+          if (!(await canBindLoopbackPort(candidate))) continue;
+          replacement = candidate;
+          break;
+        } catch {
+          break;
+        }
       }
-      if (replacement > 0 && !used.has(replacement)) {
+      if (replacement > 0) {
         used.add(replacement);
         out.push({ ...node, localPort: replacement });
         changed += 1;
@@ -968,9 +1018,6 @@ export class SingboxManager {
 
   private async startBrowserCoreUnlocked(nodes: ProxyNode[]): Promise<void> {
     this.ensureSingbox();
-    // Must use the unlocked variant: calling the public (queued) `stopBrowserCore`
-    // from inside the browser queue deadlocks forever.
-    await this.stopBrowserCoreUnlocked();
 
     const rawNodes = Array.isArray(nodes) ? nodes : [];
     const candidateNodes: ProxyNode[] = [];
@@ -987,17 +1034,24 @@ export class SingboxManager {
     }
 
     const clashApi = await this.allocateClashApiEndpoint();
-    let validatedConfig = false;
+    // Validate the candidate config in a throwaway file *before* stopping the
+    // running core: a bad subscription node used to kill the working browser
+    // core and only then fail `sing-box check`, leaving every tab offline.
+    const validationConfigPath = path.join(
+      this.userDataDir,
+      `.${BROWSER_CONFIG_NAME}.${process.pid}.validate.tmp`,
+    );
+    let validatedConfig: SingboxConfig | null = null;
     const maxQuarantineAttempts = 20;
     for (let attempt = 0; attempt <= maxQuarantineAttempts; attempt += 1) {
       const config = buildBrowserConfig(candidateNodes, {
         ...SingboxManager.clashApiOptions(clashApi),
         enableCountryUrltest: true,
       });
-      writeJsonAtomic(this.browserConfigPath, config);
+      writeJsonAtomic(validationConfigPath, config);
       try {
-        await this.validateConfig(this.browserConfigPath);
-        validatedConfig = true;
+        await this.validateConfig(validationConfigPath);
+        validatedConfig = config;
         break;
       } catch (error) {
         const msg = errorMessage(error);
@@ -1015,12 +1069,31 @@ export class SingboxManager {
           }
         }
         this.browserClashApi = null;
+        this.removeSecretConfig(validationConfigPath);
+        this.removeSecretConfig(this.browserConfigPath);
         throw error;
       }
     }
     if (!validatedConfig) {
       this.browserClashApi = null;
+      this.removeSecretConfig(validationConfigPath);
+      this.removeSecretConfig(this.browserConfigPath);
       throw new Error('浏览器内核配置校验失败：异常节点过多');
+    }
+
+    // Config is valid: only now replace the running core. Must use the unlocked
+    // variant: calling the public (queued) `stopBrowserCore` from inside the
+    // browser queue deadlocks forever.
+    await this.stopBrowserCoreUnlocked();
+    try {
+      writeJsonAtomic(this.browserConfigPath, validatedConfig);
+    } catch (error) {
+      this.removeSecretConfig(validationConfigPath);
+      this.removeSecretConfig(this.browserConfigPath);
+      this.browserClashApi = null;
+      throw error;
+    } finally {
+      this.removeSecretConfig(validationConfigPath);
     }
 
     let child: ChildProcess;
@@ -1225,7 +1298,16 @@ export class SingboxManager {
       pending.nodes = nodes;
       pending.rules = rules;
       pending.tunSettings = tunSettings;
-      pending.options = options;
+      pending.options = {
+        ...pending.options,
+        ...options,
+        // A `force` reload must survive coalescing: otherwise a manual
+        // "apply now" that lands while another reload is queued is silently
+        // downgraded to a fingerprint no-op.
+        force: Boolean(pending.options?.force || options?.force),
+        adoptCandidatePorts:
+          options?.adoptCandidatePorts ?? pending.options?.adoptCandidatePorts,
+      };
       return pending.promise;
     }
 
@@ -1292,6 +1374,7 @@ export class SingboxManager {
       await this.validateConfig(this.tunConfigPath);
     } catch (error) {
       this.tunClashApi = null;
+      this.tunConfigFingerprint = null;
       this.adoptedProxyPorts = [];
       this.status.adoptedProxyPorts = [];
       await this.restoreWindowsForwarding();
@@ -1316,6 +1399,7 @@ export class SingboxManager {
       }
     } catch (error) {
       this.tunClashApi = null;
+      this.tunConfigFingerprint = null;
       this.adoptedProxyPorts = [];
       this.status.adoptedProxyPorts = [];
       await this.restoreWindowsForwarding();
@@ -1354,10 +1438,6 @@ export class SingboxManager {
             this.adoptedProxyPorts,
             tunSettings.adoptProxyPorts !== false
           );
-    if (this.tunMode !== 'none') {
-      this.adoptedProxyPorts = adoptPorts;
-      this.status.adoptedProxyPorts = [...adoptPorts];
-    }
 
     const config = buildTunConfig(
       nodes,
@@ -1392,13 +1472,19 @@ export class SingboxManager {
     }
 
     await this.validateConfig(this.tunConfigPath);
-    this.tunClashApi = clashApi;
-    this.tunConfigFingerprint = fingerprint;
 
     if (this.tunMode === 'helper') {
       const auth = this.helperAuth;
       if (!auth) throw new Error('TUN 助手连接信息丢失，请重新启动 TUN');
+      // Commit the new endpoint/fingerprint/adopted ports only after the helper
+      // actually accepted the reload. A failed reload leaves the old core (and
+      // its config) running, so recording the new state here would make every
+      // later retry look like a no-op and silently skip the restart.
       await this.reloadHelperWithRetry(auth);
+      this.tunClashApi = clashApi;
+      this.tunConfigFingerprint = fingerprint;
+      this.adoptedProxyPorts = adoptPorts;
+      this.status.adoptedProxyPorts = [...adoptPorts];
       await this.flushSystemDnsCache();
       this.appendLog('tun-core', 'info', 'TUN 配置已热重载');
       this.emitStatus();
@@ -1997,7 +2083,26 @@ export class SingboxManager {
   private readTunLogTail(maxChars = 350): string {
     try {
       if (!fs.existsSync(this.tunLogPath)) return '';
-      const raw = fs.readFileSync(this.tunLogPath, 'utf8');
+      // Only read the last 8 KB: a TUN log can grow to hundreds of MB and the
+      // start-failure path (which calls this) must stay cheap.
+      const stat = fs.statSync(this.tunLogPath);
+      const maxBytes = 8 * 1024;
+      const start = Math.max(0, stat.size - maxBytes);
+      const length = Math.min(stat.size, maxBytes);
+      if (length <= 0) return '';
+      const buffer = Buffer.alloc(length);
+      const fd = fs.openSync(this.tunLogPath, 'r');
+      try {
+        fs.readSync(fd, buffer, 0, length, start);
+      } finally {
+        fs.closeSync(fd);
+      }
+      let raw = buffer.toString('utf8');
+      if (start > 0) {
+        // Drop the partial first line caused by seeking into the middle.
+        const firstNewline = raw.indexOf('\n');
+        raw = firstNewline >= 0 ? raw.slice(firstNewline + 1) : raw;
+      }
       const lines = raw
         .split(/\r?\n/)
         .map((line) => line.trim())
@@ -2016,7 +2121,15 @@ export class SingboxManager {
 
     while (Date.now() < deadline) {
       if (fs.existsSync(this.statusFile)) {
-        const raw = fs.readFileSync(this.statusFile, 'utf8').trim();
+        let raw = '';
+        try {
+          // Windows can briefly lock the helper's freshly written status file
+          // (EBUSY) or remove it between `existsSync` and the read (ENOENT).
+          // Treat both as "not published yet" instead of aborting the start.
+          raw = fs.readFileSync(this.statusFile, 'utf8').trim();
+        } catch {
+          raw = '';
+        }
         if (raw) {
           let parsed: TunStatusFilePayload;
           try {
@@ -2281,17 +2394,45 @@ export class SingboxManager {
       if (stat.size < this.logTailOffset) this.logTailOffset = 0;
       if (stat.size <= this.logTailOffset) return;
 
-      const length = stat.size - this.logTailOffset;
+      const maxReadBytes = 64 * 1024;
+      const startedSkipping = stat.size - this.logTailOffset > maxReadBytes;
+      // If the backlog is larger than the per-tick budget, skip old data
+      // instead of reading megabytes into memory on the main thread and
+      // blocking the UI; the newest 64 KB is what matters for the log view.
+      const start = startedSkipping
+        ? stat.size - maxReadBytes
+        : this.logTailOffset;
+      const length = stat.size - start;
       const buffer = Buffer.alloc(length);
       const fd = fs.openSync(this.tunLogPath, 'r');
       try {
-        fs.readSync(fd, buffer, 0, length, this.logTailOffset);
+        fs.readSync(fd, buffer, 0, length, start);
       } finally {
         fs.closeSync(fd);
       }
-      this.logTailOffset = stat.size;
 
-      for (const line of buffer.toString('utf8').split(/\r?\n/)) {
+      let contentStart = 0;
+      if (startedSkipping) {
+        const firstNewline = buffer.indexOf(0x0a);
+        if (firstNewline < 0) {
+          // No complete line in the skipped window yet; retry the same window.
+          this.logTailOffset = start;
+          return;
+        }
+        contentStart = firstNewline + 1;
+      }
+      const lastNewline = buffer.lastIndexOf(0x0a);
+      if (lastNewline < contentStart) {
+        // Keep the offset at the last complete line so a half-written line is
+        // never emitted now and then duplicated on the next tick.
+        if (startedSkipping) this.logTailOffset = start + contentStart;
+        return;
+      }
+
+      const chunk = buffer.subarray(contentStart, lastNewline).toString('utf8');
+      this.logTailOffset = start + lastNewline + 1;
+
+      for (const line of chunk.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (trimmed) this.appendLog('tun-core', classifyLogLine(trimmed), trimmed);
       }

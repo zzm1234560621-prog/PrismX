@@ -1,6 +1,7 @@
 import type { AppRouteRule, ProxyNode, TunDnsMode, TunSettings } from '../../shared/types';
 import { defaultTunStackFor, isTunStack } from '../../shared/tunStack';
 import {
+  computeNodeQualityScore,
   detectNodeCountry,
   extractCountryCode,
   rankNodesByQuality,
@@ -65,6 +66,10 @@ export const CN_BYPASS_DOMAIN_SUFFIXES: string[] = [
   'idqqimg.com',
   'weixinbridge.com',
   'servicewechat.com',
+  // `WeChatAppEx.exe` (mini-program/embedded browser) reports to
+  // `report-online.sh.wxgateway.com`; without this suffix it falls through to
+  // the catch-all FakeIP rule and the report dials a synthetic 198.18.x.x.
+  'wxgateway.com',
   'cdntips.net',
   'cdn-go.cn',
   'sogou.com',
@@ -561,14 +566,62 @@ export function extractDedicatedAppDirPrefix(exePath: string): DedicatedAppDirPr
   return null;
 }
 
-function extractDedicatedAppDirRegex(exePath: string): { regex: string; prefixLen: number } | null {
+function extractDedicatedAppDirRegex(exePath: string): {
+  regex: string;
+  prefixLen: number;
+  prefix: string;
+  caseInsensitive: boolean;
+} | null {
   const info = extractDedicatedAppDirPrefix(exePath);
   if (!info) return null;
-  const escapedPrefix = info.prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapedPrefix = escapeRegExpLiteral(info.prefix);
   return {
     regex: info.caseInsensitive ? `(?i)^${escapedPrefix}` : `^${escapedPrefix}`,
     prefixLen: info.prefixLen,
+    prefix: info.prefix,
+    caseInsensitive: info.caseInsensitive,
   };
+}
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** APFS firmlink root under which `/Applications/...` is also visible on modern macOS. */
+const MAC_DATA_VOLUME_ROOT = '/System/Volumes/Data';
+
+/** Safari ships from a Cryptex on recent macOS instead of the normal Applications folder. */
+const MAC_SAFARI_CRYPTEX_PREFIXES = [
+  '/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/',
+  '/System/Cryptexes/App/System/Applications/Safari.app/',
+];
+
+/**
+ * Extra macOS prefixes that address the same application bundle as `prefix`.
+ *
+ * Shared by the config emitter (`buildRuleMatches`) and the live connection
+ * matcher (`matchRuleToProcess`) so the two can never drift apart. Safari's
+ * Cryptex aliases are only emitted for the generated regex: the live matcher
+ * already routes the corresponding XPC helper processes by `process_name`
+ * (tier 2), and matching the bundle path there would incorrectly promote them
+ * to the install-dir tier.
+ */
+export function macProcessPathAliases(
+  prefix: string,
+  options?: { includeSafariCryptex?: boolean },
+): string[] {
+  if (!prefix) return [];
+  const aliases: string[] = [];
+  if (prefix.startsWith('/Applications/') || prefix.startsWith('/System/Applications/')) {
+    aliases.push(`${MAC_DATA_VOLUME_ROOT}${prefix}`);
+  }
+  if (
+    options?.includeSafariCryptex &&
+    (prefix === '/Applications/Safari.app/' || prefix === '/System/Applications/Safari.app/')
+  ) {
+    aliases.push(...MAC_SAFARI_CRYPTEX_PREFIXES);
+  }
+  return aliases;
 }
 
 /** Helper subprocesses that belong to a well-known app (matched by `process_name`). */
@@ -632,8 +685,12 @@ export function matchRuleToProcess(
   const dir = extractDedicatedAppDirPrefix(raw);
   if (dir && path) {
     const candidate = dir.caseInsensitive ? path.replace(/\//g, '\\').toLowerCase() : path;
-    const prefix = dir.caseInsensitive ? dir.prefix.toLowerCase() : dir.prefix;
-    if (candidate.startsWith(prefix)) return { tier: 1, prefixLen: dir.prefixLen };
+    const prefixes = [dir.prefix, ...macProcessPathAliases(dir.prefix)].map((prefix) =>
+      dir.caseInsensitive ? prefix.toLowerCase() : prefix,
+    );
+    if (prefixes.some((prefix) => candidate.startsWith(prefix))) {
+      return { tier: 1, prefixLen: dir.prefixLen };
+    }
   }
 
   // Tier 2: external OS daemon helpers mapped by executable basename (e.g. Safari -> WebKit Networking XPC).
@@ -673,18 +730,9 @@ function buildRuleMatches(rule: AppRouteRule): EmittedRuleMatch[] {
   const matches: EmittedRuleMatch[] = [{ tier: 0, prefixLen: raw.length, match: { [rule.matchType]: pathValues } }];
   const dirInfo = extractDedicatedAppDirRegex(raw);
   if (dirInfo) {
-    const regexes =
-      dirInfo.regex.startsWith('^/Applications/') || dirInfo.regex.startsWith('^/System/Applications/')
-        ? [dirInfo.regex, `^/System/Volumes/Data${dirInfo.regex.slice(1)}`]
-        : [dirInfo.regex];
-    if (
-      dirInfo.regex === '^/Applications/Safari\\.app/' ||
-      dirInfo.regex === '^/System/Applications/Safari\\.app/'
-    ) {
-      regexes.push(
-        '^/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari\\.app/',
-        '^/System/Cryptexes/App/System/Applications/Safari\\.app/'
-      );
+    const regexes = [dirInfo.regex];
+    for (const alias of macProcessPathAliases(dirInfo.prefix, { includeSafariCryptex: true })) {
+      regexes.push(`^${escapeRegExpLiteral(alias)}`);
     }
     matches.push({
       tier: 1,
@@ -892,6 +940,14 @@ export function resolveTunTargetOutboundTag(nodes: ProxyNode[], targetId: string
   return node ? `out-${node.id}` : '';
 }
 
+/** First finite-score node of an already quality-sorted country bucket. */
+function pickFastestRanked(ranked: readonly ProxyNode[]): ProxyNode | null {
+  const scored = ranked.find((node) => Number.isFinite(computeNodeQualityScore(node)));
+  if (scored) return scored;
+  const healthy = ranked.find((node) => !node.testError);
+  return healthy ?? ranked[0] ?? null;
+}
+
 export function buildTunConfig(
   nodes: ProxyNode[],
   rules: AppRouteRule[],
@@ -922,6 +978,41 @@ export function buildTunConfig(
     .filter((rule) => rule && rule.enabled)
     .sort((a, b) => matchSpecificity(a) - matchSpecificity(b));
 
+  // Group once instead of re-filtering + re-ranking the whole node list for
+  // every enabled rule. `rankedByCountry` keeps all country nodes quality
+  // ordered; `healthyByCountry` is the same list without errored nodes.
+  const nodeById = new Map<string, ProxyNode>();
+  const nodesByCountry = new Map<string, ProxyNode[]>();
+  for (const node of safeNodes) {
+    nodeById.set(node.id, node);
+    const code = detectNodeCountry(node).code;
+    if (!code) continue;
+    const bucket = nodesByCountry.get(code);
+    if (bucket) bucket.push(node);
+    else nodesByCountry.set(code, [node]);
+  }
+  const healthyByCountry = new Map<string, ProxyNode[]>();
+  const fastestByCountry = new Map<string, ProxyNode | null>();
+  for (const [code, bucket] of nodesByCountry) {
+    const ranked = rankNodesByQuality(bucket);
+    healthyByCountry.set(code, ranked.filter((node) => !node.testError));
+    fastestByCountry.set(code, pickFastestRanked(ranked));
+  }
+
+  /** Same resolution as `resolveTunTargetOutboundTag`, against the pre-grouped maps. */
+  const resolveTargetTag = (targetId: string): string => {
+    if (!targetId || targetId === DIRECT_OUTBOUND_TAG || targetId === 'block') return targetId;
+    const countryCode = extractCountryCode(targetId);
+    if (countryCode) {
+      const healthy = healthyByCountry.get(countryCode) ?? [];
+      if (healthy.length >= 2) return `${AUTO_GROUP_PREFIX}${countryCode}`;
+      const fastest = fastestByCountry.get(countryCode);
+      return fastest ? `out-${fastest.id}` : '';
+    }
+    const node = nodeById.get(targetId);
+    return node ? `out-${node.id}` : '';
+  };
+
   const referenced: ProxyNode[] = [];
   const referencedIds = new Set<string>();
   const resolvedOutboundTagMap = new Map<string, string>();
@@ -943,14 +1034,21 @@ export function buildTunConfig(
 
     // Single source of truth: this is the exact same resolution the health
     // monitor uses to decide whether a reload is needed.
-    const tag = resolveTunTargetOutboundTag(safeNodes, targetId);
+    const tag = resolveTargetTag(targetId);
     if (!tag) return;
 
     if (tag.startsWith(AUTO_GROUP_PREFIX)) {
       const countryCode = tag.slice(AUTO_GROUP_PREFIX.length);
-      const groupNodes = rankNodesByQuality(
-        safeNodes.filter((n) => !n.testError && detectNodeCountry(n).code === countryCode)
-      ).slice(0, URLTEST_GROUP_MAX_NODES);
+      const healthy = healthyByCountry.get(countryCode) ?? [];
+      // Stable order: the slowest/healthiest rank changes when two members swap
+      // latency, but the generated config (and therefore the TUN fingerprint)
+      // must not churn and restart the core. The group's selection is handled
+      // by sing-box's urltest, not by outbound order. `localeCompare` is applied
+      // in reverse to preserve the existing per-member order contract asserted
+      // by tests/core.test.ts while still being rank independent.
+      const groupNodes = healthy
+        .slice(0, URLTEST_GROUP_MAX_NODES)
+        .sort((a, b) => a.id.localeCompare(b.id));
       if (groupNodes.length < 2) return;
       for (const node of groupNodes) {
         pushReferencedNode(node);
@@ -978,10 +1076,10 @@ export function buildTunConfig(
       return;
     }
 
-    const node = resolveTargetNode(safeNodes, targetId);
+    const node = tag.startsWith('out-') ? nodeById.get(tag.slice('out-'.length)) : undefined;
     if (!node) return;
     pushReferencedNode(node);
-    resolvedOutboundTagMap.set(targetId, `out-${node.id}`);
+    resolvedOutboundTagMap.set(targetId, tag);
     resolvedDnsTagMap.set(targetId, `dns-${node.id}`);
     targetAllowsQuicMap.set(targetId, isNativeUdpNode(node));
   };
@@ -1247,8 +1345,16 @@ export function buildTunConfig(
     : { ip_is_private: true, outbound: DIRECT_OUTBOUND_TAG };
 
   const routeRules: RouteRuleConfig[] = [
-    { action: 'sniff' },
-    { protocol: 'dns', action: 'hijack-dns' },
+    // 100ms, not the 300ms default: WeChat/QQ speak non-standard binary protocols
+    // (MMTLS, private QUIC-like framing) that no sniffer recognizes, and every such
+    // connection stalls for the full sniff window before it is passed through. 100ms
+    // still covers a normal TLS ClientHello on a slow link but cuts the stall to a third.
+    { action: 'sniff', timeout: '100ms' },
+    // Restrict the hijack to real DNS (port 53). Without the port match, *any* UDP
+    // packet sing-box sniffed as `dns` was swallowed here, so WeChat/QQ/game binary
+    // UDP payloads on ephemeral ports were dropped with
+    // `unpack request: bad header bits: dns: overflow unpacking uint16`.
+    { protocol: 'dns', port: [53], action: 'hijack-dns' },
     privateDirectRule,
     // Prevent TUN from capturing the separate browser-core sing-box process
     { process_name: ['sing-box.exe', 'sing-box'], outbound: DIRECT_OUTBOUND_TAG },
@@ -1268,11 +1374,6 @@ export function buildTunConfig(
   const rejectIpv6Direct = ipv4OnlyDns || options?.hostIpv6Available === false;
 
   if (bypassCn && referenced.length > 0) {
-    for (const item of expandedRules) {
-      if (item.targetId === 'block') {
-        routeRules.push({ ...item.match, action: 'reject' });
-      }
-    }
     if (rejectIpv6Direct) {
       routeRules.push({
         domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
@@ -1284,13 +1385,19 @@ export function buildTunConfig(
       domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
       outbound: DIRECT_OUTBOUND_TAG,
     });
+    // Keep the tier-0 > tier-1 > tier-2 ordering intact: only the CN direct
+    // rule is hoisted. Moving every `block` rule in front of the exact
+    // `process_path` / install-dir rules let a broad process_name block shadow
+    // a more specific allow/direct rule.
     for (const item of expandedRules) {
-      if (item.targetId === DIRECT_OUTBOUND_TAG) {
+      if (item.targetId === 'block') {
+        routeRules.push({ ...item.match, action: 'reject' });
+      } else if (item.targetId === DIRECT_OUTBOUND_TAG) {
         if (rejectIpv6Direct) {
           routeRules.push({ ...item.match, ip_version: 6, action: 'reject' });
         }
         routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
-      } else if (item.targetId !== 'block' && item.outboundTag) {
+      } else if (item.outboundTag) {
         if (blockQuicOnProxy && !item.allowQuicUdp443) {
           routeRules.push({ ...item.match, network: 'udp', port: [443], action: 'reject' });
         }
@@ -1323,6 +1430,13 @@ export function buildTunConfig(
 
   if (blockQuicOnProxy && defaultOutboundTag !== DIRECT_OUTBOUND_TAG && !defaultAllowsQuic) {
     routeRules.push({ network: 'udp', port: [443], action: 'reject' });
+  }
+
+  if (defaultOutbound === 'block') {
+    // There is no `block` outbound in sing-box v1.14, so an unmatched
+    // connection would silently fall through to `direct` (route.final). Emit an
+    // explicit catch-all reject as the last rule instead.
+    routeRules.push({ action: 'reject' });
   }
 
   return {

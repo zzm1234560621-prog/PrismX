@@ -881,7 +881,7 @@ async function initApp(): Promise<void> {
     initialTab: { url: 'about:home', nodeId: 'direct' },
     restoreSession: restoredSession,
   });
-  if (startMinimized && !mainWindowCtx.win.isDestroyed()) {
+  if (startMinimized && !hasTray() && !mainWindowCtx.win.isDestroyed()) {
     mainWindowCtx.win.minimize();
   }
 
@@ -910,7 +910,9 @@ async function initApp(): Promise<void> {
   if (!isSmokeTest && !capturePreviewDir) {
     startUpdateScheduler();
   }
-  void getInstalledApps(false).catch(() => {});
+  setTimeout(() => {
+    void getInstalledApps(false).catch(() => {});
+  }, 20_000).unref?.();
   broadcastState();
 }
 
@@ -1126,9 +1128,17 @@ app.on('before-quit', (event) => {
         ctx.tabManager.destroy();
       }
       windows.clear();
-      await agentServer?.stop();
-      await singbox?.shutdown();
-      await restoreSystemProxy().catch(() => {});
+      await Promise.race([
+        Promise.allSettled([
+          agentServer?.stop(),
+          singbox?.shutdown(),
+          restoreSystemProxy().catch(() => {}),
+        ]),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 5000);
+          t.unref?.();
+        }),
+      ]);
     } catch {
       // ignore
     } finally {

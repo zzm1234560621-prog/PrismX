@@ -65,6 +65,11 @@ export function materializeAssetNode(asset: ProxyAsset, localPort: number): Prox
   const outbound = buildOutbound(asset);
   if (!outbound) return null;
   const health = asset.health ?? {};
+  const geoHealth = health as typeof health & {
+    exitTimezone?: string;
+    exitLat?: number;
+    exitLon?: number;
+  };
   return {
     id: assetRuntimeNodeId(asset.id),
     name: asset.name,
@@ -82,6 +87,15 @@ export function materializeAssetNode(asset: ProxyAsset, localPort: number): Prox
     ...(typeof health.latencyMs === 'number' ? { latencyMs: health.latencyMs } : {}),
     ...(health.exitIp ? { exitIp: health.exitIp } : {}),
     ...(health.exitLocation ? { exitLocation: health.exitLocation } : {}),
+    ...(typeof geoHealth.exitTimezone === 'string' && geoHealth.exitTimezone
+      ? { exitTimezone: geoHealth.exitTimezone }
+      : {}),
+    ...(typeof geoHealth.exitLat === 'number' && Number.isFinite(geoHealth.exitLat)
+      ? { exitLat: geoHealth.exitLat }
+      : {}),
+    ...(typeof geoHealth.exitLon === 'number' && Number.isFinite(geoHealth.exitLon)
+      ? { exitLon: geoHealth.exitLon }
+      : {}),
     ...(typeof health.lastCheckedAt === 'number' ? { lastTestedAt: health.lastCheckedAt } : {}),
     ...(health.lastError ? { testError: health.lastError } : {}),
     createdAt: asset.createdAt,
@@ -90,7 +104,7 @@ export function materializeAssetNode(asset: ProxyAsset, localPort: number): Prox
 
 export interface AssetNodeBuildResult {
   nodes: ProxyNode[];
-  /** Ports assigned to assets that previously had none (persist these). */
+  /** Ports (re)assigned to assets; persist these on the asset records. */
   portAssignments: Array<{ id: string; localPort: number }>;
 }
 
@@ -102,22 +116,31 @@ export function buildAssetNodes(
   assets: ProxyAsset[],
   existingNodes: ProxyNode[],
 ): AssetNodeBuildResult {
-  const usedPorts = new Set<number>();
+  // Ports already owned by real nodes must win over an asset's remembered
+  // port: keeping both would make sing-box fail to bind one of the inbounds.
+  const existingPortSet = new Set<number>();
   for (const node of existingNodes) {
-    if (Number.isInteger(node.localPort) && node.localPort > 0) usedPorts.add(node.localPort);
+    if (Number.isInteger(node.localPort) && node.localPort > 0) {
+      existingPortSet.add(node.localPort);
+    }
   }
+
+  const usedPorts = new Set<number>(existingPortSet);
   for (const asset of assets) {
     if (typeof asset.localPort === 'number' && asset.localPort > 0) {
       usedPorts.add(asset.localPort);
     }
   }
+  const claimedPorts = new Set<number>(existingPortSet);
 
   const nodes: ProxyNode[] = [];
   const portAssignments: Array<{ id: string; localPort: number }> = [];
 
   for (const asset of assets) {
     if (!isAssetUsable(asset)) continue;
-    let port = typeof asset.localPort === 'number' && asset.localPort > 0 ? asset.localPort : 0;
+    const declaredPort =
+      typeof asset.localPort === 'number' && asset.localPort > 0 ? asset.localPort : 0;
+    let port = declaredPort && !claimedPorts.has(declaredPort) ? declaredPort : 0;
     if (!port) {
       try {
         port = allocateLocalPort(usedPorts);
@@ -126,6 +149,7 @@ export function buildAssetNodes(
       }
       portAssignments.push({ id: asset.id, localPort: port });
     }
+    claimedPorts.add(port);
     const node = materializeAssetNode(asset, port);
     if (node) nodes.push(node);
   }

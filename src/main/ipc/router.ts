@@ -20,7 +20,10 @@ import { waitForPhysicalNetwork } from '../system/netProbe';
 let mainCtx: MainCtx;
 
 const pendingExitLookups = new Map<string, Promise<ProxyNode | null>>();
-let runtimeNodesMemo: { signature: string; assetNodes: ProxyNode[] } | null = null;
+let lastStoreNodes: ProxyNode[] | null = null;
+let lastAssets: ProxyAsset[] | null = null;
+let lastAssetNodes: ProxyNode[] = [];
+let lastResult: ProxyNode[] | null = null;
 let activeTestAbort: AbortController | null = null;
 let clashApiClient: ClashApiClient | null = null;
 let assetRotationTimer: NodeJS.Timeout | null = null;
@@ -121,6 +124,34 @@ export function initHealthMonitor(mainCtx: MainCtx): void {
   startupHealthTimer.unref?.();
 }
 
+/** Stable identity used to match a refreshed subscription node with its previous copy. */
+function subscriptionNodeKey(node: ProxyNode): string {
+  return `${node.protocol}|${node.server}|${node.port}|${node.name}`;
+}
+
+/**
+ * Keeps the identity (`id`/`localPort`) and probe history of a previously
+ * imported node, so a subscription refresh never breaks the tabs, profiles and
+ * app rules that are bound to a node id, and never wipes speed-test records.
+ */
+function mergeRefreshedNode(next: ProxyNode, prev: ProxyNode): ProxyNode {
+  const merged: ProxyNode = { ...next, id: prev.id, localPort: prev.localPort };
+  if (prev.latencyMs !== undefined) merged.latencyMs = prev.latencyMs;
+  if (prev.ewmaLatencyMs !== undefined) merged.ewmaLatencyMs = prev.ewmaLatencyMs;
+  if (prev.speedMbps !== undefined) merged.speedMbps = prev.speedMbps;
+  if (prev.exitIp !== undefined) merged.exitIp = prev.exitIp;
+  if (prev.exitLocation !== undefined) merged.exitLocation = prev.exitLocation;
+  if (prev.exitTimezone !== undefined) merged.exitTimezone = prev.exitTimezone;
+  if (prev.exitLat !== undefined) merged.exitLat = prev.exitLat;
+  if (prev.exitLon !== undefined) merged.exitLon = prev.exitLon;
+  if (prev.lastTestedAt !== undefined) merged.lastTestedAt = prev.lastTestedAt;
+  if (prev.testError !== undefined) merged.testError = prev.testError;
+  if (prev.probeSuccessCount !== undefined) merged.probeSuccessCount = prev.probeSuccessCount;
+  if (prev.probeTotalCount !== undefined) merged.probeTotalCount = prev.probeTotalCount;
+  if (prev.consecutiveFailures !== undefined) merged.consecutiveFailures = prev.consecutiveFailures;
+  return merged;
+}
+
 async function refreshSingleSubscription(mainCtx: MainCtx,
   subId: string,
   auto: boolean
@@ -142,10 +173,46 @@ async function refreshSingleSubscription(mainCtx: MainCtx,
 
   try {
     const payload = await fetchSubscriptionPayload(sub.url);
-    const usedPorts = new Set(keptNodes.map((n) => n.localPort));
+    // Reserve the ports already taken by the other subscriptions' nodes and by
+    // the materialized proxy assets, so a refresh can never hand a subscription
+    // node a loopback port that an asset inbound is already listening on.
+    const usedPorts = new Set<number>();
+    for (const node of keptNodes) usedPorts.add(node.localPort);
+    for (const asset of mainCtx.store.getProxyAssets()) {
+      if (typeof asset.localPort === 'number') usedPorts.add(asset.localPort);
+    }
     const parsed = parseProxyInput(payload, usedPorts, subId);
     const now = Date.now();
     const diff = computeSubscriptionNodeDiff(prevSubNodes, parsed.nodes);
+
+    // Align the refreshed nodes with their previous copies by stable key, using
+    // a per-key queue so duplicate keys still pair up one-to-one in order.
+    const prevByKey = new Map<string, ProxyNode[]>();
+    for (const node of prevSubNodes) {
+      const key = subscriptionNodeKey(node);
+      const queue = prevByKey.get(key);
+      if (queue) queue.push(node);
+      else prevByKey.set(key, [node]);
+    }
+    let routingChanged = false;
+    const mergedSubNodes = parsed.nodes.map((node) => {
+      const prev = prevByKey.get(subscriptionNodeKey(node))?.shift();
+      if (!prev) {
+        // No previous copy to inherit identity from: this node is new to the
+        // runtime config even if the multiset diff called it unchanged.
+        routingChanged = true;
+        return node;
+      }
+      const merged = mergeRefreshedNode(node, prev);
+      if (
+        merged.localPort !== prev.localPort ||
+        JSON.stringify(merged.singboxOutbound ?? null) !==
+          JSON.stringify(prev.singboxOutbound ?? null)
+      ) {
+        routingChanged = true;
+      }
+      return merged;
+    });
 
     const updatedSub: Subscription = {
       ...sub,
@@ -156,8 +223,17 @@ async function refreshSingleSubscription(mainCtx: MainCtx,
     };
 
     mainCtx.store.setSubscriptions(mainCtx.store.getSubscriptions().map((s) => (s.id === subId ? updatedSub : s)));
-    mainCtx.store.setNodes([...keptNodes, ...parsed.nodes]);
-    await syncBrowserCoreAndTabs(mainCtx);
+    mainCtx.store.setNodes([...keptNodes, ...mergedSubNodes]);
+
+    // A refresh that yields the same node set with the same outbound config and
+    // loopback ports is metadata-only: restarting the browser core (and reloading
+    // TUN) would only kill every live connection for nothing.
+    const noRoutingChange = diff.added === 0 && diff.removed === 0 && !routingChanged;
+    if (noRoutingChange) {
+      mainCtx.broadcastState();
+    } else {
+      await syncBrowserCoreAndTabs(mainCtx);
+    }
 
     const notice: SubscriptionRefreshNotice = {
       subId: updatedSub.id,
@@ -292,23 +368,21 @@ export function getRuntimeNodes(mainCtx: MainCtx): ProxyNode[] {
   const storeNodes = mainCtx.store.getNodes();
   const assets = mainCtx.store.getProxyAssets();
   if (assets.length === 0) {
-    runtimeNodesMemo = null;
+    invalidateRuntimeNodes();
     return storeNodes;
   }
-  const signature = `${storeNodes.map((n) => `${n.id}:${n.localPort}`).join(',')}|${assets
-    .map(
-      (a) =>
-        `${a.id}:${a.updatedAt ?? 0}:${a.status}:${a.sessionTemplate ?? ''}:${a.sessionId ?? ''}:${a.localPort ?? 0}:${a.health?.lastCheckedAt ?? 0}`,
-    )
-    .join(',')}`;
-  if (runtimeNodesMemo?.signature === signature) {
-    return [...storeNodes, ...runtimeNodesMemo.assetNodes];
+  // The store replaces these arrays on every mutation, so identity comparison is
+  // an O(1) "nothing changed" check (a signature string grew with node count and
+  // was rebuilt on every single call).
+  if (storeNodes === lastStoreNodes && assets === lastAssets && lastResult) {
+    return lastResult;
   }
 
   const { nodes, portAssignments } = buildAssetNodes(assets, storeNodes);
+  let currentAssets = assets;
   if (portAssignments.length > 0) {
     const ports = new Map(portAssignments.map((item) => [item.id, item.localPort]));
-    mainCtx.store.setProxyAssets(
+    currentAssets = mainCtx.store.setProxyAssets(
       assets.map((asset) =>
         ports.has(asset.id) ? { ...asset, localPort: ports.get(asset.id)! } : asset,
       ),
@@ -316,8 +390,11 @@ export function getRuntimeNodes(mainCtx: MainCtx): ProxyNode[] {
     );
     mainCtx.store.schedulePersist(800);
   }
-  runtimeNodesMemo = { signature, assetNodes: nodes };
-  return [...storeNodes, ...nodes];
+  lastStoreNodes = storeNodes;
+  lastAssets = currentAssets;
+  lastAssetNodes = nodes;
+  lastResult = [...storeNodes, ...lastAssetNodes];
+  return lastResult;
 }
 
 /** Looks up an asset by its runtime node id (`asset_<id>`). */
@@ -328,7 +405,10 @@ export function findAssetByRuntimeId(mainCtx: MainCtx, nodeId: string | undefine
 }
 
 function invalidateRuntimeNodes(): void {
-  runtimeNodesMemo = null;
+  lastStoreNodes = null;
+  lastAssets = null;
+  lastAssetNodes = [];
+  lastResult = null;
 }
 
 /** Counts open tabs (across windows) bound to a given node/asset id. */
@@ -943,6 +1023,19 @@ export function clearStartupHealthTimer(): void {
   }
 }
 
+/** ProxyAsset fields that change the generated routing config (thus need a core resync). */
+const ASSET_ROUTING_FIELDS = [
+  'status',
+  'sessionTemplate',
+  'sessionId',
+  'server',
+  'port',
+  'username',
+  'password',
+  'rawUri',
+  'region',
+] as const satisfies ReadonlyArray<keyof ProxyAsset>;
+
 export function registerRouterIpc(ctx: MainCtx): void {
   mainCtx = ctx;
   // ----- Proxy assets ------------------------------------------------------
@@ -1097,7 +1190,12 @@ export function registerRouterIpc(ctx: MainCtx): void {
       else if (next.status === 'active') recordAssetAudit(mainCtx, next, 'resume');
     }
     invalidateRuntimeNodes();
-    if (mainCtx.singbox.getStatus().browserCoreRunning) {
+    // Cosmetic edits (name/note/cost/limits/extract URL/expiry) do not alter the
+    // routing config: don't restart the core or reload TUN just for those.
+    const routingChanged = ASSET_ROUTING_FIELDS.some((key) => current[key] !== next[key]);
+    if (!routingChanged) {
+      mainCtx.broadcastState();
+    } else if (mainCtx.singbox.getStatus().browserCoreRunning) {
       void syncBrowserCoreAndTabs(mainCtx).catch(() => {});
     } else {
       mainCtx.broadcastState();

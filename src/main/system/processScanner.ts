@@ -23,6 +23,12 @@ const PLUTIL_TIMEOUT_MS = 10_000;
 /** Property lists for an app bundle are tiny; anything larger is suspicious. */
 const PLIST_MAX_BUFFER = 4 * 1024 * 1024;
 
+/** Installed-app enumeration is expensive (PowerShell / plutil); cache it briefly. */
+const INSTALLED_APPS_CACHE_TTL_MS = 60_000;
+
+let installedAppsCache: { at: number; apps: InstalledAppInfo[] } | null = null;
+let installedAppsScan: Promise<InstalledAppInfo[]> | null = null;
+
 /**
  * Enumerates every process that exposes an executable path (i.e. anything we
  * could route by path) and serialises it as compact JSON.
@@ -144,7 +150,8 @@ function Add-App($label, $exePath, $running, $title, $store) {
   $fileName = [System.IO.Path]::GetFileName($clean)
   if ($fileName -match '^(unins|uninstall|setup|update|updater|crash|elevate|installer)') { return }
   $key = $clean.ToLower()
-  $isSys = ($key.StartsWith('c:\\windows\\'))
+  $systemRoot = if ($env:SystemRoot) { $env:SystemRoot.ToLower().TrimEnd('\\') + '\\' } else { 'c:\\windows\\' }
+  $isSys = ($key.StartsWith($systemRoot))
   if (-not $apps.ContainsKey($key)) {
     $fallbackLabel = [System.IO.Path]::GetFileNameWithoutExtension($clean)
     $apps[$key] = [pscustomobject]@{
@@ -225,20 +232,41 @@ Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object {
 /**
  * Lists installable/routable applications for the current platform.
  *
+ * Results are cached in memory for {@link INSTALLED_APPS_CACHE_TTL_MS} because
+ * scanning is expensive (a PowerShell round-trip on Windows, one `plutil` per
+ * bundle on macOS). Pass `forceRefresh` to bypass the cache.
+ *
  * Windows keeps the original PowerShell implementation; macOS walks the
  * `.app` bundles in the standard application roots and Linux reads the XDG
  * `.desktop` entries.
  */
-export async function scanInstalledApps(): Promise<InstalledAppInfo[]> {
-  if (process.platform === 'darwin') {
-    return scanMacInstalledApps();
+export async function scanInstalledApps(forceRefresh = false): Promise<InstalledAppInfo[]> {
+  if (!forceRefresh && installedAppsCache && Date.now() - installedAppsCache.at < INSTALLED_APPS_CACHE_TTL_MS) {
+    return installedAppsCache.apps;
   }
+  // Coalesce concurrent scans (e.g. two windows opening the routing page).
+  if (!forceRefresh && installedAppsScan) return installedAppsScan;
 
-  if (process.platform === 'linux') {
-    return scanLinuxInstalledApps();
+  const scan = (async (): Promise<InstalledAppInfo[]> => {
+    if (process.platform === 'darwin') {
+      return scanMacInstalledApps();
+    }
+
+    if (process.platform === 'linux') {
+      return scanLinuxInstalledApps();
+    }
+
+    return scanWindowsInstalledApps();
+  })();
+  installedAppsScan = scan;
+
+  try {
+    const apps = await scan;
+    installedAppsCache = { at: Date.now(), apps };
+    return apps;
+  } finally {
+    if (installedAppsScan === scan) installedAppsScan = null;
   }
-
-  return scanWindowsInstalledApps();
 }
 
 async function scanWindowsInstalledApps(): Promise<InstalledAppInfo[]> {
@@ -593,39 +621,67 @@ export function parseLinuxDesktopEntry(
   };
 }
 
-/** Drops XDG field codes and unwraps `env` / `sh -c` launcher indirection. */
+/**
+ * Drops XDG field codes and unwraps `env` / `sh -c` launcher indirection.
+ *
+ * Tokenisation happens first so an argument that merely contains a `%` (e.g. a
+ * URL with an encoded character) is not mistaken for a field code; only tokens
+ * that consist of a single field code are removed, and `%%` is an escaped `%`.
+ */
 function extractExecCommand(execValue: string): string {
   const text = typeof execValue === 'string' ? execValue.trim() : '';
   if (!text) return '';
 
-  const stripped = text.replace(/%[a-zA-Z%]/g, ' ').replace(/\s+/g, ' ').trim();
-  let tokens = splitShellTokens(stripped);
+  let tokens = stripXdgFieldCodes(splitShellTokens(text));
   if (tokens.length === 0) return '';
 
   // `Exec=env BAMF_DESKTOP_FILE_HINT=... /usr/bin/app %U`
   for (let guard = 0; guard < 4; guard += 1) {
     const head = (tokens[0] || '').toLowerCase();
     if (head === 'env' || head.endsWith('/env')) {
-      tokens = tokens.slice(1).filter((token, index) => {
-        if (index === 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) return false;
-        return true;
-      });
-      // Drop the remaining VAR=value assignments at the front.
-      while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) {
-        tokens = tokens.slice(1);
+      let index = 1;
+      while (index < tokens.length) {
+        const token = tokens[index];
+        // `-u NAME` / `--unset NAME` consume the next token; other flags do not.
+        if (token === '-u' || token === '--unset') {
+          index += 2;
+          continue;
+        }
+        if (token.startsWith('-')) {
+          index += 1;
+          continue;
+        }
+        // Drop `VAR=value` assignments in front of the real command.
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
+          index += 1;
+          continue;
+        }
+        break;
       }
+      tokens = tokens.slice(index);
       continue;
     }
     if ((head === 'sh' || head.endsWith('/sh') || head.endsWith('/bash') || head === 'bash') && tokens[1] === '-c') {
       // `Exec=sh -c "/opt/app --flag %U"` — parse the command string inside.
       const inner = tokens.slice(2).join(' ');
-      tokens = splitShellTokens(inner);
+      tokens = stripXdgFieldCodes(splitShellTokens(inner));
       continue;
     }
     break;
   }
 
   return tokens[0] ?? '';
+}
+
+/** Removes standalone XDG `%` field codes and unescapes literal `%%`. */
+function stripXdgFieldCodes(tokens: string[]): string[] {
+  const cleaned: string[] = [];
+  for (const token of tokens) {
+    const unescaped = token.replace(/%%/g, '%');
+    if (/^%[fFuUdDnNickvm]$/.test(unescaped)) continue;
+    cleaned.push(unescaped);
+  }
+  return cleaned;
 }
 
 /**

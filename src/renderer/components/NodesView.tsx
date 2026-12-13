@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 
-import { groupNodesByCountry, makeCountryTargetId } from '../../shared/countryGroups';
+import { detectNodeCountry, groupNodesByCountry, makeCountryTargetId } from '../../shared/countryGroups';
 import { getNodeSecurityWarnings } from '../../shared/nodeSecurity';
 import type { AppStateSnapshot, BatchTestProgress, ImportResult, ProxyNode } from '../../shared/types';
 import { api } from '../lib/api';
@@ -17,6 +17,7 @@ import {
 } from '../lib/format';
 import {
   AlertIcon,
+  CloseIcon,
   GaugeIcon,
   ImportIcon,
   PlusIcon,
@@ -69,6 +70,7 @@ export default function NodesView({
   // List filter & testing
   const [query, setQuery] = useState('');
   const [groupMode, setGroupMode] = useState<'country' | 'list'>('country');
+  const [selectedCountryCode, setSelectedCountryCode] = useState<string | null>(null);
   const [sortByLatency, setSortByLatency] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testingSpeedId, setTestingSpeedId] = useState<string | null>(null);
@@ -96,22 +98,53 @@ export default function NodesView({
 
   const filteredNodes = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const base = !q
-      ? nodes
-      : nodes.filter(
-          (n) =>
-            n.name.toLowerCase().includes(q) ||
-            n.server.toLowerCase().includes(q) ||
-            PROTOCOL_LABELS[n.protocol].toLowerCase().includes(q) ||
-            (n.exitIp ?? '').toLowerCase().includes(q),
-        );
+    let base = selectedCountryCode
+      ? nodes.filter((n) => detectNodeCountry(n).code === selectedCountryCode)
+      : nodes;
+    if (q) {
+      base = base.filter(
+        (n) =>
+          n.name.toLowerCase().includes(q) ||
+          n.server.toLowerCase().includes(q) ||
+          PROTOCOL_LABELS[n.protocol].toLowerCase().includes(q) ||
+          (n.exitIp ?? '').toLowerCase().includes(q),
+      );
+    }
     if (!sortByLatency) return base;
     return [...base].sort((a, b) => {
       const la = typeof a.latencyMs === 'number' && a.latencyMs > 0 ? a.latencyMs : Number.MAX_SAFE_INTEGER;
       const lb = typeof b.latencyMs === 'number' && b.latencyMs > 0 ? b.latencyMs : Number.MAX_SAFE_INTEGER;
       return la - lb;
     });
-  }, [nodes, query, sortByLatency]);
+  }, [nodes, query, sortByLatency, selectedCountryCode]);
+
+  // In country view the search box filters country cards by country name/code
+  // or by any node that belongs to the country.
+  const filteredCountryGroups = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return countryGroups;
+    return countryGroups.filter((g) => {
+      if (
+        g.code.toLowerCase().includes(q) ||
+        g.name.toLowerCase().includes(q) ||
+        g.flag.includes(q) ||
+        countryName(g.code, g.name).toLowerCase().includes(q)
+      ) {
+        return true;
+      }
+      return g.nodes.some(
+        (n) =>
+          n.name.toLowerCase().includes(q) ||
+          n.server.toLowerCase().includes(q) ||
+          (n.exitIp ?? '').toLowerCase().includes(q),
+      );
+    });
+  }, [countryGroups, countryName, query]);
+
+  const selectedCountryGroup = useMemo(
+    () => (selectedCountryCode ? countryGroups.find((g) => g.code === selectedCountryCode) : undefined),
+    [countryGroups, selectedCountryCode],
+  );
 
   const handleQuickAdd = async (e: FormEvent) => {
     e.preventDefault();
@@ -261,8 +294,12 @@ export default function NodesView({
   };
 
   const handleDeleteNode = async (nodeId: string) => {
-    await api.deleteNode(nodeId);
-    await onRefresh();
+    try {
+      await api.deleteNode(nodeId);
+      await onRefresh();
+    } catch (err) {
+      ui.notify(t(`删除节点失败：${errorMessage(err)}`, `Failed to delete node: ${errorMessage(err)}`), 'error');
+    }
   };
 
   const handleClearAll = async () => {
@@ -557,7 +594,10 @@ export default function NodesView({
                   type="button"
                   className={`seg-tab${groupMode === 'country' ? ' is-active' : ''}`}
                   style={{ height: 25, fontSize: 11.5 }}
-                  onClick={() => setGroupMode('country')}
+                  onClick={() => {
+                    setGroupMode('country');
+                    setSelectedCountryCode(null);
+                  }}
                 >
                   {t(`按国家分组 (${countryGroups.length})`, `By Country (${countryGroups.length})`)}
                 </button>
@@ -571,25 +611,56 @@ export default function NodesView({
                 </button>
               </div>
             ) : null}
-            {nodes.length > 0 && groupMode === 'list' ? (
+            {selectedCountryCode ? (
+              <span className="chip chip-tiny chip-accent" style={{ gap: 6 }}>
+                {t('国家筛选：', 'Country: ')}
+                {selectedCountryGroup
+                  ? `${selectedCountryGroup.flag} ${countryName(selectedCountryGroup.code, selectedCountryGroup.name)}`
+                  : selectedCountryCode}
+                <button
+                  type="button"
+                  title={t('清除国家筛选', 'Clear country filter')}
+                  aria-label={t('清除国家筛选', 'Clear country filter')}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    padding: 0,
+                    border: 0,
+                    background: 'transparent',
+                    color: 'inherit',
+                    cursor: 'pointer',
+                  }}
+                  onClick={() => setSelectedCountryCode(null)}
+                >
+                  <CloseIcon size={11} />
+                </button>
+              </span>
+            ) : null}
+            {nodes.length > 0 ? (
               <input
                 className="input"
                 style={{ width: 200, height: 28 }}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder={t('筛选名称 / IP / 协议…', 'Filter by name / IP / protocol…')}
+                placeholder={
+                  groupMode === 'country'
+                    ? t('筛选国家或节点…', 'Filter countries or nodes…')
+                    : t('筛选名称 / IP / 协议…', 'Filter by name / IP / protocol…')
+                }
               />
             ) : null}
           </div>
           <div className="header-actions">
-            <button
-              type="button"
-              className={`btn btn-sm${sortByLatency ? ' btn-primary' : ''}`}
-              disabled={nodes.length === 0}
-              onClick={() => setSortByLatency((v) => !v)}
-            >
-              {sortByLatency ? t('已按延迟排序', 'Sorted by Latency') : t('按延迟排序', 'Sort by Latency')}
-            </button>
+            {groupMode === 'list' ? (
+              <button
+                type="button"
+                className={`btn btn-sm${sortByLatency ? ' btn-primary' : ''}`}
+                disabled={nodes.length === 0}
+                onClick={() => setSortByLatency((v) => !v)}
+              >
+                {sortByLatency ? t('已按延迟排序', 'Sorted by Latency') : t('按延迟排序', 'Sort by Latency')}
+              </button>
+            ) : null}
             {testingAll ? (
               <button
                 type="button"
@@ -631,50 +702,60 @@ export default function NodesView({
             </p>
           </div>
         ) : groupMode === 'country' ? (
-          <div className="country-cards-grid">
-            {countryGroups.map((g) => (
-              <div key={g.code} className="country-card">
-                <div className="country-card-top">
-                  <span className="country-card-name">
-                    {g.flag} {countryName(g.code, g.name)}
-                  </span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span className="chip chip-tiny">
-                      {t(`${g.nodes.length} 节点`, `${g.nodes.length} node(s)`)}
+          filteredCountryGroups.length === 0 ? (
+            <div className="empty-state">
+              <ServerIcon size={24} />
+              <p style={{ marginTop: 8 }}>
+                {t('没有匹配筛选条件的国家或节点。', 'No countries or nodes match the current filters.')}
+              </p>
+            </div>
+          ) : (
+            <div className="country-cards-grid">
+              {filteredCountryGroups.map((g) => (
+                <div key={g.code} className="country-card">
+                  <div className="country-card-top">
+                    <span className="country-card-name">
+                      {g.flag} {countryName(g.code, g.name)}
                     </span>
-                    {g.bestLatencyMs !== null ? (
-                      <span className={`latency-pill tone-${latencyTone(g.bestLatencyMs)}`}>
-                        {formatLatency(g.bestLatencyMs, lang)}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span className="chip chip-tiny">
+                        {t(`${g.nodes.length} 节点`, `${g.nodes.length} node(s)`)}
                       </span>
-                    ) : null}
+                      {g.bestLatencyMs !== null ? (
+                        <span className={`latency-pill tone-${latencyTone(g.bestLatencyMs)}`}>
+                          {formatLatency(g.bestLatencyMs, lang)}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="country-card-fastest" title={g.fastestNode?.name}>
+                    {t('当前最快：', 'Fastest now: ')}
+                    {g.fastestNode?.name ?? '—'}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      onClick={() => void onOpenTabWithNode(makeCountryTargetId(g.code))}
+                    >
+                      <ZapIcon size={12} /> {t('新标签页 (自动最快)', 'New Tab (Auto Fastest)')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => {
+                        setSelectedCountryCode(g.code);
+                        setQuery('');
+                        setGroupMode('list');
+                      }}
+                    >
+                      {t('查看节点', 'View Nodes')}
+                    </button>
                   </div>
                 </div>
-                <div className="country-card-fastest" title={g.fastestNode?.name}>
-                  {t('当前最快：', 'Fastest now: ')}
-                  {g.fastestNode?.name ?? '—'}
-                </div>
-                <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-primary"
-                    onClick={() => void onOpenTabWithNode(makeCountryTargetId(g.code))}
-                  >
-                    <ZapIcon size={12} /> {t('新标签页 (自动最快)', 'New Tab (Auto Fastest)')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    onClick={() => {
-                      setQuery(g.code === 'OTHER' ? '' : g.name);
-                      setGroupMode('list');
-                    }}
-                  >
-                    {t('查看节点', 'View Nodes')}
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )
         ) : filteredNodes.length === 0 ? (
           <div className="empty-state">
             <ServerIcon size={24} />
@@ -778,7 +859,7 @@ export default function NodesView({
                         <button
                           type="button"
                           className="btn btn-xs"
-                          disabled={testingId === node.id}
+                          disabled={testingId !== null}
                           onClick={() => void handleTestOne(node.id)}
                           title={t('测速并查询出口 IP', 'Test latency and look up exit IP')}
                         >
@@ -787,20 +868,20 @@ export default function NodesView({
                         <button
                           type="button"
                           className="btn btn-xs"
-                          disabled={testingSpeedId === node.id}
+                          disabled={testingSpeedId !== null}
                           onClick={() => void handleTestSpeed(node.id)}
                           title={t('测试真实下载带宽 (MB/s)', 'Test real download throughput (MB/s)')}
                         >
                           {testingSpeedId === node.id ? <span className="spinner spinner-xs" /> : t('带宽', 'Speed')}
                         </button>
-                        <button
-                          type="button"
+                        <ConfirmButton
                           className="btn btn-xs btn-danger-ghost"
-                          onClick={() => void handleDeleteNode(node.id)}
+                          confirmChildren={t('确认?', 'Confirm?')}
                           title={t('删除节点', 'Delete node')}
+                          onConfirm={() => handleDeleteNode(node.id)}
                         >
                           <TrashIcon size={12} />
-                        </button>
+                        </ConfirmButton>
                       </div>
                     </td>
                   </tr>

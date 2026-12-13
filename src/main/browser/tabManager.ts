@@ -39,11 +39,57 @@ const DIRECT_NODE_ID = 'direct';
 const MAX_ATTACHED_WEB_TABS = 6;
 const PORT_GEO_TTL_MS = 5 * 60 * 1000;
 
+/** Headers replaced wholesale when an effective fingerprint is active. */
+const STRIPPED_STEALTH_HEADERS: ReadonlySet<string> = new Set([
+  'accept-language',
+  'user-agent',
+  'sec-ch-ua',
+  'sec-ch-ua-platform',
+  'sec-ch-ua-mobile',
+  'sec-ch-ua-full-version-list',
+  'sec-ch-ua-platform-version',
+  'sec-ch-ua-arch',
+  'sec-ch-ua-bitness',
+  'sec-ch-ua-model',
+  'sec-ch-ua-wow64',
+  'dnt',
+  'sec-gpc',
+]);
+
+/** Version string never changes at runtime, so compute the baseline hints once. */
+const STANDARD_CHROME_CLIENT_HINTS = buildStandardChromeClientHints(process.versions.chrome);
+
 interface CachedPortGeo {
   timezone?: string;
   lat?: number;
   lon?: number;
   fetchedAt: number;
+}
+
+/**
+ * Per-tab, lazily recomputed inputs for `onBeforeSendHeaders`. Fingerprint
+ * derivation is comparatively expensive (locale resolution, profile building),
+ * so it is cached and invalidated whenever a dependency changes.
+ */
+interface CachedTabHeaderConfig {
+  nodeId: string;
+  fingerprintEnabled: boolean;
+  ultimateStealth: boolean;
+  alignLocale: boolean;
+  stealthOsProfile: string;
+  appliedPort: number | null;
+  portGeoFetchedAt: number;
+  overridesRef: ProfileFingerprintOverrides | undefined;
+  fingerprint: TabFingerprintProfile | null;
+  localeProfile: CountryLocaleProfile | null;
+}
+
+function sameBounds(
+  a: ViewportBounds | null | undefined,
+  b: ViewportBounds | null | undefined,
+): boolean {
+  if (!a || !b) return a === b;
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
 function resolveTabStealthPreloadPath(): string | undefined {
@@ -149,6 +195,10 @@ interface ManagedTab {
   hasLoadError?: boolean;
   /** Per-environment fingerprint overrides (from a profile) applied on top of the derived profile. */
   fingerprintOverrides?: ProfileFingerprintOverrides;
+  /** Last bounds pushed to the native view; unchanged bounds are skipped. */
+  lastAppliedBounds?: ViewportBounds;
+  /** Cached header/fingerprint inputs shared by `onBeforeSendHeaders`. */
+  headerConfig?: CachedTabHeaderConfig;
 }
 
 function splitHost(value: string): string {
@@ -212,6 +262,10 @@ export class TabManager {
   private readonly callbacks: TabManagerCallbacks;
 
   private readonly tabs = new Map<string, ManagedTab>();
+  /** O(1) session → tab lookup for per-request webRequest hooks. */
+  private readonly sessionToTab = new WeakMap<Session, ManagedTab>();
+  /** O(1) webContents id → tab lookup for injection-script requests. */
+  private readonly webContentsIdToTab = new Map<number, ManagedTab>();
   private readonly downloadBoundSessions = new WeakSet<Session>();
   private readonly activeDownloads = new Map<
     string,
@@ -524,6 +578,7 @@ export class TabManager {
     } else {
       this.tabs.set(id, tab);
     }
+    this.registerManagedTab(tab);
     tab.disposeListeners = this.wireTabEvents(tab);
 
     view.webContents.setWebRTCIPHandlingPolicy(this.webrtcPolicy());
@@ -543,9 +598,7 @@ export class TabManager {
     // Give every WebContentsView logical viewport bounds immediately so background
     // or parallel multi-IP tabs never stay at 0x0 before their first attachment.
     const initialBounds = this.viewportBounds ?? { x: 0, y: 80, width: 1280, height: 800 };
-    try {
-      view.setBounds(initialBounds);
-    } catch { /* view may already be detached; attach() re-applies bounds */ }
+    this.applyViewBounds(tab, initialBounds, true);
 
     if (!options.background || !this.activeTabId) {
       this.activeTabId = id;
@@ -593,6 +646,8 @@ export class TabManager {
     }
 
     this.tabs.delete(tabId);
+    this.unregisterManagedTab(tab);
+    tab.disposeListeners();
     this.countryRetries.delete(tabId);
     this.attachedTabIds.delete(tabId);
     const lruIdx = this.tabLruOrder.indexOf(tabId);
@@ -1001,8 +1056,46 @@ export class TabManager {
   }
 
   setSplitBounds(left: ViewportBounds, right: ViewportBounds): void {
-    this.splitLeftBounds = normalizeBounds(left);
-    this.splitRightBounds = normalizeBounds(right);
+    const leftBounds = normalizeBounds(left);
+    const rightBounds = normalizeBounds(right);
+    this.splitLeftBounds = leftBounds;
+    this.splitRightBounds = rightBounds;
+
+    // Fast path: both split views are already mounted, so a resize only needs
+    // two native setBounds calls instead of a full attachment reconciliation.
+    if (
+      leftBounds &&
+      rightBounds &&
+      leftBounds.width > 0 &&
+      leftBounds.height > 0 &&
+      rightBounds.width > 0 &&
+      rightBounds.height > 0 &&
+      this.browserVisible &&
+      this.activeTabId &&
+      this.splitTabId &&
+      this.splitTabId !== this.activeTabId &&
+      !this.isEffectiveFullscreen()
+    ) {
+      const active = this.tabs.get(this.activeTabId);
+      const split = this.tabs.get(this.splitTabId);
+      if (
+        active &&
+        split &&
+        this.attachedTabIds.has(active.state.id) &&
+        this.attachedTabIds.has(split.state.id)
+      ) {
+        if (active.state.url !== HOME_URL) {
+          this.applyViewBounds(active, leftBounds);
+          this.touchTabLru(active.state.id);
+        }
+        if (split.state.url !== HOME_URL) {
+          this.applyViewBounds(split, rightBounds);
+          this.touchTabLru(split.state.id);
+        }
+        return;
+      }
+    }
+
     this.syncViewAttachment();
   }
 
@@ -1019,14 +1112,14 @@ export class TabManager {
     if (!active || active.state.url === HOME_URL) return;
     if (this.win.isDestroyed() || active.view.webContents.isDestroyed()) return;
     if (isFs) {
-      active.view.setBounds(this.getFullWindowBounds());
+      this.applyViewBounds(active, this.getFullWindowBounds());
       return;
     }
     if (!this.attachedTabIds.has(active.state.id)) {
       this.syncViewAttachment();
       return;
     }
-    active.view.setBounds(normalized);
+    this.applyViewBounds(active, normalized);
   }
 
   setBrowserVisible(visible: boolean): void {
@@ -1130,7 +1223,7 @@ export class TabManager {
     const bounds = this.viewportBounds ?? { x: 0, y: 80, width: 1280, height: 800 };
     try {
       this.win.contentView.addChildView(tab.view);
-      tab.view.setBounds(bounds);
+      this.applyViewBounds(tab, bounds, true);
       tab.view.setVisible(true);
       await new Promise((r) => setTimeout(r, 40));
       return await fn();
@@ -1360,6 +1453,7 @@ export class TabManager {
 
     tab.disposeListeners();
     this.tabs.delete(tabId);
+    this.unregisterManagedTab(tab);
     this.countryRetries.delete(tabId);
     this.attachedTabIds.delete(tabId);
     const lruIdx = this.tabLruOrder.indexOf(tabId);
@@ -1408,6 +1502,7 @@ export class TabManager {
   adoptTab(detached: DetachedTab, activate = true): BrowserTabState {
     this.bindDownloadsForSession(detached.ses);
     this.bindLocaleHeadersForSession(detached.ses);
+    this.bindPermissionsForSession(detached.ses, detached.state.partition);
     const tab: ManagedTab = {
       state: detached.state,
       view: detached.view,
@@ -1423,6 +1518,7 @@ export class TabManager {
       appliedTimezone: detached.appliedTimezone,
     };
     this.tabs.set(tab.state.id, tab);
+    this.registerManagedTab(tab);
     tab.disposeListeners = this.wireTabEvents(tab);
     void this.applyLocaleEmulation(tab);
 
@@ -1467,6 +1563,7 @@ export class TabManager {
 
     const tabs = [...this.tabs.values()];
     this.tabs.clear();
+    this.webContentsIdToTab.clear();
     this.activeDownloads.clear();
     this.activeTabId = null;
     this.splitTabId = null;
@@ -1494,6 +1591,93 @@ export class TabManager {
     if (idx === 0) return;
     if (idx > 0) this.tabLruOrder.splice(idx, 1);
     this.tabLruOrder.unshift(tabId);
+  }
+
+  private registerManagedTab(tab: ManagedTab): void {
+    this.sessionToTab.set(tab.ses, tab);
+    if (!tab.view.webContents.isDestroyed()) {
+      this.webContentsIdToTab.set(tab.view.webContents.id, tab);
+    }
+  }
+
+  private unregisterManagedTab(tab: ManagedTab): void {
+    if (this.sessionToTab.get(tab.ses) === tab) {
+      this.sessionToTab.delete(tab.ses);
+      // Sessions can be shared by several tabs (same partition); fall back to a
+      // surviving tab so request hooks keep seeing a live tab.
+      for (const candidate of this.tabs.values()) {
+        if (candidate !== tab && candidate.ses === tab.ses) {
+          this.sessionToTab.set(tab.ses, candidate);
+          break;
+        }
+      }
+    }
+    try {
+      const id = tab.view.webContents.id;
+      if (this.webContentsIdToTab.get(id) === tab) {
+        this.webContentsIdToTab.delete(id);
+      }
+    } catch { /* webContents already gone; the map entry dies with the manager */ }
+  }
+
+  private applyViewBounds(tab: ManagedTab, bounds: ViewportBounds, force = false): void {
+    if (tab.view.webContents.isDestroyed()) return;
+    if (!force && sameBounds(tab.lastAppliedBounds, bounds)) return;
+    try {
+      tab.view.setBounds(bounds);
+      tab.lastAppliedBounds = {
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.width,
+        height: bounds.height,
+      };
+    } catch { /* bounds are best-effort; re-applied on the next attach */ }
+  }
+
+  private resolveHeaderConfig(tab: ManagedTab): CachedTabHeaderConfig {
+    const settings = this.callbacks.getBrowserSettings?.();
+    const ultimateStealth = Boolean(settings?.ultimateStealthMode);
+    const fingerprintEnabled = ultimateStealth || Boolean(tab.state.fingerprintProtection);
+    const alignLocale = Boolean(settings?.alignLocaleWithExit);
+    const stealthOsProfile = settings?.stealthOsProfile ?? 'auto';
+    const cachedGeo =
+      tab.appliedPort !== null ? this.portGeoCache.get(tab.appliedPort) : undefined;
+    const portGeoFetchedAt = cachedGeo?.fetchedAt ?? 0;
+    const overridesRef = tab.fingerprintOverrides;
+    const cached = tab.headerConfig;
+    if (
+      cached &&
+      cached.nodeId === tab.state.nodeId &&
+      cached.fingerprintEnabled === fingerprintEnabled &&
+      cached.ultimateStealth === ultimateStealth &&
+      cached.alignLocale === alignLocale &&
+      cached.stealthOsProfile === stealthOsProfile &&
+      cached.appliedPort === tab.appliedPort &&
+      cached.portGeoFetchedAt === portGeoFetchedAt &&
+      cached.overridesRef === overridesRef
+    ) {
+      return cached;
+    }
+
+    const fingerprint = fingerprintEnabled ? this.resolveEffectiveFingerprint(tab) : null;
+    const localeProfile =
+      !fingerprint && alignLocale
+        ? this.resolveTabLocale(tab.state.nodeId, false, tab.appliedPort)
+        : null;
+    const config: CachedTabHeaderConfig = {
+      nodeId: tab.state.nodeId,
+      fingerprintEnabled,
+      ultimateStealth,
+      alignLocale,
+      stealthOsProfile,
+      appliedPort: tab.appliedPort,
+      portGeoFetchedAt,
+      overridesRef,
+      fingerprint,
+      localeProfile,
+    };
+    tab.headerConfig = config;
+    return config;
   }
 
   private syncViewAttachment(): void {
@@ -1584,10 +1768,8 @@ export class TabManager {
       try {
         tab.view.setVisible(true);
       } catch { /* tab may be closed by a concurrent tab-close right after attach */ }
-      if (bounds && !tab.view.webContents.isDestroyed()) {
-        try {
-          tab.view.setBounds(bounds);
-        } catch { /* bounds are best-effort; re-applied on the next attach */ }
+      if (bounds) {
+        this.applyViewBounds(tab, bounds);
       }
     }
   }
@@ -1725,17 +1907,18 @@ export class TabManager {
   }
 
   getInjectionScriptForWebContents(webContentsId: number): string | null {
-    for (const tab of this.tabs.values()) {
-      if (tab.view.webContents.isDestroyed()) continue;
-      if (tab.view.webContents.id !== webContentsId) continue;
-      if (tab.state.url === HOME_URL) return null;
-      const fp = this.resolveEffectiveFingerprint(tab);
-      tab.activeFingerprint = fp;
-      return fp
-        ? buildFingerprintInjectionScript(fp)
-        : buildChromeBaselineScript(process.versions.chrome);
+    const tab = this.webContentsIdToTab.get(webContentsId);
+    if (!tab) return null;
+    if (tab.view.webContents.isDestroyed() || tab.view.webContents.id !== webContentsId) {
+      this.webContentsIdToTab.delete(webContentsId);
+      return null;
     }
-    return null;
+    if (tab.state.url === HOME_URL) return null;
+    const fp = this.resolveHeaderConfig(tab).fingerprint;
+    tab.activeFingerprint = fp;
+    return fp
+      ? buildFingerprintInjectionScript(fp)
+      : buildChromeBaselineScript(process.versions.chrome);
   }
 
   async refreshLocaleAlignment(): Promise<void> {
@@ -1829,13 +2012,7 @@ export class TabManager {
     this.localeBoundSessions.add(ses);
 
     ses.webRequest.onBeforeRequest((details, callback) => {
-      let tab: ManagedTab | undefined;
-      for (const candidate of this.tabs.values()) {
-        if (candidate.ses === ses) {
-          tab = candidate;
-          break;
-        }
-      }
+      const tab = this.sessionToTab.get(ses);
       if (
         tab &&
         this.callbacks.getBrowserSettings?.().ultimateStealthMode &&
@@ -1857,38 +2034,17 @@ export class TabManager {
       callback({});
     });
 
-    const STRIPPED_STEALTH_HEADERS = new Set([
-      'accept-language',
-      'user-agent',
-      'sec-ch-ua',
-      'sec-ch-ua-platform',
-      'sec-ch-ua-mobile',
-      'sec-ch-ua-full-version-list',
-      'sec-ch-ua-platform-version',
-      'sec-ch-ua-arch',
-      'sec-ch-ua-bitness',
-      'sec-ch-ua-model',
-      'sec-ch-ua-wow64',
-      'dnt',
-      'sec-gpc',
-    ]);
-
     ses.webRequest.onBeforeSendHeaders((details, callback) => {
       const passthrough = () => callback({ requestHeaders: details.requestHeaders });
 
-      let tab: ManagedTab | undefined;
-      for (const candidate of this.tabs.values()) {
-        if (candidate.ses === ses) {
-          tab = candidate;
-          break;
-        }
-      }
+      const tab = this.sessionToTab.get(ses);
       if (!tab) {
         passthrough();
         return;
       }
 
-      const fp = this.resolveEffectiveFingerprint(tab);
+      const config = this.resolveHeaderConfig(tab);
+      const fp = config.fingerprint;
       tab.activeFingerprint = fp;
       if (fp) {
         const presentLower = new Set(Object.keys(details.requestHeaders).map((k) => k.toLowerCase()));
@@ -1926,9 +2082,8 @@ export class TabManager {
         return;
       }
 
-      const alignEnabled = Boolean(this.callbacks.getBrowserSettings?.().alignLocaleWithExit);
-      const profile = alignEnabled ? this.resolveTabLocale(tab.state.nodeId, false) : null;
-      const normalHints = buildStandardChromeClientHints(process.versions.chrome);
+      const profile = config.localeProfile;
+      const normalHints = STANDARD_CHROME_CLIENT_HINTS;
       let mutated = false;
       const nextHeaders: Record<string, string | string[]> = {};
 
@@ -2039,7 +2194,9 @@ export class TabManager {
 
     const fp = this.resolveEffectiveFingerprint(tab);
     tab.activeFingerprint = fp;
-    const localeProfile = this.resolveTabLocale(tab.state.nodeId, Boolean(fp), tab.appliedPort);
+    const localeProfile = fp
+      ? null
+      : this.resolveTabLocale(tab.state.nodeId, false, tab.appliedPort);
 
     if (
       !fp &&
@@ -2356,62 +2513,80 @@ export class TabManager {
 
       item.once('done', (_e, dlState) => {
         this.activeDownloads.delete(id);
-        if (dlState === 'completed') {
-          let resolvedFinal = finalTargetPath;
-          const actualTempPath = item.getSavePath() || tempPath;
-          try {
-            if (actualTempPath && actualTempPath !== resolvedFinal) {
-              if (fs.existsSync(resolvedFinal)) {
-                resolvedFinal = allocateUniqueFilePath(
-                  downloadsDir,
-                  path.basename(finalTargetPath),
-                  (p) => fs.existsSync(p),
-                );
+        // Finalize asynchronously: a large cross-volume copy must never block the
+        // main thread / renderer while the download finishes.
+        void (async () => {
+          if (dlState === 'completed') {
+            let resolvedFinal = finalTargetPath;
+            const actualTempPath = item.getSavePath() || tempPath;
+            try {
+              if (actualTempPath && actualTempPath !== resolvedFinal) {
+                let targetExists = false;
+                try {
+                  await fs.promises.access(resolvedFinal);
+                  targetExists = true;
+                } catch { /* target does not exist yet */ }
+                if (targetExists) {
+                  let existingNames: Set<string> | null = null;
+                  try {
+                    existingNames = new Set(await fs.promises.readdir(downloadsDir));
+                  } catch {
+                    existingNames = null;
+                  }
+                  const checkedNames = existingNames;
+                  resolvedFinal = allocateUniqueFilePath(
+                    downloadsDir,
+                    path.basename(finalTargetPath),
+                    checkedNames
+                      ? (candidate) => checkedNames.has(path.basename(candidate))
+                      : (candidate) => fs.existsSync(candidate),
+                  );
+                }
+                try {
+                  await fs.promises.rename(actualTempPath, resolvedFinal);
+                } catch {
+                  await fs.promises.copyFile(actualTempPath, resolvedFinal);
+                  await fs.promises.rm(actualTempPath, { force: true });
+                }
               }
-              try {
-                fs.renameSync(actualTempPath, resolvedFinal);
-              } catch {
-                fs.copyFileSync(actualTempPath, resolvedFinal);
-                fs.rmSync(actualTempPath, { force: true });
-              }
+            } catch (err) {
+              console.warn('[TabManager] failed to finalize download file:', err);
+              resolvedFinal = actualTempPath;
             }
-          } catch (err) {
-            console.warn('[TabManager] failed to finalize download file:', err);
-            resolvedFinal = actualTempPath;
+
+            let finalBytes = item.getReceivedBytes();
+            try {
+              if (resolvedFinal) {
+                finalBytes = (await fs.promises.stat(resolvedFinal)).size;
+              }
+            } catch { /* stat failure falls back to the received-byte count */ }
+
+            emitItem('completed', {
+              filename: path.basename(resolvedFinal),
+              savePath: resolvedFinal,
+              receivedBytes: finalBytes,
+              totalBytes: Math.max(finalBytes, item.getTotalBytes()),
+              paused: false,
+              canResume: false,
+              speedBps: 0,
+            });
+            return;
           }
 
-          let finalBytes = item.getReceivedBytes();
-          try {
-            if (resolvedFinal && fs.existsSync(resolvedFinal)) {
-              finalBytes = fs.statSync(resolvedFinal).size;
-            }
-          } catch { /* stat failure falls back to the received-byte count */ }
-
-          emitItem('completed', {
-            filename: path.basename(resolvedFinal),
-            savePath: resolvedFinal,
-            receivedBytes: finalBytes,
-            totalBytes: Math.max(finalBytes, item.getTotalBytes()),
+          const actualTempPath = item.getSavePath() || tempPath;
+          if (actualTempPath) {
+            try {
+              await fs.promises.rm(actualTempPath, { force: true });
+            } catch { /* temp-file cleanup is best-effort */ }
+          }
+          emitItem(dlState === 'cancelled' ? 'cancelled' : 'interrupted', {
+            savePath: '',
             paused: false,
             canResume: false,
             speedBps: 0,
           });
-          return;
-        }
-
-        const actualTempPath = item.getSavePath() || tempPath;
-        if (actualTempPath) {
-          try {
-            if (fs.existsSync(actualTempPath)) {
-              fs.rmSync(actualTempPath, { force: true });
-            }
-          } catch { /* temp-file cleanup is best-effort */ }
-        }
-        emitItem(dlState === 'cancelled' ? 'cancelled' : 'interrupted', {
-          savePath: '',
-          paused: false,
-          canResume: false,
-          speedBps: 0,
+        })().catch((err) => {
+          console.warn('[TabManager] failed to finalize download:', err);
         });
       });
     });

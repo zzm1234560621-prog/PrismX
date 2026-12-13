@@ -31,94 +31,124 @@ function buildDeepDomHelpersSnippet(): string {
       }
       return { offsetX: ox, offsetY: oy };
     };
-    const collectFrames = (rootDoc = document, offsetX = 0, offsetY = 0, depth = 0, out = []) => {
-      if (!rootDoc) return out;
-      out.push({ doc: rootDoc, offsetX, offsetY });
-      if (depth >= 3) return out;
-      const seenFrames = new Set();
-      const scanRootForFrames = (root) => {
-        if (!root) return;
+    let deepRootsCache = null;
+    const collectDeepRoots = () => {
+      if (deepRootsCache) return deepRootsCache;
+      const roots = [];
+      const frames = [];
+      const shadows = [];
+      const seenRoots = new Set();
+      const addRoot = (root, doc, offsetX, offsetY, isShadow) => {
+        if (!root || seenRoots.has(root)) return false;
+        seenRoots.add(root);
+        const entry = { root, doc, offsetX, offsetY };
+        roots.push(entry);
+        if (isShadow) shadows.push(entry);
+        return true;
+      };
+      const scanTree = (root, doc, offsetX, offsetY, depth) => {
         let nodes;
         try { nodes = root.querySelectorAll('*'); } catch { return; }
         for (const node of nodes) {
           const tag = node.tagName ? node.tagName.toLowerCase() : '';
-          if ((tag === 'iframe' || tag === 'frame') && !seenFrames.has(node)) {
-            seenFrames.add(node);
+          if (node.shadowRoot) {
+            if (addRoot(node.shadowRoot, doc, offsetX, offsetY, true)) {
+              scanTree(node.shadowRoot, doc, offsetX, offsetY, depth);
+            }
+          }
+          if ((tag === 'iframe' || tag === 'frame') && depth < 3) {
             try {
               const childDoc = node.contentDocument;
               if (childDoc && childDoc.documentElement) {
                 const fr = node.getBoundingClientRect();
-                collectFrames(childDoc, offsetX + fr.left, offsetY + fr.top, depth + 1, out);
+                walkDoc(childDoc, offsetX + fr.left, offsetY + fr.top, depth + 1);
               }
             } catch {}
           }
-          if (node.shadowRoot) {
-            scanRootForFrames(node.shadowRoot);
-          }
         }
       };
-      scanRootForFrames(rootDoc);
-      return out;
+      const walkDoc = (doc, offsetX, offsetY, depth) => {
+        if (!doc || seenRoots.has(doc)) return;
+        frames.push({ doc, offsetX, offsetY });
+        addRoot(doc, doc, offsetX, offsetY, false);
+        scanTree(doc, doc, offsetX, offsetY, depth);
+      };
+      walkDoc(document, 0, 0, 0);
+      deepRootsCache = { roots, frames, shadows };
+      return deepRootsCache;
+    };
+    const clearRefAttributes = () => {
+      const collected = collectDeepRoots();
+      for (const entry of collected.roots) {
+        let marked;
+        try { marked = entry.root.querySelectorAll('[data-mr-ref]'); } catch { continue; }
+        for (const el of marked) {
+          try { el.removeAttribute('data-mr-ref'); } catch {}
+        }
+      }
     };
     const collectDeepMatches = (selectorText, maxCount = 0) => {
+      const collected = collectDeepRoots();
       const results = [];
       const seen = new Set();
-      const frames = collectFrames();
-      const walkRoot = (root, doc, ox, oy) => {
-        if (!root) return;
-        if (maxCount > 0 && results.length >= maxCount) return;
-        let nodes;
-        try { nodes = root.querySelectorAll('*'); } catch { return; }
-        for (const node of nodes) {
-          if (maxCount > 0 && results.length >= maxCount) return;
-          try {
-            if (typeof node.matches === 'function' && node.matches(selectorText) && !seen.has(node)) {
-              seen.add(node);
-              results.push({ el: node, doc, offsetX: ox, offsetY: oy });
-            }
-          } catch {}
-          if (node.shadowRoot) {
-            walkRoot(node.shadowRoot, doc, ox, oy);
-          }
-        }
-      };
-      for (const f of frames) {
-        walkRoot(f.doc, f.doc, f.offsetX, f.offsetY);
+      for (const entry of collected.roots) {
         if (maxCount > 0 && results.length >= maxCount) break;
+        let nodes;
+        try { nodes = entry.root.querySelectorAll(selectorText); } catch { continue; }
+        for (const node of nodes) {
+          if (maxCount > 0 && results.length >= maxCount) break;
+          if (seen.has(node)) continue;
+          seen.add(node);
+          results.push({ el: node, doc: entry.doc, offsetX: entry.offsetX, offsetY: entry.offsetY });
+        }
       }
       return results;
     };
+    const shadowTextWithoutStyleScript = (root) => {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        const nodeType = node.nodeType;
+        if (nodeType === 3) {
+          if (node.nodeValue) parts.push(node.nodeValue);
+          return;
+        }
+        if (nodeType === 1) {
+          const tag = node.tagName ? node.tagName.toLowerCase() : '';
+          if (tag === 'style' || tag === 'script') return;
+        } else if (nodeType !== 11 && nodeType !== 9) {
+          return;
+        }
+        const children = node.childNodes;
+        if (!children) return;
+        for (let i = 0; i < children.length; i += 1) walk(children[i]);
+      };
+      walk(root);
+      return parts.join('');
+    };
     const getDeepVisibleText = (limit) => {
       if (!limit || limit <= 0) return '';
+      const collected = collectDeepRoots();
       const chunks = [];
-      const frames = collectFrames();
       const appendUniqueText = (raw) => {
         const clean = (raw || '').replace(/\\n{3,}/g, '\\n\\n').trim();
         if (!clean) return;
         chunks.push(clean);
       };
-      for (const f of frames) {
+      for (const f of collected.frames) {
         const body = f.doc.body || f.doc.documentElement;
         const baseText = body ? (body.innerText || body.textContent || '') : '';
         appendUniqueText(baseText);
         const shadowParts = [];
-        const scanShadows = (root) => {
-          if (!root) return;
-          let nodes;
-          try { nodes = root.querySelectorAll('*'); } catch { return; }
-          for (const node of nodes) {
-            if (node.shadowRoot) {
-              try {
-                const st = (node.shadowRoot.textContent || '').replace(/\\s+/g, ' ').trim();
-                if (st && !baseText.includes(st.slice(0, Math.min(40, st.length)))) {
-                  shadowParts.push(st);
-                }
-              } catch {}
-              scanShadows(node.shadowRoot);
+        for (const s of collected.shadows) {
+          if (s.doc !== f.doc) continue;
+          try {
+            const st = shadowTextWithoutStyleScript(s.root).replace(/\\s+/g, ' ').trim();
+            if (st && !baseText.includes(st.slice(0, Math.min(40, st.length)))) {
+              shadowParts.push(st);
             }
-          }
-        };
-        scanShadows(f.doc);
+          } catch {}
+        }
         if (shadowParts.length > 0) {
           appendUniqueText(shadowParts.join('\\n'));
         }
@@ -213,6 +243,7 @@ export async function extractPageSnapshot(
 
       const oldOverlay = document.querySelector('[data-mr-agent-overlay="1"]');
       if (oldOverlay) oldOverlay.remove();
+      clearRefAttributes();
 
       const vw = window.innerWidth || document.documentElement.clientWidth || 0;
       const vh = window.innerHeight || document.documentElement.clientHeight || 0;
@@ -224,16 +255,16 @@ export async function extractPageSnapshot(
       );
 
       const isVisible = (el, doc) => {
-        if (!el) return false;
+        if (!el) return null;
         const win = getWin(doc || el.ownerDocument);
-        if (!(el instanceof win.Element)) return false;
+        if (!(el instanceof win.Element)) return null;
         const style = win.getComputedStyle(el);
         if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
-          return false;
+          return null;
         }
         const rect = el.getBoundingClientRect();
-        if (rect.width < 2 || rect.height < 2) return false;
-        return true;
+        if (rect.width < 2 || rect.height < 2) return null;
+        return rect;
       };
 
       const selector = [
@@ -260,23 +291,16 @@ export async function extractPageSnapshot(
       window.__mrAgentRefs = refs;
 
       const candidates = collectDeepMatches(selector);
-      const elements = [];
-
-      let overlay = null;
-      if (annotate) {
-        overlay = document.createElement('div');
-        overlay.setAttribute('data-mr-agent-overlay', '1');
-        overlay.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
-        document.documentElement.appendChild(overlay);
-      }
+      const picked = [];
 
       for (const entry of candidates) {
+        if (picked.length >= maxEl) break;
         const el = entry.el;
         const doc = entry.doc;
         const offsetX = entry.offsetX;
         const offsetY = entry.offsetY;
-        if (!isVisible(el, doc)) continue;
-        const r = el.getBoundingClientRect();
+        const r = isVisible(el, doc);
+        if (!r) continue;
         const topLeft = r.left + offsetX;
         const topTop = r.top + offsetY;
         const topRight = r.right + offsetX;
@@ -284,12 +308,7 @@ export async function extractPageSnapshot(
         const inViewport = topBottom >= 0 && topRight >= 0 && topTop <= vh && topLeft <= vw;
         if (onlyVisible && !inViewport) continue;
 
-        const ref = 'e' + (elements.length + 1);
-        refs[ref] = { el, doc, offsetX, offsetY };
-        try {
-          el.setAttribute('data-mr-ref', ref);
-        } catch {}
-
+        const ref = 'e' + (picked.length + 1);
         const tag = el.tagName.toLowerCase();
         const role = (el.getAttribute('role') || tag).toLowerCase();
         const rawText = (
@@ -319,50 +338,42 @@ export async function extractPageSnapshot(
               : undefined;
         const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true') || undefined;
 
-        elements.push({
-          ref,
-          tag,
-          role,
-          text: rawText.slice(0, 140),
-          ariaLabel,
-          name,
-          type,
-          placeholder,
-          value,
-          href,
-          checked,
-          disabled,
+        picked.push({
+          el,
+          doc,
+          offsetX,
+          offsetY,
+          topLeft,
+          topTop,
+          width: r.width,
+          height: r.height,
           inViewport,
-          rect: {
-            x: Math.round(topLeft),
-            y: Math.round(topTop),
-            width: Math.round(r.width),
-            height: Math.round(r.height),
+          info: {
+            ref,
+            tag,
+            role,
+            text: rawText.slice(0, 140),
+            ariaLabel,
+            name,
+            type,
+            placeholder,
+            value,
+            href,
+            checked,
+            disabled,
+            inViewport,
+            rect: {
+              x: Math.round(topLeft),
+              y: Math.round(topTop),
+              width: Math.round(r.width),
+              height: Math.round(r.height),
+            },
           },
         });
-
-        if (overlay && inViewport) {
-          const box = document.createElement('div');
-          box.style.cssText =
-            'position:fixed;left:' + Math.max(0, Math.round(topLeft)) + 'px;' +
-            'top:' + Math.max(0, Math.round(topTop)) + 'px;' +
-            'width:' + Math.round(r.width) + 'px;' +
-            'height:' + Math.round(r.height) + 'px;' +
-            'border:1.5px solid #0b57d0;border-radius:3px;box-sizing:border-box;';
-          const badge = document.createElement('span');
-          badge.textContent = ref;
-          badge.style.cssText =
-            'position:absolute;left:-1px;top:-15px;background:#0b57d0;color:#fff;' +
-            'font:700 10px/1.2 monospace;padding:1px 4px;border-radius:3px;white-space:nowrap;';
-          box.appendChild(badge);
-          overlay.appendChild(box);
-        }
-
-        if (elements.length >= maxEl) break;
       }
 
       const headings = collectDeepMatches('h1,h2,h3')
-        .filter((item) => isVisible(item.el, item.doc))
+        .filter((item) => isVisible(item.el, item.doc) !== null)
         .slice(0, 30)
         .map((item) => ({
           level: Number(item.el.tagName.slice(1)) || 2,
@@ -371,6 +382,49 @@ export async function extractPageSnapshot(
         .filter((h) => h.text.length > 0);
 
       const readableText = getDeepVisibleText(maxChars);
+      const rawHtmlChars = document.body ? (document.body.innerText || '').length : 0;
+
+      const elements = [];
+      let overlay = null;
+      let overlayFragment = null;
+      if (annotate) {
+        overlay = document.createElement('div');
+        overlay.setAttribute('data-mr-agent-overlay', '1');
+        overlay.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+        overlayFragment = document.createDocumentFragment();
+      }
+
+      for (const item of picked) {
+        const el = item.el;
+        const ref = item.info.ref;
+        refs[ref] = { el, doc: item.doc, offsetX: item.offsetX, offsetY: item.offsetY };
+        try {
+          el.setAttribute('data-mr-ref', ref);
+        } catch {}
+        elements.push(item.info);
+
+        if (overlayFragment && item.inViewport) {
+          const box = document.createElement('div');
+          box.style.cssText =
+            'position:fixed;left:' + Math.max(0, Math.round(item.topLeft)) + 'px;' +
+            'top:' + Math.max(0, Math.round(item.topTop)) + 'px;' +
+            'width:' + Math.round(item.width) + 'px;' +
+            'height:' + Math.round(item.height) + 'px;' +
+            'border:1.5px solid #0b57d0;border-radius:3px;box-sizing:border-box;';
+          const badge = document.createElement('span');
+          badge.textContent = ref;
+          badge.style.cssText =
+            'position:absolute;left:-1px;top:-15px;background:#0b57d0;color:#fff;' +
+            'font:700 10px/1.2 monospace;padding:1px 4px;border-radius:3px;white-space:nowrap;';
+          box.appendChild(badge);
+          overlayFragment.appendChild(box);
+        }
+      }
+
+      if (overlay) {
+        if (overlayFragment) overlay.appendChild(overlayFragment);
+        document.documentElement.appendChild(overlay);
+      }
 
       return {
         url: window.location.href,
@@ -380,7 +434,7 @@ export async function extractPageSnapshot(
         headings,
         elements,
         readableText,
-        rawHtmlChars: document.documentElement ? document.documentElement.outerHTML.length : 0,
+        rawHtmlChars,
       };
     })();`,
     true
@@ -554,13 +608,12 @@ export async function performClick(
   }
 
   const button = params.button === 'right' ? 'right' : 'left';
-  const clickCount = params.doubleClick ? 2 : 1;
 
   wc.focus();
   wc.sendInputEvent({ type: 'mouseMove', x: clickX, y: clickY });
-  wc.sendInputEvent({ type: 'mouseDown', x: clickX, y: clickY, button, clickCount });
+  wc.sendInputEvent({ type: 'mouseDown', x: clickX, y: clickY, button, clickCount: 1 });
   await delay(25);
-  wc.sendInputEvent({ type: 'mouseUp', x: clickX, y: clickY, button, clickCount });
+  wc.sendInputEvent({ type: 'mouseUp', x: clickX, y: clickY, button, clickCount: 1 });
   if (params.doubleClick) {
     await delay(25);
     wc.sendInputEvent({ type: 'mouseDown', x: clickX, y: clickY, button, clickCount: 2 });

@@ -12,6 +12,10 @@ let mainCtx: MainCtx;
 let cachedInstalledApps: InstalledAppInfo[] | null = null;
 let pendingAppScan: Promise<InstalledAppInfo[]> | null = null;
 
+/** Coalesce bursts of rule edits into a single TUN restart. */
+const TUN_REBUILD_DEBOUNCE_MS = 600;
+let tunRebuildTimer: NodeJS.Timeout | null = null;
+
 /**
  * Rebuilds the tunnel after a routing-rule change without making the caller wait.
  *
@@ -21,18 +25,30 @@ let pendingAppScan: Promise<InstalledAppInfo[]> | null = null;
  * list only refreshed after the whole restart finished. Kick it off in the
  * background, broadcast the new state immediately, and let the UI move on while
  * the tunnel catches up.
+ *
+ * Bursts of changes (e.g. importing or editing several rules in a row) are
+ * debounced so they collapse into one restart instead of back-to-back TUN
+ * teardowns, each of which drops every connection while the tunnel is down.
  */
 function rebuildTunAfterRuleChange(ctx: MainCtx): void {
   if (!ctx.singbox.getStatus().tunRunning) return;
-  void ctx.singbox
-    .reloadTun(ctx.getRuntimeNodes(), ctx.store.getAppRules(), ctx.store.getTunSettings())
-    .catch((err) => {
-      ctx.appendAppLog(
-        'warn',
-        `规则变更后重建 TUN 失败: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    })
-    .finally(() => ctx.broadcastState());
+  if (tunRebuildTimer) {
+    clearTimeout(tunRebuildTimer);
+  }
+  tunRebuildTimer = setTimeout(() => {
+    tunRebuildTimer = null;
+    // TUN may have been stopped while the debounce window was pending.
+    if (!ctx.singbox.getStatus().tunRunning) return;
+    void ctx.singbox
+      .reloadTun(ctx.getRuntimeNodes(), ctx.store.getAppRules(), ctx.store.getTunSettings())
+      .catch((err) => {
+        ctx.appendAppLog(
+          'warn',
+          `规则变更后重建 TUN 失败: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      })
+      .finally(() => ctx.broadcastState());
+  }, TUN_REBUILD_DEBOUNCE_MS);
 }
 
 export async function getInstalledApps(forceRefresh = false): Promise<InstalledAppInfo[]> {

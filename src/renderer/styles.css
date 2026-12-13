@@ -1067,7 +1067,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .modal-footer { padding: 12px 18px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
 
 .toast-host { position: fixed; right: 18px; bottom: 18px; z-index: 80; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+.toast-host.is-browser-inline { position: static; right: auto; bottom: auto; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; padding: 6px 14px; background: var(--surface-2); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.toast-host.is-browser-inline:empty { display: none; }
 .toast { padding: 9px 14px; border-radius: 9px; background: var(--surface-1); border: 1px solid var(--border-strong); box-shadow: var(--shadow); font-size: 12.5px; }
+.toast-host.is-browser-inline .toast { padding: 5px 12px; box-shadow: none; }
 .toast-success { border-color: rgba(16, 185, 129, 0.45); color: var(--green-text); }
 .toast-error { border-color: rgba(239, 68, 68, 0.45); color: var(--red-text); }
 
@@ -2213,21 +2216,15 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
    Post-review additions: permission prompt, tab search helpers, tab badges
    --------------------------------------------------------------------------- */
 .permission-bar {
-  position: fixed;
-  top: 52px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 90;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 12px;
-  max-width: min(760px, 92vw);
-  padding: 10px 14px;
-  border-radius: 12px;
+  padding: 8px 16px;
   background: var(--surface-1);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow);
+  border-bottom: 1px solid var(--border-strong);
   font-size: 12.5px;
+  flex-shrink: 0;
 }
 .permission-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .permission-origin { color: var(--text-muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; }

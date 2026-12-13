@@ -10,26 +10,27 @@ import {
 import { resolveDroppedTabTarget } from '../shared/linkDrop';
 import { getSearchEngineDisplay } from '../shared/searchEngines';
 import type {
-  AgentActionLogEntry,
   AppStateSnapshot,
   AppUpdateStatus,
+  BookmarkItem,
   BrowserTabState,
   DownloadItem,
   FindResultPayload,
   HistoryItem,
-  LogEntry,
   PermissionRequestPayload,
 } from '../shared/types';
 import AppRoutingView from './components/AppRoutingView';
 import AiHubView from './components/AiHubView';
+import type { AiHubViewProps } from './components/AiHubView';
 import BrowserWorkspace from './components/BrowserWorkspace';
-import type { RightPanelMode } from './components/BrowserWorkspace';
+import type { BrowserWorkspaceProps, RightPanelMode } from './components/BrowserWorkspace';
 import { Modal } from './components/Modal';
 import SettingsView from './components/SettingsView';
-import type { SettingsTab } from './components/SettingsView';
+import type { SettingsTab, SettingsViewProps } from './components/SettingsView';
 import { api, DIRECT_NODE_ID, HOME_TITLE, HOME_URL, hasApi } from './lib/api';
 import { errorMessage, formatBytes, formatLatency, nodeAccent, truncate } from './lib/format';
 import { useI18n } from './lib/i18n';
+import { agentLogStore, logStore, useAgentLogEntries, useLogEntries } from './lib/logStore';
 import {
   AlertIcon,
   ArrowLeftIcon,
@@ -63,8 +64,15 @@ interface Toast {
   tone: ToastTone;
 }
 
+interface ShortcutHandlers {
+  openFindBar: () => void;
+  toggleBookmark: () => void;
+  togglePanel: (mode: Exclude<RightPanelMode, null>) => void;
+  handleCaptureScreenshot: () => void;
+  handlePrint: () => void;
+}
+
 const THEME_KEY = 'multiroute.theme';
-const MAX_LOGS = 2000;
 
 function readInitialTheme(): ThemeMode {
   try {
@@ -72,6 +80,29 @@ function readInitialTheme(): ThemeMode {
   } catch {
     return 'light';
   }
+}
+
+/**
+ * Thin connectors keep the existing component prop contracts (`logs` /
+ * `agentLogs` arrays) while moving the high-frequency store subscription out
+ * of `App`. Only the mounted view that actually displays logs subscribes.
+ */
+function SettingsViewConnector(props: Omit<SettingsViewProps, 'logs'>) {
+  // Logs are rendered by the "General & Core" settings tab.
+  const logs = useLogEntries(props.activeTab === 'core');
+  return <SettingsView {...props} logs={logs} />;
+}
+
+function AiHubViewConnector(props: Omit<AiHubViewProps, 'agentLogs'>) {
+  const agentLogs = useAgentLogEntries(true);
+  return <AiHubView {...props} agentLogs={agentLogs} />;
+}
+
+function BrowserWorkspaceConnector(props: Omit<BrowserWorkspaceProps, 'agentLogs'>) {
+  // The AI drawer is the only workspace surface that renders agent logs, so
+  // ordinary browsing does not subscribe to them.
+  const agentLogs = useAgentLogEntries(props.rightPanel === 'ai');
+  return <BrowserWorkspace {...props} agentLogs={agentLogs} />;
 }
 
 function TabFavicon({ tab }: { tab: BrowserTabState }) {
@@ -98,6 +129,10 @@ function TabFavicon({ tab }: { tab: BrowserTabState }) {
 
 export default function App() {
   const { lang, setLang, t, countryName } = useI18n();
+  // Latest translation function for long-lived IPC subscriptions: without this
+  // a listener registered while the UI was Chinese kept toasting in Chinese
+  // after switching to English.
+  const tRef = useRef(t);
   const [snapshot, setSnapshot] = useState<AppStateSnapshot | null>(null);
   const [tabs, setTabs] = useState<BrowserTabState[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
@@ -105,8 +140,6 @@ export default function App() {
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
   const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
   const prevUpdateStageRef = useRef<string>('idle');
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [agentLogs, setAgentLogs] = useState<AgentActionLogEntry[]>([]);
   const [dropHighlight, setDropHighlight] = useState(false);
   const [view, setView] = useState<ViewId>('browser');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('nodes');
@@ -135,6 +168,7 @@ export default function App() {
 
   const [tabSearchOpen, setTabSearchOpen] = useState(false);
   const [tabSearchQuery, setTabSearchQuery] = useState('');
+  const [tabSearchSelectedIndex, setTabSearchSelectedIndex] = useState(0);
   const [permissionPrompt, setPermissionPrompt] = useState<PermissionRequestPayload | null>(null);
   const [permissionRemember, setPermissionRemember] = useState(false);
 
@@ -249,9 +283,13 @@ export default function App() {
     [openOverlay, closeOverlay, notify],
   );
 
+  useEffect(() => {
+    tRef.current = t;
+  }, [t]);
+
   const loadAll = useCallback(async () => {
     if (!hasApi()) {
-      setLoadError(t('未检测到 Electron window.api，请使用 npm.cmd start 启动。', 'Electron window.api was not detected. Please launch via npm.cmd start.'));
+      setLoadError(tRef.current('未检测到 Electron window.api，请使用 npm.cmd start 启动。', 'Electron window.api was not detected. Please launch via npm.cmd start.'));
       return;
     }
     try {
@@ -272,8 +310,8 @@ export default function App() {
       setTabs(tabsPayload.tabs);
       setActiveTabId(tabsPayload.activeTabId);
       setSplitTabId(tabsPayload.splitTabId);
-      setLogs(initialLogs.slice(-MAX_LOGS));
-      setAgentLogs(initialAgentLogs.slice(0, 200));
+      logStore.replaceAll(initialLogs);
+      agentLogStore.replaceAll(initialAgentLogs);
       setDownloads(initialDownloads);
       if (initialUpdate) {
         prevUpdateStageRef.current = initialUpdate.stage;
@@ -318,10 +356,12 @@ export default function App() {
       }
     });
     const offLogs = api.onLogAppended((entry) => {
-      setLogs((prev) => [...prev.slice(-(MAX_LOGS - 1)), entry]);
+      // Written straight into the external ring buffer; App does not re-render
+      // for every sing-box log line.
+      logStore.append(entry);
     });
     const offAgentLogs = api.onAgentLogAppended((entry) => {
-      setAgentLogs((prev) => [entry, ...prev].slice(0, 200));
+      agentLogStore.append(entry);
     });
     const offDropHighlight = api.onTabDropHighlight((highlighted) => {
       setDropHighlight(highlighted);
@@ -332,7 +372,7 @@ export default function App() {
         const prev = prevMap.get(item.id);
         if (!prev && item.state === 'progressing') {
           notify(
-            t(
+            tRef.current(
               `开始下载：${truncate(item.filename, 28)}（完成后自动保存）`,
               `Downloading: ${truncate(item.filename, 28)}`,
             ),
@@ -340,17 +380,17 @@ export default function App() {
           );
         } else if (prev === 'progressing' && item.state === 'completed') {
           notify(
-            t(`下载完成：${truncate(item.filename, 28)}`, `Download complete: ${truncate(item.filename, 28)}`),
+            tRef.current(`下载完成：${truncate(item.filename, 28)}`, `Download complete: ${truncate(item.filename, 28)}`),
             'success',
           );
         } else if (prev === 'progressing' && item.state === 'interrupted') {
           notify(
-            t(`下载中断：${truncate(item.filename, 28)}`, `Download interrupted: ${truncate(item.filename, 28)}`),
+            tRef.current(`下载中断：${truncate(item.filename, 28)}`, `Download interrupted: ${truncate(item.filename, 28)}`),
             'error',
           );
         } else if (prev === 'progressing' && item.state === 'cancelled') {
           notify(
-            t(`已取消下载：${truncate(item.filename, 28)}`, `Download canceled: ${truncate(item.filename, 28)}`),
+            tRef.current(`已取消下载：${truncate(item.filename, 28)}`, `Download canceled: ${truncate(item.filename, 28)}`),
             'info',
           );
         }
@@ -368,7 +408,7 @@ export default function App() {
         nextUpdate.latestVersion
       ) {
         notify(
-          t(
+          tRef.current(
             `发现新版本 v${nextUpdate.latestVersion}，可在「设置 → 通用与内核」下载更新`,
             `New version v${nextUpdate.latestVersion} available in Settings → General & Core`,
           ),
@@ -376,7 +416,7 @@ export default function App() {
         );
       } else if (prevStage !== 'downloaded' && nextUpdate.stage === 'downloaded' && nextUpdate.latestVersion) {
         notify(
-          t(
+          tRef.current(
             `PrismX v${nextUpdate.latestVersion} 已下载并校验完成，可点击右上角安装更新`,
             `PrismX v${nextUpdate.latestVersion} downloaded and ready to install`,
           ),
@@ -396,17 +436,17 @@ export default function App() {
       if (notice.error) {
         notify(
           notice.auto
-            ? t(`订阅自动刷新失败 (${notice.subName})：${notice.error}`, `Subscription auto-refresh failed (${notice.subName}): ${notice.error}`)
-            : t(`订阅刷新失败 (${notice.subName})：${notice.error}`, `Subscription refresh failed (${notice.subName}): ${notice.error}`),
+            ? tRef.current(`订阅自动刷新失败 (${notice.subName})：${notice.error}`, `Subscription auto-refresh failed (${notice.subName}): ${notice.error}`)
+            : tRef.current(`订阅刷新失败 (${notice.subName})：${notice.error}`, `Subscription refresh failed (${notice.subName}): ${notice.error}`),
           'error',
         );
       } else if (notice.auto) {
         const diffText =
           notice.added > 0 || notice.removed > 0
-            ? t(`（+${notice.added} 新增，-${notice.removed} 移除）`, ` (+${notice.added} added, -${notice.removed} removed)`)
-            : t('（节点无变化）', ' (no changes)');
+            ? tRef.current(`（+${notice.added} 新增，-${notice.removed} 移除）`, ` (+${notice.added} added, -${notice.removed} removed)`)
+            : tRef.current('（节点无变化）', ' (no changes)');
         notify(
-          t(
+          tRef.current(
             `订阅「${notice.subName}」已自动更新 · 共 ${notice.total} 个节点${diffText}`,
             `Subscription "${notice.subName}" auto-updated · ${notice.total} nodes${diffText}`
           ),
@@ -480,6 +520,37 @@ export default function App() {
   );
   const countryGroups = useMemo(() => groupNodesByCountry(nodes), [nodes]);
 
+  // Precomputed lookups: the tab strip used to run `resolveTargetNode` and
+  // `getCountryInfoByCode` (a full country-rule scan) for every tab on every
+  // render. Both are now O(1) map lookups.
+  const nodeById = useMemo(() => {
+    const map = new Map<string, (typeof nodes)[number]>();
+    for (const node of nodes) map.set(node.id, node);
+    return map;
+  }, [nodes]);
+
+  const countryByCode = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof getCountryInfoByCode>>();
+    for (const group of countryGroups) {
+      map.set(group.code, { code: group.code, name: group.name, flag: group.flag });
+    }
+    for (const tab of tabs) {
+      const code = extractCountryCode(tab.nodeId);
+      if (code && !map.has(code)) map.set(code, getCountryInfoByCode(code));
+    }
+    return map;
+  }, [countryGroups, tabs]);
+
+  const tabSearchResults = useMemo(() => {
+    const q = tabSearchQuery.trim().toLowerCase();
+    if (!q) return tabs;
+    return tabs.filter((tab) => `${tab.title} ${tab.url}`.toLowerCase().includes(q));
+  }, [tabSearchQuery, tabs]);
+
+  useEffect(() => {
+    setTabSearchSelectedIndex(0);
+  }, [tabSearchOpen, tabSearchQuery]);
+
   const activeResolvedNode = useMemo(
     () => (activeTab ? resolveTargetNode(nodes, activeTab.nodeId) : undefined),
     [activeTab, nodes],
@@ -504,7 +575,7 @@ export default function App() {
     if (!activeTab || activeTab.nodeId === DIRECT_NODE_ID) return t('直连', 'Direct');
     const cCode = extractCountryCode(activeTab.nodeId);
     if (cCode) {
-      const info = getCountryInfoByCode(cCode);
+      const info = countryByCode.get(cCode) ?? getCountryInfoByCode(cCode);
       const lat =
         activeResolvedNode && !activeResolvedNode.testError && typeof activeResolvedNode.latencyMs === 'number'
           ? ` ${formatLatency(activeResolvedNode.latencyMs, lang)}`
@@ -512,7 +583,7 @@ export default function App() {
       return `${info.code} ${countryName(info.code, info.name)}${lat}`;
     }
     return truncate(activeResolvedNode?.name ?? t('节点失效', 'Missing'), 14);
-  }, [activeResolvedNode, activeTab, countryName, lang, t]);
+  }, [activeResolvedNode, activeTab, countryByCode, countryName, lang, t]);
 
   const activeRouteHoverTitle = useMemo(() => {
     if (!activeTab || activeTab.nodeId === DIRECT_NODE_ID) {
@@ -580,9 +651,47 @@ export default function App() {
 
   const closeTab = useCallback(
     async (tabId: string) => {
-      await api.closeTab(tabId);
+      const index = tabs.findIndex((tab) => tab.id === tabId);
+      if (index < 0) {
+        try {
+          await api.closeTab(tabId);
+        } catch (err) {
+          notify(
+            t(`关闭标签页失败：${errorMessage(err)}`, `Failed to close tab: ${errorMessage(err)}`),
+            'error',
+          );
+        }
+        return;
+      }
+
+      const prevTabs = tabs;
+      const prevActiveTabId = activeTabId;
+      const prevSplitTabId = splitTabId;
+      const nextTabs = tabs.filter((tab) => tab.id !== tabId);
+      const nextActiveTabId =
+        activeTabId === tabId
+          ? nextTabs[Math.min(index, Math.max(0, nextTabs.length - 1))]?.id ?? null
+          : activeTabId;
+
+      // Optimistic: remove the tab strip entry immediately, then let the main
+      // process push the authoritative `tabsUpdated` snapshot.
+      setTabs(nextTabs);
+      setActiveTabId(nextActiveTabId);
+      if (splitTabId === tabId) setSplitTabId(null);
+
+      try {
+        await api.closeTab(tabId);
+      } catch (err) {
+        setTabs(prevTabs);
+        setActiveTabId(prevActiveTabId);
+        setSplitTabId(prevSplitTabId);
+        notify(
+          t(`关闭标签页失败：${errorMessage(err)}`, `Failed to close tab: ${errorMessage(err)}`),
+          'error',
+        );
+      }
     },
-    [],
+    [activeTabId, notify, splitTabId, t, tabs],
   );
 
   const activateTab = useCallback(
@@ -635,19 +744,43 @@ export default function App() {
       notify(t('新标签页无需加入收藏夹', 'Start page does not need to be bookmarked'), 'info');
       return;
     }
+    const url = activeTab.url;
+    const title = activeTab.title || url;
+    const wasBookmarked = isBookmarked;
+    const previousBookmarks = bookmarks;
+
+    // Optimistic local flip so the omnibox star reacts on the same frame.
+    if (wasBookmarked) {
+      setSnapshot((prev) =>
+        prev ? { ...prev, bookmarks: prev.bookmarks.filter((bookmark) => bookmark.url !== url) } : prev,
+      );
+    } else {
+      const optimisticBookmark: BookmarkItem = {
+        id: `optimistic:${url}`,
+        title,
+        url,
+        createdAt: Date.now(),
+      };
+      setSnapshot((prev) =>
+        prev ? { ...prev, bookmarks: [optimisticBookmark, ...prev.bookmarks] } : prev,
+      );
+    }
+
     try {
-      if (isBookmarked) {
-        await api.removeBookmark(activeTab.url);
+      if (wasBookmarked) {
+        await api.removeBookmark(url);
         notify(t('已移出收藏夹', 'Removed from bookmarks'), 'info');
       } else {
-        await api.addBookmark(activeTab.title || activeTab.url, activeTab.url);
+        await api.addBookmark(title, url);
         notify(t('已添加到收藏夹', 'Added to bookmarks'), 'success');
       }
-      await refreshState();
+      // Reconcile with the authoritative snapshot (real bookmark ids, etc.).
+      void refreshState().catch(() => {});
     } catch (err) {
+      setSnapshot((prev) => (prev ? { ...prev, bookmarks: previousBookmarks } : prev));
       notify(t(`收藏操作失败：${errorMessage(err)}`, `Bookmark action failed: ${errorMessage(err)}`), 'error');
     }
-  }, [activeTab, isBookmarked, notify, refreshState, t]);
+  }, [activeTab, bookmarks, isBookmarked, notify, refreshState, t]);
 
   const toggleSplitView = useCallback(async () => {
     setView('browser');
@@ -739,7 +872,7 @@ export default function App() {
       findInputRef.current?.focus();
       findInputRef.current?.select();
     }, 30);
-  }, [activeTab, notify]);
+  }, [activeTab, modLabel, notify, t]);
 
   const closeFindBar = useCallback(() => {
     setFindOpen(false);
@@ -775,20 +908,45 @@ export default function App() {
     [view],
   );
 
+  // Keep the shortcut bridge subscription stable: it must not unbind/rebind on
+  // every active-tab or bookmark change. The ref always carries the newest
+  // handlers.
+  const shortcutHandlersRef = useRef<ShortcutHandlers | null>(null);
+  useEffect(() => {
+    shortcutHandlersRef.current = {
+      openFindBar,
+      toggleBookmark,
+      togglePanel,
+      handleCaptureScreenshot,
+      handlePrint,
+    };
+  });
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && findOpen) {
+      if (e.key !== 'Escape') return;
+      if (findOpen) {
         e.preventDefault();
         closeFindBar();
+        return;
+      }
+      // A modal owns Escape while it is open (it calls stopPropagation too, but
+      // this listener is registered first, so check the overlay state as well).
+      if (overlayOpen) return;
+      if (rightPanel) {
+        e.preventDefault();
+        setRightPanel(null);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [closeFindBar, findOpen]);
+  }, [closeFindBar, findOpen, overlayOpen, rightPanel]);
 
   useEffect(() => {
     if (!hasApi() || !api.onShortcutAction) return;
     return api.onShortcutAction((action) => {
+      const handlers = shortcutHandlersRef.current;
+      if (!handlers) return;
       switch (action) {
         case 'show-browser-view':
           setView('browser');
@@ -802,7 +960,7 @@ export default function App() {
           return;
         case 'find-in-page':
           setView('browser');
-          openFindBar();
+          handlers.openFindBar();
           return;
         case 'tab-search':
           setView('browser');
@@ -810,22 +968,22 @@ export default function App() {
           setTabSearchOpen(true);
           return;
         case 'toggle-bookmarks':
-          togglePanel('bookmarks');
+          handlers.togglePanel('bookmarks');
           return;
         case 'bookmark-page':
-          void toggleBookmark();
+          void handlers.toggleBookmark();
           return;
         case 'toggle-history':
-          togglePanel('history');
+          handlers.togglePanel('history');
           return;
         case 'toggle-downloads':
-          togglePanel('downloads');
+          handlers.togglePanel('downloads');
           return;
         case 'capture-screenshot':
-          void handleCaptureScreenshot();
+          void handlers.handleCaptureScreenshot();
           return;
         case 'print-page':
-          void handlePrint();
+          void handlers.handlePrint();
           return;
         case 'clear-browsing-data':
           setClearDataOpen(true);
@@ -838,13 +996,7 @@ export default function App() {
           return;
       }
     });
-  }, [
-    handleCaptureScreenshot,
-    handlePrint,
-    openFindBar,
-    toggleBookmark,
-    togglePanel,
-  ]);
+  }, []);
 
   useEffect(() => {
     if (!hasApi()) return;
@@ -853,13 +1005,13 @@ export default function App() {
 
   const handleClearLogs = useCallback(async () => {
     await api.clearLogs();
-    setLogs([]);
+    logStore.clear();
     notify(t('日志已清空', 'Logs cleared'), 'success');
   }, [notify, t]);
 
   const handleClearAgentLogs = useCallback(async () => {
     await api.clearAgentLogs();
-    setAgentLogs([]);
+    agentLogStore.clear();
     notify(t('AI 操作日志已清空', 'AI action logs cleared'), 'success');
   }, [notify, t]);
 
@@ -1124,12 +1276,13 @@ export default function App() {
                 const isDetaching = isDragging && dragUi?.detaching;
                 const isAiControlled = agentStatus?.activeAgentTabId === tab.id;
                 const cCode = extractCountryCode(tab.nodeId);
+                const countryInfo = cCode ? countryByCode.get(cCode) : undefined;
                 const badgeLabel =
                   tab.nodeId === DIRECT_NODE_ID
                     ? t('直连', 'Direct')
-                    : cCode
-                      ? `${getCountryInfoByCode(cCode).code} ${countryName(cCode, getCountryInfoByCode(cCode).name)}`
-                      : truncate(resolveTargetNode(nodes, tab.nodeId)?.name ?? t('失效', 'Missing'), 7);
+                    : countryInfo
+                      ? `${countryInfo.code} ${countryName(countryInfo.code, countryInfo.name)}`
+                      : truncate(nodeById.get(tab.nodeId)?.name ?? t('失效', 'Missing'), 7);
                 const accent = nodeAccent(tab.nodeId);
                 const defaultTabTitle = tab.url === HOME_URL
                   ? tab.incognito
@@ -1567,10 +1720,81 @@ export default function App() {
           />
         </div>
 
+        {permissionPrompt ? (
+          <div className="permission-bar" role="alertdialog" aria-live="polite">
+            <div className="permission-text">
+              <strong>
+                {t('网站请求权限：', 'Permission request: ')}
+                {permissionPrompt.permission}
+                {permissionPrompt.details ? ` (${permissionPrompt.details})` : ''}
+              </strong>
+              <span className="permission-origin">{permissionPrompt.origin}</span>
+            </div>
+            <label className="permission-remember">
+              <input
+                type="checkbox"
+                checked={permissionRemember}
+                onChange={(e) => setPermissionRemember(e.target.checked)}
+              />
+              <span>{t('记住此站选择', 'Remember for this site')}</span>
+            </label>
+            <div className="permission-actions">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  const current = permissionPrompt;
+                  setPermissionPrompt(null);
+                  if (current) {
+                    void api
+                      .respondPermission(current.id, false, permissionRemember)
+                      .catch(() => {});
+                  }
+                }}
+              >
+                {t('拒绝', 'Block')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  const current = permissionPrompt;
+                  setPermissionPrompt(null);
+                  if (current) {
+                    void api
+                      .respondPermission(current.id, true, permissionRemember)
+                      .catch(() => {});
+                  }
+                }}
+              >
+                {t('允许', 'Allow')}
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/*
+          Native WebContentsView starts below the toolbar, so a fixed bottom
+          toast was completely hidden while browsing. In the browser view the
+          toast host participates in the document flow (just above the
+          viewport); other views keep the floating bottom-right stack.
+        */}
+        <div
+          className={`toast-host${view === 'browser' ? ' is-browser-inline' : ''}`}
+          role="status"
+          aria-live="polite"
+        >
+          {toasts.map((toast) => (
+            <div key={toast.id} className={`toast toast-${toast.tone}`}>
+              {toast.message}
+            </div>
+          ))}
+        </div>
+
         {/* Main Content Area */}
         <main className="app-content">
           {view === 'browser' ? (
-            <BrowserWorkspace
+            <BrowserWorkspaceConnector
               activeTab={activeTab}
               splitTab={splitTab}
               nodes={nodes}
@@ -1585,7 +1809,6 @@ export default function App() {
               browserSettings={snapshot.browserSettings}
               aiSettings={snapshot.aiSettings}
               agentStatus={snapshot.agentStatus}
-              agentLogs={agentLogs}
               rightPanel={rightPanel}
               theme={theme}
               isFullscreen={isFullscreen}
@@ -1628,10 +1851,9 @@ export default function App() {
               onOpenAiMode={() => setView('ai')}
             />
           ) : view === 'ai' ? (
-            <AiHubView
+            <AiHubViewConnector
               snapshot={snapshot}
               activeTab={activeTab}
-              agentLogs={agentLogs}
               onRefresh={refreshState}
               onTabsRefresh={refreshTabs}
               onClearAgentLogs={handleClearAgentLogs}
@@ -1640,9 +1862,8 @@ export default function App() {
           ) : view === 'routing' ? (
             <AppRoutingView snapshot={snapshot} onRefresh={refreshState} />
           ) : (
-            <SettingsView
+            <SettingsViewConnector
               snapshot={snapshot}
-              logs={logs}
               updateStatus={updateStatus}
               activeTab={settingsTab}
               onTabChange={setSettingsTab}
@@ -1720,59 +1941,6 @@ export default function App() {
           </Modal>
         ) : null}
 
-        {permissionPrompt ? (
-          <div className="permission-bar" role="alertdialog" aria-live="polite">
-            <div className="permission-text">
-              <strong>
-                {t('网站请求权限：', 'Permission request: ')}
-                {permissionPrompt.permission}
-                {permissionPrompt.details ? ` (${permissionPrompt.details})` : ''}
-              </strong>
-              <span className="permission-origin">{permissionPrompt.origin}</span>
-            </div>
-            <label className="permission-remember">
-              <input
-                type="checkbox"
-                checked={permissionRemember}
-                onChange={(e) => setPermissionRemember(e.target.checked)}
-              />
-              <span>{t('记住此站选择', 'Remember for this site')}</span>
-            </label>
-            <div className="permission-actions">
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  const current = permissionPrompt;
-                  setPermissionPrompt(null);
-                  if (current) {
-                    void api
-                      .respondPermission(current.id, false, permissionRemember)
-                      .catch(() => {});
-                  }
-                }}
-              >
-                {t('拒绝', 'Block')}
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={() => {
-                  const current = permissionPrompt;
-                  setPermissionPrompt(null);
-                  if (current) {
-                    void api
-                      .respondPermission(current.id, true, permissionRemember)
-                      .catch(() => {});
-                  }
-                }}
-              >
-                {t('允许', 'Allow')}
-              </button>
-            </div>
-          </div>
-        ) : null}
-
         {tabSearchOpen ? (
           <Modal
             id="tab-search-modal"
@@ -1791,14 +1959,24 @@ export default function App() {
               value={tabSearchQuery}
               onChange={(e) => setTabSearchQuery(e.target.value)}
               onKeyDown={(e) => {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setTabSearchSelectedIndex((index) =>
+                    tabSearchResults.length === 0
+                      ? 0
+                      : Math.min(tabSearchResults.length - 1, index + 1),
+                  );
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setTabSearchSelectedIndex((index) => Math.max(0, index - 1));
+                  return;
+                }
                 if (e.key !== 'Enter') return;
-                const first = tabs.find((tab) => {
-                  const q = tabSearchQuery.trim().toLowerCase();
-                  if (!q) return true;
-                  return `${tab.title} ${tab.url}`.toLowerCase().includes(q);
-                });
-                if (first) {
-                  void activateTab(first.id);
+                const target = tabSearchResults[tabSearchSelectedIndex] ?? tabSearchResults[0];
+                if (target) {
+                  void activateTab(target.id);
                   setTabSearchOpen(false);
                 }
               }}
@@ -1813,18 +1991,18 @@ export default function App() {
                 overflowY: 'auto',
               }}
             >
-              {tabs
-                .filter((tab) => {
-                  const q = tabSearchQuery.trim().toLowerCase();
-                  if (!q) return true;
-                  return `${tab.title} ${tab.url}`.toLowerCase().includes(q);
-                })
-                .map((tab) => (
+              {tabSearchResults.length === 0 ? (
+                <div className="empty-state">
+                  {t('没有匹配的标签页', 'No matching tabs')}
+                </div>
+              ) : (
+                tabSearchResults.map((tab, index) => (
                   <button
                     key={tab.id}
                     type="button"
-                    className="panel-list-main"
+                    className={`panel-list-main tab-search-row${index === tabSearchSelectedIndex ? ' is-selected' : ''}`}
                     style={{ textAlign: 'left' }}
+                    onMouseEnter={() => setTabSearchSelectedIndex(index)}
                     onClick={() => {
                       void activateTab(tab.id);
                       setTabSearchOpen(false);
@@ -1833,18 +2011,12 @@ export default function App() {
                     <span className="panel-list-title">{truncate(tab.title || tab.url, 60)}</span>
                     <span className="panel-list-sub">{truncate(tab.url, 80)}</span>
                   </button>
-                ))}
+                ))
+              )}
             </div>
           </Modal>
         ) : null}
 
-        <div className="toast-host" role="status" aria-live="polite">
-          {toasts.map((toast) => (
-            <div key={toast.id} className={`toast toast-${toast.tone}`}>
-              {toast.message}
-            </div>
-          ))}
-        </div>
       </div>
     </UiContext.Provider>
   );

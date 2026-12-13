@@ -1,12 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RefObject } from 'react';
-import type { CountryGroup } from '../../shared/countryGroups';
+import type { CountryGroup, CountryInfo } from '../../shared/countryGroups';
 import {
   detectNodeCountry,
   extractCountryCode,
   getCountryInfoByCode,
   makeCountryTargetId,
-  resolveTargetNode,
 } from '../../shared/countryGroups';
 import { getSearchEngineDisplay } from '../../shared/searchEngines';
 import { formatShortcutLabel } from '../../shared/shortcuts';
@@ -77,6 +76,7 @@ import {
   WindowIcon,
 } from '../lib/Icons';
 import { useUi } from '../lib/ui';
+import { ConfirmButton } from './ConfirmButton';
 
 export type RightPanelMode =
   | 'route'
@@ -190,6 +190,95 @@ function assetActionLabel(
   }
 }
 
+interface RouteLiveTrafficProps {
+  /** Changing tabs restarts the poll without remounting the whole workspace. */
+  activeTabId: string;
+  activeOutboundTag: string;
+}
+
+/**
+ * Isolated live-traffic panel for the route drawer.
+ *
+ * The 1.5s poll lives here (and only here) so opening the drawer no longer
+ * re-renders the entire BrowserWorkspace tree on every snapshot; `memo` keeps
+ * unrelated parent state changes from re-rendering this panel either.
+ */
+const RouteLiveTraffic = memo(function RouteLiveTraffic({
+  activeTabId,
+  activeOutboundTag,
+}: RouteLiveTrafficProps) {
+  const { t } = useI18n();
+  const [traffic, setTraffic] = useState<TrafficSnapshot | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const snapshot = await api.getTrafficSnapshot();
+        if (!cancelled) setTraffic(snapshot);
+      } catch {
+        // Transient core restart; keep the previous snapshot.
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => {
+      void load();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeTabId]);
+
+  const activeOutboundStat = activeOutboundTag ? traffic?.byOutbound[activeOutboundTag] : undefined;
+  const activeOutboundConnections = useMemo(() => {
+    if (!activeOutboundTag) return [];
+    return (traffic?.connections ?? [])
+      .filter((conn) => conn.source === 'browser' && conn.outbound === activeOutboundTag)
+      .slice(0, 5);
+  }, [traffic, activeOutboundTag]);
+
+  return (
+    <div className="drawer-live-list">
+      <div className="drawer-live-row" style={{ fontWeight: 600 }}>
+        <span>{t('实时流量', 'Live Traffic')}</span>
+        <span style={{ whiteSpace: 'nowrap' }}>
+          <span className="speed-up">↑ {formatSpeed(activeOutboundStat?.upSpeedBps)}</span>{' '}
+          <span className="speed-down">↓ {formatSpeed(activeOutboundStat?.downSpeedBps)}</span>
+        </span>
+      </div>
+      <div className="drawer-live-row">
+        <span style={{ color: 'var(--text-dim)' }}>
+          {t('累计', 'Total')} ↑ {formatBytes(activeOutboundStat?.uploadTotal)} · ↓{' '}
+          {formatBytes(activeOutboundStat?.downloadTotal)}
+        </span>
+        <span style={{ color: 'var(--text-dim)' }}>
+          {t('活跃', 'Active')} {activeOutboundStat?.activeCount ?? 0}
+        </span>
+      </div>
+      {activeOutboundConnections.map((conn) => (
+        <div key={conn.id} className="drawer-live-row">
+          <span
+            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+            title={conn.destination || conn.host}
+          >
+            {truncate(conn.host || conn.processName || t('连接', 'Connection'), 24)}
+          </span>
+          <span style={{ whiteSpace: 'nowrap' }}>
+            <span className="speed-up">↑ {formatSpeed(conn.upSpeedBps)}</span>{' '}
+            <span className="speed-down">↓ {formatSpeed(conn.downSpeedBps)}</span>
+          </span>
+        </div>
+      ))}
+      {activeOutboundConnections.length === 0 ? (
+        <div className="drawer-live-row">
+          <span style={{ color: 'var(--text-dim)' }}>{t('暂无活跃连接', 'No active connections')}</span>
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
 export default function BrowserWorkspace({
   activeTab,
   splitTab,
@@ -267,7 +356,6 @@ export default function BrowserWorkspace({
   const [capturingSnapshot, setCapturingSnapshot] = useState(false);
 
   const [testProgress, setTestProgress] = useState({ running: false, completed: 0, total: 0 });
-  const [traffic, setTraffic] = useState<TrafficSnapshot | null>(null);
   const [hoverCard, setHoverCard] = useState<HoverCardState | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const [probingHoverIds, setProbingHoverIds] = useState<Record<string, boolean>>({});
@@ -308,6 +396,73 @@ export default function BrowserWorkspace({
     return history.filter((item) => `${item.title} ${item.url}`.toLowerCase().includes(q));
   }, [history, historyQuery]);
 
+  const [bookmarkQuery, setBookmarkQuery] = useState('');
+  const [profileQuery, setProfileQuery] = useState('');
+  const [assetQuery, setAssetQuery] = useState('');
+
+  // Prebuilt indexes: drawer/list render loops used to rescan every node and
+  // re-run the country regex sweep per row; these turn that into O(1) lookups.
+  const nodeById = useMemo<Map<string, ProxyNode>>(
+    () => new Map(nodes.map((node) => [node.id, node] as const)),
+    [nodes],
+  );
+  const countryByCode = useMemo<Map<string, CountryGroup>>(
+    () => new Map(countryGroups.map((group) => [group.code, group] as const)),
+    [countryGroups],
+  );
+  const nodeCountryById = useMemo<Map<string, CountryInfo>>(
+    () => new Map(nodes.map((node) => [node.id, detectNodeCountry(node)] as const)),
+    [nodes],
+  );
+  const resolveNodeByTarget = useCallback(
+    (targetId: string | null | undefined): ProxyNode | undefined => {
+      if (!targetId || targetId === DIRECT_NODE_ID || targetId === 'block') return undefined;
+      const code = extractCountryCode(targetId);
+      if (code) return countryByCode.get(code)?.fastestNode ?? undefined;
+      return nodeById.get(targetId);
+    },
+    [countryByCode, nodeById],
+  );
+
+  const filteredBookmarks = useMemo(() => {
+    const q = bookmarkQuery.trim().toLowerCase();
+    if (!q) return bookmarks;
+    return bookmarks.filter((item) => `${item.title} ${item.url}`.toLowerCase().includes(q));
+  }, [bookmarks, bookmarkQuery]);
+
+  const filteredProfiles = useMemo(() => {
+    const q = profileQuery.trim().toLowerCase();
+    if (!q) return profiles;
+    return profiles.filter((item) =>
+      `${item.name} ${item.group ?? ''} ${item.note ?? ''} ${item.nodeId}`.toLowerCase().includes(q),
+    );
+  }, [profiles, profileQuery]);
+
+  const filteredAssets = useMemo(() => {
+    const q = assetQuery.trim().toLowerCase();
+    if (!q) return proxyAssets;
+    return proxyAssets.filter((item) =>
+      `${item.name} ${item.server} ${item.protocol} ${item.region ?? ''} ${item.note ?? ''} ${item.status}`
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [proxyAssets, assetQuery]);
+
+  const filteredCountryGroups = useMemo(() => {
+    const q = drawerSearch.trim().toLowerCase();
+    if (!q) return countryGroups;
+    return countryGroups.filter((group) => {
+      const label = `${group.code} ${group.name} ${countryName(group.code, group.name)}`.toLowerCase();
+      if (label.includes(q)) return true;
+      return group.nodes.some(
+        (node) =>
+          node.name.toLowerCase().includes(q) ||
+          node.server.toLowerCase().includes(q) ||
+          (node.exitIp ?? '').toLowerCase().includes(q),
+      );
+    });
+  }, [countryGroups, countryName, drawerSearch]);
+
   const isSplit = Boolean(splitTab && activeTab && splitTab.id !== activeTab.id);
   const isHome = !isSplit && (!activeTab || activeTab.url === HOME_URL);
   const searchDisplay = useMemo(
@@ -345,27 +500,8 @@ export default function BrowserWorkspace({
     return () => off();
   }, []);
 
-  // Poll live traffic while the route drawer is open for the active tab.
-  useEffect(() => {
-    if (rightPanel !== 'route' || !activeTab) return;
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const snapshot = await api.getTrafficSnapshot();
-        if (!cancelled) setTraffic(snapshot);
-      } catch {
-        // Transient core restart; keep the previous snapshot.
-      }
-    };
-    void load();
-    const timer = window.setInterval(() => {
-      void load();
-    }, 1500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [rightPanel, activeTab?.id]);
+  // Live traffic polling lives in <RouteLiveTraffic /> so the route drawer's
+  // 1.5s snapshots never re-render the full workspace tree.
 
   useEffect(() => {
     setAiPortDraft(String(aiSettings.apiPort));
@@ -452,8 +588,8 @@ export default function BrowserWorkspace({
   const effectiveNodeId = switchingTarget ?? activeTab?.nodeId ?? DIRECT_NODE_ID;
 
   const activeResolvedNode = useMemo(
-    () => (activeTab ? resolveTargetNode(nodes, effectiveNodeId) : undefined),
-    [activeTab, nodes, effectiveNodeId],
+    () => (activeTab ? resolveNodeByTarget(effectiveNodeId) : undefined),
+    [activeTab, resolveNodeByTarget, effectiveNodeId],
   );
 
   // 打开路线抽屉时若当前节点缺少真实出口 IP，自动触发后台探测
@@ -479,10 +615,10 @@ export default function BrowserWorkspace({
   const hoveredLatestNode = useMemo(() => {
     if (!hoverCard) return undefined;
     if (hoverCard.node) {
-      return nodes.find((n) => n.id === hoverCard.node!.id) ?? hoverCard.node;
+      return nodeById.get(hoverCard.node.id) ?? hoverCard.node;
     }
-    return resolveTargetNode(nodes, hoverCard.targetId);
-  }, [hoverCard, nodes]);
+    return resolveNodeByTarget(hoverCard.targetId);
+  }, [hoverCard, nodeById, resolveNodeByTarget]);
 
   const handlePillEnter = (
     el: HTMLElement,
@@ -509,7 +645,7 @@ export default function BrowserWorkspace({
       },
     });
 
-    const targetNode = resolvedHoverNode ?? resolveTargetNode(nodes, targetId);
+    const targetNode = resolvedHoverNode ?? resolveNodeByTarget(targetId);
     if (targetNode && !targetNode.exitIp && !probingHoverIds[targetNode.id]) {
       hoverTimerRef.current = window.setTimeout(() => {
         setProbingHoverIds((prev) => ({ ...prev, [targetNode.id]: true }));
@@ -548,8 +684,8 @@ export default function BrowserWorkspace({
       if (targetId === DIRECT_NODE_ID) {
         ui.notify(t('当前标签页已切换为直连', 'This tab is now using a direct connection'), 'success');
       } else if (code) {
-        const picked = resolveTargetNode(nodes, targetId);
-        const info = getCountryInfoByCode(code);
+        const picked = resolveNodeByTarget(targetId);
+        const info = countryByCode.get(code) ?? getCountryInfoByCode(code);
         ui.notify(
           t(
             `${info.flag} ${countryName(info.code, info.name)}（自动最快: ${picked?.name ?? '待测速'}）`,
@@ -558,7 +694,7 @@ export default function BrowserWorkspace({
           'success',
         );
       } else {
-        const node = nodes.find((n) => n.id === targetId);
+        const node = nodeById.get(targetId);
         ui.notify(
           t(`已切换出口：${node?.name ?? targetId}`, `Outbound switched to: ${node?.name ?? targetId}`),
           'success',
@@ -573,7 +709,7 @@ export default function BrowserWorkspace({
 
   const handleProbeActiveIp = async () => {
     if (!activeTab || probingIp) return;
-    const resolved = resolveTargetNode(nodes, activeTab.nodeId);
+    const resolved = resolveNodeByTarget(activeTab.nodeId);
     if (!resolved) {
       ui.notify(
         t('直连模式或无效节点无需测试代理出口 IP', 'Direct mode or invalid nodes do not need proxy exit IP testing'),
@@ -688,12 +824,15 @@ export default function BrowserWorkspace({
   }, [drawerSearch, nodes]);
 
   const activeTargetCode = activeTab ? extractCountryCode(effectiveNodeId) : null;
+  const activeCountryInfo = activeTargetCode
+    ? countryByCode.get(activeTargetCode) ?? getCountryInfoByCode(activeTargetCode)
+    : undefined;
   const activeModeLabel = !activeTab || effectiveNodeId === DIRECT_NODE_ID
     ? t('直连（本机网络）', 'Direct (local network)')
-    : activeTargetCode
-      ? `${getCountryInfoByCode(activeTargetCode).code} ${countryName(
-          getCountryInfoByCode(activeTargetCode).code,
-          getCountryInfoByCode(activeTargetCode).name,
+    : activeCountryInfo
+      ? `${activeCountryInfo.code} ${countryName(
+          activeCountryInfo.code,
+          activeCountryInfo.name,
         )} · ${t('自动最快', 'Auto Fastest')}`
       : t('固定单节点', 'Fixed single node');
 
@@ -705,14 +844,9 @@ export default function BrowserWorkspace({
         ? `out-${activeResolvedNode.id}`
         : '';
 
-  const activeOutboundStat = activeOutboundTag ? traffic?.byOutbound[activeOutboundTag] : undefined;
-
-  const activeOutboundConnections = useMemo(() => {
-    if (!activeOutboundTag) return [];
-    return (traffic?.connections ?? [])
-      .filter((conn) => conn.source === 'browser' && conn.outbound === activeOutboundTag)
-      .slice(0, 5);
-  }, [traffic, activeOutboundTag]);
+  const zoomFactor = activeTab?.zoomFactor ?? 1;
+  const zoomAtMin = zoomFactor <= 0.5001;
+  const zoomAtMax = zoomFactor >= 1.9999;
 
   const hoverAnchorTop = hoverCard
     ? hoverCard.rect.bottom + 140 > window.innerHeight
@@ -806,7 +940,7 @@ export default function BrowserWorkspace({
                   <span className="tab-route-badge">
                     {splitTab.nodeId === DIRECT_NODE_ID
                       ? t('直连', 'Direct')
-                      : truncate(resolveTargetNode(nodes, splitTab.nodeId)?.name ?? t('节点', 'Node'), 10)}
+                      : truncate(resolveNodeByTarget(splitTab.nodeId)?.name ?? t('节点', 'Node'), 10)}
                   </span>
                   <button
                     type="button"
@@ -1030,7 +1164,7 @@ export default function BrowserWorkspace({
 
                           {filteredNewTabNodes.map((node) => {
                             const isSelected = effectiveNodeId === node.id;
-                            const badge = detectNodeCountry(node)?.code ?? node.protocol.slice(0, 3).toUpperCase();
+                            const badge = nodeCountryById.get(node.id)?.code ?? node.protocol.slice(0, 3).toUpperCase();
                             return (
                               <button
                                 key={node.id}
@@ -1281,43 +1415,10 @@ export default function BrowserWorkspace({
                   </label>
 
                   {activeTab ? (
-                    <div className="drawer-live-list">
-                      <div className="drawer-live-row" style={{ fontWeight: 600 }}>
-                        <span>{t('实时流量', 'Live Traffic')}</span>
-                        <span style={{ whiteSpace: 'nowrap' }}>
-                          <span className="speed-up">↑ {formatSpeed(activeOutboundStat?.upSpeedBps)}</span>{' '}
-                          <span className="speed-down">↓ {formatSpeed(activeOutboundStat?.downSpeedBps)}</span>
-                        </span>
-                      </div>
-                      <div className="drawer-live-row">
-                        <span style={{ color: 'var(--text-dim)' }}>
-                          {t('累计', 'Total')} ↑ {formatBytes(activeOutboundStat?.uploadTotal)} · ↓{' '}
-                          {formatBytes(activeOutboundStat?.downloadTotal)}
-                        </span>
-                        <span style={{ color: 'var(--text-dim)' }}>
-                          {t('活跃', 'Active')} {activeOutboundStat?.activeCount ?? 0}
-                        </span>
-                      </div>
-                      {activeOutboundConnections.map((conn) => (
-                        <div key={conn.id} className="drawer-live-row">
-                          <span
-                            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                            title={conn.destination || conn.host}
-                          >
-                            {truncate(conn.host || conn.processName || t('连接', 'Connection'), 24)}
-                          </span>
-                          <span style={{ whiteSpace: 'nowrap' }}>
-                            <span className="speed-up">↑ {formatSpeed(conn.upSpeedBps)}</span>{' '}
-                            <span className="speed-down">↓ {formatSpeed(conn.downSpeedBps)}</span>
-                          </span>
-                        </div>
-                      ))}
-                      {activeOutboundConnections.length === 0 ? (
-                        <div className="drawer-live-row">
-                          <span style={{ color: 'var(--text-dim)' }}>{t('暂无活跃连接', 'No active connections')}</span>
-                        </div>
-                      ) : null}
-                    </div>
+                    <RouteLiveTraffic
+                      activeTabId={activeTab.id}
+                      activeOutboundTag={activeOutboundTag}
+                    />
                   ) : null}
 
                   <div className="drawer-btn-row">
@@ -1359,13 +1460,15 @@ export default function BrowserWorkspace({
                   </button>
                 </div>
 
-                {drawerMode === 'node' ? (
-                  <input
-                    value={drawerSearch}
-                    onChange={(e) => setDrawerSearch(e.target.value)}
-                    placeholder={t('过滤节点名称 / 服务器 / IP…', 'Filter node name / server / IP…')}
-                  />
-                ) : null}
+                <input
+                  value={drawerSearch}
+                  onChange={(e) => setDrawerSearch(e.target.value)}
+                  placeholder={
+                    drawerMode === 'country'
+                      ? t('过滤国家 / 地区代码或节点…', 'Filter country, region code or node…')
+                      : t('过滤节点名称 / 服务器 / IP…', 'Filter node name / server / IP…')
+                  }
+                />
 
                 <label className="drawer-toggle">
                   <input
@@ -1403,7 +1506,7 @@ export default function BrowserWorkspace({
                   </div>
 
                   {drawerMode === 'country'
-                    ? countryGroups.map((group) => {
+                    ? filteredCountryGroups.map((group) => {
                         const targetId = makeCountryTargetId(group.code);
                         const isCur = effectiveNodeId === targetId;
                         const fast = group.fastestNode;
@@ -1482,6 +1585,12 @@ export default function BrowserWorkspace({
                           </div>
                         );
                       })}
+                  {drawerSearch.trim() &&
+                  (drawerMode === 'country' ? filteredCountryGroups.length : filteredDrawerNodes.length) === 0 ? (
+                    <div className="empty-inline">
+                      {t('没有匹配的国家或节点。', 'No matching country or node.')}
+                    </div>
+                  ) : null}
                 </div>
               </div>
             </>
@@ -1629,19 +1738,43 @@ export default function BrowserWorkspace({
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
-                        disabled={!activeTab}
-                        onClick={() => activeTab && void onZoomChange((activeTab.zoomFactor ?? 1) - 0.1)}
+                        disabled={!activeTab || zoomAtMin}
+                        title={t('缩小', 'Zoom out')}
+                        onClick={() => {
+                          if (!activeTab) return;
+                          void onZoomChange(zoomFactor - 0.1).catch((err) =>
+                            ui.notify(errorMessage(err), 'error'),
+                          );
+                        }}
                       >
                         −
                       </button>
-                      <span className="mono" style={{ minWidth: 44, textAlign: 'center' }}>
-                        {Math.round((activeTab?.zoomFactor ?? 1) * 100)}%
-                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm mono"
+                        style={{ minWidth: 50 }}
+                        disabled={!activeTab}
+                        title={t('重置为 100%', 'Reset zoom to 100%')}
+                        onClick={() => {
+                          if (!activeTab) return;
+                          void onZoomChange(1).catch((err) =>
+                            ui.notify(errorMessage(err), 'error'),
+                          );
+                        }}
+                      >
+                        {Math.round(zoomFactor * 100)}%
+                      </button>
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
-                        disabled={!activeTab}
-                        onClick={() => activeTab && void onZoomChange((activeTab.zoomFactor ?? 1) + 0.1)}
+                        disabled={!activeTab || zoomAtMax}
+                        title={t('放大', 'Zoom in')}
+                        onClick={() => {
+                          if (!activeTab) return;
+                          void onZoomChange(zoomFactor + 0.1).catch((err) =>
+                            ui.notify(errorMessage(err), 'error'),
+                          );
+                        }}
                       >
                         +
                       </button>
@@ -2171,18 +2304,24 @@ export default function BrowserWorkspace({
                             >
                               {t('目录', 'Folder')}
                             </button>
-                            <button
-                              type="button"
+                            <ConfirmButton
                               className="icon-btn"
                               title={t('卸载扩展', 'Uninstall extension')}
-                              onClick={async () => {
-                                await api.removeExtension(ext.id);
-                                await onStateRefresh();
-                                ui.notify(t(`已卸载扩展：${ext.name}`, `Extension removed: ${ext.name}`), 'info');
-                              }}
+                              onConfirm={() =>
+                                api
+                                  .removeExtension(ext.id)
+                                  .then(() => onStateRefresh())
+                                  .then(() =>
+                                    ui.notify(
+                                      t(`已卸载扩展：${ext.name}`, `Extension removed: ${ext.name}`),
+                                      'info',
+                                    ),
+                                  )
+                                  .catch((err) => ui.notify(errorMessage(err), 'error'))
+                              }
                             >
                               <TrashIcon size={13} />
-                            </button>
+                            </ConfirmButton>
                           </div>
                         </div>
                       </div>
@@ -2536,13 +2675,24 @@ ELECTRON_RUN_AS_NODE=1 "${mcpInfo.nodePath}" "${mcpInfo.serverScriptPath}"`}</pr
                 </div>
               </div>
               <div className="drawer-body">
+                <input
+                  className="input"
+                  placeholder={t('搜索收藏夹…', 'Search bookmarks…')}
+                  value={bookmarkQuery}
+                  onChange={(e) => setBookmarkQuery(e.target.value)}
+                  style={{ marginBottom: 8 }}
+                />
                 {bookmarks.length === 0 ? (
                   <div className="empty-inline">
                     {t('点击地址栏右侧 ☆ 即可收藏当前网页。', 'Click ☆ on the right side of the address bar to bookmark the current page.')}
                   </div>
+                ) : filteredBookmarks.length === 0 ? (
+                  <div className="empty-inline">
+                    {t('没有匹配的书签。', 'No matching bookmarks.')}
+                  </div>
                 ) : (
                   <div className="drawer-list">
-                    {bookmarks.map((item) => (
+                    {filteredBookmarks.map((item) => (
                       <div key={item.id} className="panel-list-item">
                         <button
                           type="button"
@@ -2580,13 +2730,17 @@ ELECTRON_RUN_AS_NODE=1 "${mcpInfo.nodePath}" "${mcpInfo.serverScriptPath}"`}</pr
                 <h3>{t(`历史记录 (${history.length})`, `History (${history.length})`)}</h3>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   {history.length > 0 ? (
-                    <button
-                      type="button"
+                    <ConfirmButton
                       className="btn btn-ghost btn-sm"
-                      onClick={() => void api.clearHistory().then(onStateRefresh)}
+                      onConfirm={() =>
+                        api
+                          .clearHistory()
+                          .then(onStateRefresh)
+                          .catch((err) => ui.notify(errorMessage(err), 'error'))
+                      }
                     >
                       {t('清空', 'Clear')}
-                    </button>
+                    </ConfirmButton>
                   ) : null}
                   <button
                     type="button"
@@ -2621,12 +2775,15 @@ ELECTRON_RUN_AS_NODE=1 "${mcpInfo.nodePath}" "${mcpInfo.serverScriptPath}"`}</pr
                     <div className="drawer-list">
                       {filteredHistory.map((item) => {
                         const histCode = extractCountryCode(item.nodeId);
-                        const histNode = resolveTargetNode(nodes, item.nodeId);
+                        const histNode = resolveNodeByTarget(item.nodeId);
+                        const histInfo = histCode
+                          ? countryByCode.get(histCode) ?? getCountryInfoByCode(histCode)
+                          : null;
                         const routeBadge =
                           item.nodeId === DIRECT_NODE_ID || !item.nodeId
                             ? t('直连', 'Direct')
-                            : histCode
-                              ? `${histCode} ${countryName(histCode, getCountryInfoByCode(histCode).name)}`
+                            : histInfo
+                              ? `${histInfo.code} ${countryName(histInfo.code, histInfo.name)}`
                               : histNode
                                 ? truncate(histNode.name, 14)
                                 : item.nodeId;
@@ -2734,6 +2891,13 @@ ELECTRON_RUN_AS_NODE=1 "${mcpInfo.nodePath}" "${mcpInfo.serverScriptPath}"`}</pr
                 </div>
               </div>
               <div className="drawer-body">
+                <input
+                  className="input"
+                  placeholder={t('搜索代理资产…', 'Search proxy assets…')}
+                  value={assetQuery}
+                  onChange={(e) => setAssetQuery(e.target.value)}
+                  style={{ marginBottom: 8 }}
+                />
                 <div className="drawer-box" style={{ marginBottom: 10 }}>
                   <div className="profile-card-sub" style={{ marginBottom: 6 }}>
                     {t(
@@ -2907,9 +3071,13 @@ ELECTRON_RUN_AS_NODE=1 "${mcpInfo.nodePath}" "${mcpInfo.serverScriptPath}"`}</pr
                       'No proxy assets yet. Import residential/static proxies so environments and tabs can bind them permanently.',
                     )}
                   </div>
+                ) : filteredAssets.length === 0 ? (
+                  <div className="empty-inline">
+                    {t('没有匹配的代理资产。', 'No matching proxy assets.')}
+                  </div>
                 ) : (
                   <div className="drawer-list">
-                    {proxyAssets.map((asset) => {
+                    {filteredAssets.map((asset) => {
                       const draft = assetDrafts[asset.id] ?? asset;
                       const health = asset.health ?? {};
                       const statusLabel =
@@ -2995,19 +3163,18 @@ ELECTRON_RUN_AS_NODE=1 "${mcpInfo.nodePath}" "${mcpInfo.serverScriptPath}"`}</pr
                             >
                               {asset.status === 'paused' ? t('启用', 'Enable') : t('暂停', 'Pause')}
                             </button>
-                            <button
-                              type="button"
+                            <ConfirmButton
                               className="icon-btn"
                               title={t('删除该资产', 'Delete asset')}
-                              onClick={() =>
-                                void api
+                              onConfirm={() =>
+                                api
                                   .deleteAsset(asset.id)
                                   .then(() => onStateRefresh())
                                   .catch((err) => ui.notify(errorMessage(err), 'error'))
                               }
                             >
                               <TrashIcon size={13} />
-                            </button>
+                            </ConfirmButton>
                           </div>
                           <details>
                             <summary style={{ cursor: 'pointer', fontSize: 11.5, color: 'var(--text-muted)' }}>
@@ -3187,6 +3354,13 @@ ELECTRON_RUN_AS_NODE=1 "${mcpInfo.nodePath}" "${mcpInfo.serverScriptPath}"`}</pr
                 </div>
               </div>
               <div className="drawer-body">
+                <input
+                  className="input"
+                  placeholder={t('搜索环境…', 'Search environments…')}
+                  value={profileQuery}
+                  onChange={(e) => setProfileQuery(e.target.value)}
+                  style={{ marginBottom: 8 }}
+                />
                 {fpReport ? (
                   <div className="drawer-box" style={{ marginBottom: 10 }}>
                     <div className="drawer-head" style={{ padding: 0, border: 0 }}>
@@ -3369,17 +3543,24 @@ ELECTRON_RUN_AS_NODE=1 "${mcpInfo.nodePath}" "${mcpInfo.serverScriptPath}"`}</pr
                       'No environments yet. Create one to give each account its own IP, cookies and fingerprint.'
                     )}
                   </div>
+                ) : filteredProfiles.length === 0 ? (
+                  <div className="empty-inline">
+                    {t('没有匹配的环境。', 'No matching environments.')}
+                  </div>
                 ) : (
                   <div className="drawer-list">
-                    {profiles.map((profile) => {
+                    {filteredProfiles.map((profile) => {
                       const draft = profileDrafts[profile.id] ?? profile;
-                      const resolved = resolveTargetNode(nodes, profile.nodeId);
+                      const resolved = resolveNodeByTarget(profile.nodeId);
                       const groupCode = extractCountryCode(profile.nodeId);
+                      const groupInfo = groupCode
+                        ? countryByCode.get(groupCode) ?? getCountryInfoByCode(groupCode)
+                        : null;
                       const routeLabel =
                         profile.nodeId === DIRECT_NODE_ID
                           ? t('直连', 'Direct')
-                          : groupCode
-                            ? `${groupCode} ${countryName(groupCode, getCountryInfoByCode(groupCode).name)}`
+                          : groupInfo
+                            ? `${groupInfo.code} ${countryName(groupInfo.code, groupInfo.name)}`
                             : resolved
                               ? truncate(resolved.name, 16)
                               : t('节点失效', 'Node missing');
@@ -3405,7 +3586,7 @@ ELECTRON_RUN_AS_NODE=1 "${mcpInfo.nodePath}" "${mcpInfo.serverScriptPath}"`}</pr
                                   `Last used ${formatClock(new Date(profile.lastUsedAt).toISOString())} · ${profile.runCount ?? 0} runs`
                                 )
                               : t('尚未使用', 'Never used')}
-                            {profile.fingerprintProtection ? ' · 指纹伪装' : ''}
+                            {profile.fingerprintProtection ? t(' · 指纹伪装', ' · Fingerprint') : ''}
                           </div>
                           <div className="profile-card-actions">
                             <button
@@ -3459,19 +3640,18 @@ ELECTRON_RUN_AS_NODE=1 "${mcpInfo.nodePath}" "${mcpInfo.serverScriptPath}"`}</pr
                             >
                               {t('导入 Cookie', 'Import cookies')}
                             </button>
-                            <button
-                              type="button"
+                            <ConfirmButton
                               className="icon-btn"
                               title={t('删除环境（不影响已打开的标签页）', 'Delete environment (open tabs keep running)')}
-                              onClick={() =>
-                                void api
+                              onConfirm={() =>
+                                api
                                   .deleteProfile(profile.id)
                                   .then(() => onStateRefresh())
                                   .catch((err) => ui.notify(errorMessage(err), 'error'))
                               }
                             >
                               <TrashIcon size={13} />
-                            </button>
+                            </ConfirmButton>
                           </div>
                           <details>
                             <summary style={{ cursor: 'pointer', fontSize: 11.5, color: 'var(--text-muted)' }}>
@@ -3607,13 +3787,17 @@ ELECTRON_RUN_AS_NODE=1 "${mcpInfo.nodePath}" "${mcpInfo.serverScriptPath}"`}</pr
                 <h3>{t(`下载内容 (${downloads.length})`, `Downloads (${downloads.length})`)}</h3>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   {downloads.length > 0 ? (
-                    <button
-                      type="button"
+                    <ConfirmButton
                       className="btn btn-ghost btn-sm"
-                      onClick={() => void api.clearDownloads().then(onDownloadsRefresh)}
+                      onConfirm={() =>
+                        api
+                          .clearDownloads()
+                          .then(onDownloadsRefresh)
+                          .catch((err) => ui.notify(errorMessage(err), 'error'))
+                      }
                     >
                       {t('清空', 'Clear')}
-                    </button>
+                    </ConfirmButton>
                   ) : null}
                   <button
                     type="button"

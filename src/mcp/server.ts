@@ -24,6 +24,13 @@ export const MCP_SERVER_NAME = 'prismx-mcp';
 export const MCP_SERVER_VERSION = '1.0.0';
 export const DEFAULT_API_URL = 'http://127.0.0.1:19222';
 
+/** Default per-request budget for the agent HTTP API. */
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/** browser_run_skill fans out across targets and routinely outlives a normal request. */
+const DEFAULT_SKILL_RUN_TIMEOUT_MS = 120_000;
+/** Upper bound on concurrently dispatched stdio JSON-RPC requests. */
+const DEFAULT_STDIO_CONCURRENCY = 16;
+
 type JsonObject = Record<string, unknown>;
 
 // ---------------------------------------------------------------------------
@@ -321,18 +328,69 @@ export const MCP_TOOLS: McpToolDefinition[] = [
 interface RequestOptions {
   query?: JsonObject;
   body?: JsonObject;
+  timeoutMs?: number;
 }
 
 type HttpMethod = 'GET' | 'POST' | 'DELETE';
 
-class AgentApiClient {
-  private readonly baseUrl: string;
-  private readonly token?: string;
-  private clientName = 'MCP Agent';
+interface AgentApiClientOptions {
+  source: McpRuntimeConfig['source'];
+  refresh?: () => McpRuntimeConfig;
+}
 
-  constructor(baseUrl: string, token?: string) {
+class AgentApiRequestError extends Error {
+  readonly status?: number;
+  readonly connectionRefused: boolean;
+
+  constructor(message: string, details: { status?: number; connectionRefused?: boolean } = {}) {
+    super(message);
+    this.name = 'AgentApiRequestError';
+    this.status = details.status;
+    this.connectionRefused = details.connectionRefused === true;
+  }
+}
+
+/** Walk `cause`/`AggregateError.errors` chains for a stable transport error code. */
+function collectErrorCodes(error: unknown, depth = 0): string[] {
+  if (depth > 4 || !isObject(error)) return [];
+  const codes: string[] = [];
+  if (typeof error['code'] === 'string') codes.push(error['code']);
+  const nested = error['errors'];
+  if (Array.isArray(nested)) {
+    for (const entry of nested) codes.push(...collectErrorCodes(entry, depth + 1));
+  }
+  const cause = error['cause'];
+  if (cause !== undefined && cause !== error) codes.push(...collectErrorCodes(cause, depth + 1));
+  return codes;
+}
+
+function isConnectionRefused(error: unknown): boolean {
+  if (error instanceof AgentApiRequestError) return error.connectionRefused;
+  if (collectErrorCodes(error).includes('ECONNREFUSED')) return true;
+  return /ECONNREFUSED/i.test(errorMessage(error));
+}
+
+function createRequestSignal(timeoutMs: number): AbortSignal | undefined {
+  if (typeof AbortSignal.timeout !== 'function') return undefined;
+  try {
+    return AbortSignal.timeout(timeoutMs);
+  } catch {
+    return undefined;
+  }
+}
+
+class AgentApiClient {
+  private baseUrl: string;
+  private token?: string;
+  private clientName = 'MCP Agent';
+  private configSource: McpRuntimeConfig['source'];
+  private readonly refresh: (() => McpRuntimeConfig) | undefined;
+
+  constructor(baseUrl: string, token?: string, options: AgentApiClientOptions = { source: 'default' }) {
     this.baseUrl = normalizeApiBaseUrl(baseUrl);
     this.token = token && token.trim().length > 0 ? token.trim() : undefined;
+    this.configSource = options.source;
+    this.refresh = options.refresh;
   }
 
   setClientName(name: string): void {
@@ -340,12 +398,12 @@ class AgentApiClient {
     if (clean) this.clientName = clean.slice(0, 48);
   }
 
-  get(pathname: string, query?: JsonObject): Promise<unknown> {
-    return this.request('GET', pathname, { query });
+  get(pathname: string, query?: JsonObject, timeoutMs?: number): Promise<unknown> {
+    return this.request('GET', pathname, { query, timeoutMs });
   }
 
-  post(pathname: string, body?: JsonObject): Promise<unknown> {
-    return this.request('POST', pathname, { body: body ?? {} });
+  post(pathname: string, body?: JsonObject, timeoutMs?: number): Promise<unknown> {
+    return this.request('POST', pathname, { body: body ?? {}, timeoutMs });
   }
 
   delete(pathname: string): Promise<unknown> {
@@ -364,7 +422,54 @@ class AgentApiClient {
     return url.toString();
   }
 
+  private resolveTimeout(timeoutMs?: number): number {
+    return typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.floor(timeoutMs)
+      : DEFAULT_REQUEST_TIMEOUT_MS;
+  }
+
   private async request(method: HttpMethod, pathname: string, options: RequestOptions = {}): Promise<unknown> {
+    const timeoutMs = this.resolveTimeout(options.timeoutMs);
+    try {
+      return await this.performRequest(method, pathname, options, timeoutMs);
+    } catch (error) {
+      if (!this.shouldRefreshConfig(error)) throw error;
+      // The desktop app may have restarted on a new port (or rotated its
+      // token) since this handler was created. Re-read the endpoint descriptor
+      // once and retry the exact same request.
+      this.refreshRuntimeConfig();
+      return this.performRequest(method, pathname, options, timeoutMs);
+    }
+  }
+
+  private shouldRefreshConfig(error: unknown): boolean {
+    if (this.configSource === 'env' || typeof this.refresh !== 'function') return false;
+    if (error instanceof AgentApiRequestError) {
+      return error.status === 401 || error.connectionRefused;
+    }
+    return isConnectionRefused(error);
+  }
+
+  /** Refresh port/token from disk; on failure keep the current endpoint so the retry surfaces the real error. */
+  private refreshRuntimeConfig(): void {
+    if (!this.refresh) return;
+    try {
+      const next = this.refresh();
+      this.baseUrl = normalizeApiBaseUrl(next.apiUrl);
+      this.token =
+        next.apiToken && next.apiToken.trim().length > 0 ? next.apiToken.trim() : undefined;
+      this.configSource = next.source;
+    } catch {
+      // Keep the previous endpoint; the retry will surface the original error.
+    }
+  }
+
+  private async performRequest(
+    method: HttpMethod,
+    pathname: string,
+    options: RequestOptions,
+    timeoutMs: number,
+  ): Promise<unknown> {
     const fetchImpl = typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined;
     if (!fetchImpl) {
       throw new Error('This Node.js runtime does not provide fetch(); Node.js 18 or newer is required.');
@@ -378,6 +483,8 @@ class AgentApiClient {
     if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
 
     const init: RequestInit = { method, headers };
+    const signal = createRequestSignal(timeoutMs);
+    if (signal) init.signal = signal;
     if (options.body !== undefined) {
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(options.body);
@@ -387,8 +494,12 @@ class AgentApiClient {
     try {
       response = await fetchImpl(this.buildUrl(pathname, options.query), init);
     } catch (error) {
-      throw new Error(
-        `Unable to reach the PrismX agent API at ${this.baseUrl}: ${errorMessage(error)}`,
+      const timedOut = isTimeoutError(error);
+      throw new AgentApiRequestError(
+        timedOut
+          ? `PrismX agent API request to ${this.baseUrl} timed out after ${timeoutMs}ms.`
+          : `Unable to reach the PrismX agent API at ${this.baseUrl}: ${errorMessage(error)}`,
+        { connectionRefused: isConnectionRefused(error) },
       );
     }
 
@@ -397,11 +508,21 @@ class AgentApiClient {
 
     if (response.ok === false) {
       const status = response.status ? `${response.status}${response.statusText ? ` ${response.statusText}` : ''}` : 'error';
-      throw new Error(`PrismX API request failed (${status}): ${describeApiError(payload)}`);
+      throw new AgentApiRequestError(
+        `PrismX API request failed (${status}): ${describeApiError(payload)}`,
+        { status: response.status },
+      );
     }
 
     return payload;
   }
+}
+
+function isTimeoutError(error: unknown, depth = 0): boolean {
+  if (depth > 4 || !isObject(error)) return false;
+  if (error['name'] === 'TimeoutError' || error['code'] === 'ABORT_ERR') return true;
+  const cause = error['cause'];
+  return cause !== undefined && cause !== error ? isTimeoutError(cause, depth + 1) : false;
 }
 
 async function readResponseText(response: Response): Promise<string> {
@@ -707,7 +828,7 @@ async function callTool(name: string, args: JsonObject, api: AgentApiClient): Pr
       return {
         content: [
           { type: 'text', text: markdown },
-          { type: 'text', text: JSON.stringify(snapshotSummary(snapshot), null, 2) },
+          { type: 'text', text: JSON.stringify(snapshotSummary(snapshot)) },
         ],
       };
     }
@@ -801,14 +922,20 @@ async function callTool(name: string, args: JsonObject, api: AgentApiClient): Pr
 
     case 'browser_wait': {
       const tabId = defaultTabId(args);
+      const waitTimeoutMs = optionalNumber(args, 'timeoutMs');
       const body = compact({
         selector: optionalString(args, 'selector'),
         text: optionalString(args, 'text'),
         urlIncludes: optionalString(args, 'urlIncludes'),
         load: optionalBoolean(args, 'load'),
-        timeoutMs: optionalNumber(args, 'timeoutMs'),
+        timeoutMs: waitTimeoutMs,
       });
-      return textResult(await api.post(tabPath(tabId, '/wait'), body));
+      // The HTTP call must outlive the page-side wait (API default 15s).
+      const requestTimeoutMs = Math.max(
+        DEFAULT_REQUEST_TIMEOUT_MS,
+        Math.max(0, waitTimeoutMs ?? 15_000) + 15_000,
+      );
+      return textResult(await api.post(tabPath(tabId, '/wait'), body, requestTimeoutMs));
     }
 
     case 'browser_eval': {
@@ -840,8 +967,20 @@ async function callTool(name: string, args: JsonObject, api: AgentApiClient): Pr
       const skillId = requiredString(args, 'skillId');
       const targets = optionalStringArray(args, 'targets');
       const vars = isObject(args['vars']) ? args['vars'] : undefined;
+      const requestedTimeoutMs =
+        optionalNumber(args, 'timeoutMs') ?? (vars ? optionalNumber(vars, 'timeoutMs') : undefined);
+      // A skill fans out across proxy targets, so give it a much larger budget
+      // than an ordinary request and honour an explicit timeout when supplied.
+      const requestTimeoutMs =
+        requestedTimeoutMs !== undefined
+          ? Math.max(DEFAULT_REQUEST_TIMEOUT_MS, Math.max(0, requestedTimeoutMs) + 15_000)
+          : DEFAULT_SKILL_RUN_TIMEOUT_MS;
       return textResult(
-        await api.post(`/api/v1/skills/${encodeURIComponent(skillId)}/run`, compact({ targets, vars })),
+        await api.post(
+          `/api/v1/skills/${encodeURIComponent(skillId)}/run`,
+          compact({ targets, vars }),
+          requestTimeoutMs,
+        ),
       );
     }
 
@@ -866,6 +1005,13 @@ function jsonRpcError(id: unknown, code: number, message: string, data?: unknown
   return { jsonrpc: '2.0', id: id ?? null, error };
 }
 
+export interface McpHandlerOptions {
+  /** Where the initial endpoint came from; 'env' endpoints must not be re-read from disk. */
+  configSource?: McpRuntimeConfig['source'];
+  /** Re-read the runtime endpoint config, used to self-heal stale ports/tokens. */
+  refreshConfig?: () => McpRuntimeConfig;
+}
+
 /**
  * Create a JSON-RPC request handler bound to an agent API endpoint.
  *
@@ -873,8 +1019,15 @@ function jsonRpcError(id: unknown, code: number, message: string, data?: unknown
  * resolves to a complete JSON-RPC 2.0 response object, or `null` when the
  * message is a notification that must not receive a response.
  */
-export function createMcpHandler(apiBaseUrl: string, apiToken?: string): McpHandler {
-  const api = new AgentApiClient(apiBaseUrl, apiToken);
+export function createMcpHandler(
+  apiBaseUrl: string,
+  apiToken?: string,
+  options: McpHandlerOptions = {},
+): McpHandler {
+  const api = new AgentApiClient(apiBaseUrl, apiToken, {
+    source: options.configSource ?? 'default',
+    refresh: options.refreshConfig ?? (() => resolveRuntimeConfig()),
+  });
 
   return async (msg: Record<string, unknown>): Promise<Record<string, unknown> | null> => {
     if (!isObject(msg)) {
@@ -960,19 +1113,33 @@ function normalizeApiBaseUrl(raw: string): string {
 }
 
 function defaultEndpointFileCandidates(): string[] {
-  const appData =
-    process.env['APPDATA'] ??
-    (process.platform === 'win32' ? path.join(os.homedir(), 'AppData', 'Roaming') : undefined);
-  if (appData) {
-    return [
-      path.join(appData, 'prismx', 'agent-endpoint.json'),
-      path.join(appData, 'multiroute-browser', 'agent-endpoint.json'),
-    ];
+  const home = os.homedir();
+  const candidates: string[] = [];
+
+  const addRoot = (root: string | undefined): void => {
+    if (!root || root.trim().length === 0) return;
+    for (const app of ['prismx', 'PrismX', 'multiroute-browser']) {
+      candidates.push(path.join(root, app, 'agent-endpoint.json'));
+    }
+  };
+
+  const xdgConfigRoot = firstString(process.env['XDG_CONFIG_HOME']) ?? path.join(home, '.config');
+
+  if (process.platform === 'darwin') {
+    // macOS Electron userData lives under ~/Library/Application Support; the
+    // desktop app's product name has been capitalised in some builds, so try
+    // both spellings. XDG users are honoured as well.
+    addRoot(path.join(home, 'Library', 'Application Support'));
+    addRoot(xdgConfigRoot);
+  } else if (process.platform === 'win32') {
+    const appData = firstString(process.env['APPDATA']) ?? path.join(home, 'AppData', 'Roaming');
+    addRoot(appData);
+    if (process.env['XDG_CONFIG_HOME']) addRoot(process.env['XDG_CONFIG_HOME']);
+  } else {
+    addRoot(xdgConfigRoot);
   }
-  return [
-    path.join(os.homedir(), '.config', 'prismx', 'agent-endpoint.json'),
-    path.join(os.homedir(), '.config', 'multiroute-browser', 'agent-endpoint.json'),
-  ];
+
+  return [...new Set(candidates)];
 }
 
 interface EndpointFileConfig {
@@ -1048,11 +1215,6 @@ function isMainModule(): boolean {
   );
 }
 
-function writeResponse(response: Record<string, unknown> | null): void {
-  if (!response) return;
-  process.stdout.write(`${JSON.stringify(response)}\n`);
-}
-
 function parseLine(line: string): unknown {
   try {
     return JSON.parse(line);
@@ -1061,13 +1223,163 @@ function parseLine(line: string): unknown {
   }
 }
 
+/** A closed stdout consumer (the MCP client exited) is not an error. */
+function isClosedPipeError(error: unknown): boolean {
+  const code = isObject(error) ? error['code'] : undefined;
+  if (code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED') return true;
+  return /EPIPE/i.test(errorMessage(error));
+}
+
+/**
+ * Serialises stdout writes so responses produced concurrently never interleave,
+ * and treats a closed consumer pipe as a normal shutdown instead of a crash.
+ */
+class StdoutLineWriter {
+  private tail: Promise<void> = Promise.resolve();
+  private closed = false;
+
+  markClosed(): void {
+    this.closed = true;
+  }
+
+  write(line: string): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    this.tail = this.tail.then(() => this.writeLine(line));
+    return this.tail;
+  }
+
+  flush(): Promise<void> {
+    return this.tail;
+  }
+
+  private writeLine(line: string): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const writable = process.stdout;
+      try {
+        // `false` means the stream buffer is full; wait for `drain` before the
+        // next queued line so a huge response cannot balloon memory.
+        const flushed = writable.write(line);
+        if (flushed !== false) {
+          resolve();
+          return;
+        }
+        const onDrain = (): void => {
+          cleanup();
+          resolve();
+        };
+        const onError = (error: unknown): void => {
+          cleanup();
+          this.handleError(error);
+          resolve();
+        };
+        const cleanup = (): void => {
+          writable.removeListener('drain', onDrain);
+          writable.removeListener('error', onError);
+        };
+        writable.once('drain', onDrain);
+        writable.once('error', onError);
+      } catch (error) {
+        this.handleError(error);
+        resolve();
+      }
+    });
+  }
+
+  private handleError(error: unknown): void {
+    if (isClosedPipeError(error)) {
+      this.closed = true;
+      return;
+    }
+    process.stderr.write(`prismx-mcp: failed to write to stdout: ${errorMessage(error)}\n`);
+  }
+}
+
 /**
  * Read newline-delimited JSON-RPC requests from stdin and write one JSON line
- * per response to stdout. Diagnostics only ever go to stderr.
+ * per response to stdout. Requests are dispatched concurrently (bounded by
+ * DEFAULT_STDIO_CONCURRENCY) and responses are serialised through a write
+ * queue, so one slow tool call no longer blocks every request behind it.
+ * Diagnostics only ever go to stderr.
  */
 export async function runStdioServer(config: McpRuntimeConfig = resolveRuntimeConfig()): Promise<void> {
-  const handler = createMcpHandler(config.apiUrl, config.apiToken);
+  const writer = new StdoutLineWriter();
+  const handler = createMcpHandler(config.apiUrl, config.apiToken, {
+    configSource: config.source,
+    refreshConfig: () => resolveRuntimeConfig(),
+  });
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+  const handleStdoutError = (error: unknown): void => {
+    if (isClosedPipeError(error)) {
+      // The MCP client went away; stop reading requests instead of spinning.
+      writer.markClosed();
+      rl.close();
+      return;
+    }
+    process.stderr.write(`prismx-mcp: stdout error: ${errorMessage(error)}\n`);
+  };
+  process.stdout.on('error', handleStdoutError);
+
+  let slotsInUse = 0;
+  const slotWaiters: Array<() => void> = [];
+  let activeRequests = 0;
+  const idleWaiters: Array<() => void> = [];
+
+  const acquireSlot = (): Promise<void> => {
+    if (slotsInUse < DEFAULT_STDIO_CONCURRENCY) {
+      slotsInUse += 1;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      slotWaiters.push(() => {
+        slotsInUse += 1;
+        resolve();
+      });
+    });
+  };
+
+  const releaseSlot = (): void => {
+    slotsInUse = Math.max(0, slotsInUse - 1);
+    const next = slotWaiters.shift();
+    if (next) next();
+  };
+
+  const notifyIdle = (): void => {
+    if (activeRequests > 0) return;
+    const waiters = idleWaiters.splice(0, idleWaiters.length);
+    for (const resolve of waiters) resolve();
+  };
+
+  const waitForIdle = (): Promise<void> => {
+    if (activeRequests === 0) return Promise.resolve();
+    return new Promise<void>((resolve) => idleWaiters.push(resolve));
+  };
+
+  const dispatch = (msg: JsonObject): void => {
+    const id = Object.prototype.hasOwnProperty.call(msg, 'id') ? msg['id'] : null;
+    activeRequests += 1;
+    const task = (async (): Promise<void> => {
+      try {
+        let response: Record<string, unknown> | null;
+        try {
+          response = await handler(msg);
+        } catch (error) {
+          response = jsonRpcError(id, -32603, `Internal error: ${errorMessage(error)}`);
+        }
+        if (response) await writer.write(`${JSON.stringify(response)}\n`);
+      } finally {
+        releaseSlot();
+        activeRequests -= 1;
+        notifyIdle();
+      }
+    })();
+    void task.catch((error: unknown) => {
+      if (!isClosedPipeError(error)) {
+        process.stderr.write(`prismx-mcp: request failed: ${errorMessage(error)}\n`);
+      }
+    });
+  };
 
   try {
     for await (const line of rl) {
@@ -1076,24 +1388,20 @@ export async function runStdioServer(config: McpRuntimeConfig = resolveRuntimeCo
 
       const parsed = parseLine(trimmed);
       if (!isObject(parsed)) {
-        writeResponse(jsonRpcError(null, -32700, 'Parse error'));
+        await writer.write(`${JSON.stringify(jsonRpcError(null, -32700, 'Parse error'))}\n`);
         continue;
       }
 
-      let response: Record<string, unknown> | null;
-      try {
-        response = await handler(parsed);
-      } catch (error) {
-        response = jsonRpcError(
-          Object.prototype.hasOwnProperty.call(parsed, 'id') ? parsed['id'] : null,
-          -32603,
-          `Internal error: ${errorMessage(error)}`,
-        );
-      }
-      writeResponse(response);
+      // Acquire before reading the next line so at most N requests are in
+      // flight, while readline keeps buffering stdin in the meantime.
+      await acquireSlot();
+      dispatch(parsed);
     }
   } finally {
+    await waitForIdle();
+    await writer.flush();
     rl.close();
+    process.stdout.removeListener('error', handleStdoutError);
   }
 }
 

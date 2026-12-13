@@ -1,12 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { FormEvent } from 'react';
 
 import {
-  detectNodeCountry,
   extractCountryCode,
   groupNodesByCountry,
   makeCountryTargetId,
-  resolveTargetNode,
 } from '../../shared/countryGroups';
 import type { CountryGroup } from '../../shared/countryGroups';
 import type {
@@ -30,12 +28,13 @@ import {
   formatSpeed,
   latencyTone,
   matchTypeLabel,
-  outboundLabel,
   truncate,
 } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import {
   AlertIcon,
+  CheckIcon,
+  ChevronDownIcon,
   CodeIcon,
   CopyIcon,
   FolderIcon,
@@ -50,6 +49,7 @@ import {
   ZapIcon,
 } from '../lib/Icons';
 import { useUi } from '../lib/ui';
+import { ConfirmButton } from './ConfirmButton';
 import { Modal } from './Modal';
 
 export interface AppRoutingViewProps {
@@ -61,6 +61,403 @@ type AppFilterTab = 'common' | 'running' | 'routed' | 'all';
 
 const UNSET_VALUE = '__unset__';
 
+/** The connections table is intentionally capped; the rest is summarized below it. */
+const CONNECTION_LIST_LIMIT = 40;
+
+/**
+ * Live traffic is published through a tiny external store instead of React state
+ * on `AppRoutingView`, so the 1.5s poll only re-renders the memoized panel and the
+ * per-rule traffic lines — never the app list, table rows or header.
+ */
+let liveTrafficSnapshot: TrafficSnapshot | null = null;
+const liveTrafficListeners = new Set<() => void>();
+
+function publishTraffic(next: TrafficSnapshot): void {
+  liveTrafficSnapshot = next;
+  for (const listener of liveTrafficListeners) listener();
+}
+
+function subscribeTraffic(listener: () => void): () => void {
+  liveTrafficListeners.add(listener);
+  return () => {
+    liveTrafficListeners.delete(listener);
+  };
+}
+
+function getTrafficSnapshot(): TrafficSnapshot | null {
+  return liveTrafficSnapshot;
+}
+
+function useLiveTrafficSnapshot(): TrafficSnapshot | null {
+  return useSyncExternalStore(subscribeTraffic, getTrafficSnapshot, getTrafficSnapshot);
+}
+
+type Translate = (zh: string, en: string) => string;
+type CountryName = (code: string, fallbackZh: string) => string;
+
+function describeOutbound(
+  outbound: string,
+  nodeById: Map<string, ProxyNode>,
+  countryGroupsByCode: Map<string, CountryGroup>,
+  t: Translate,
+  countryName: CountryName,
+  fallback?: string,
+): string {
+  if (outbound === 'direct') return t('直连', 'Direct');
+  if (outbound === 'block' || outbound === 'reject') return t('拦截', 'Block');
+  const countryCode = extractCountryCode(outbound);
+  if (countryCode) {
+    const group = countryGroupsByCode.get(countryCode);
+    return group ? `${group.flag} ${countryName(group.code, group.name)}` : countryCode;
+  }
+  const nodeId = outbound.replace(/^out-/, '');
+  return nodeById.get(nodeId)?.name ?? fallback ?? outbound;
+}
+
+interface LiveTrafficPanelProps {
+  tunRunning: boolean;
+  browserCoreRunning: boolean;
+  nodeById: Map<string, ProxyNode>;
+  countryGroupsByCode: Map<string, CountryGroup>;
+}
+
+/** Isolated 1.5s traffic poller: only this memoized subtree re-renders on each tick. */
+const LiveTrafficPanel = memo(function LiveTrafficPanel({
+  tunRunning,
+  browserCoreRunning,
+  nodeById,
+  countryGroupsByCode,
+}: LiveTrafficPanelProps) {
+  const ui = useUi();
+  const { t, lang, countryName } = useI18n();
+  const traffic = useLiveTrafficSnapshot();
+  const [paused, setPaused] = useState(false);
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'tun' | 'browser'>('all');
+  const [query, setQuery] = useState('');
+
+  const refreshNow = useCallback(async () => {
+    try {
+      publishTraffic(await api.getTrafficSnapshot());
+    } catch {
+      // Polling failures are transient (core restarting); keep the last snapshot.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (paused || (!tunRunning && !browserCoreRunning)) return;
+    void refreshNow();
+    const timer = window.setInterval(() => {
+      void refreshNow();
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [paused, tunRunning, browserCoreRunning, refreshNow]);
+
+  const filteredConnections = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return (traffic?.connections ?? []).filter((conn) => {
+      if (sourceFilter !== 'all' && conn.source !== sourceFilter) return false;
+      if (!q) return true;
+      return (
+        conn.processName.toLowerCase().includes(q) ||
+        conn.processPath.toLowerCase().includes(q) ||
+        conn.host.toLowerCase().includes(q) ||
+        conn.destination.toLowerCase().includes(q) ||
+        conn.outbound.toLowerCase().includes(q) ||
+        conn.outboundLabel.toLowerCase().includes(q)
+      );
+    });
+  }, [traffic, sourceFilter, query]);
+
+  const handleCloseAllConnections = async (source: 'tun' | 'browser') => {
+    try {
+      await api.closeTrafficConnection(source);
+      await refreshNow();
+      ui.notify(
+        source === 'tun'
+          ? t('已断开全部 TUN 连接', 'Closed all TUN connections')
+          : t('已断开全部浏览器连接', 'Closed all browser connections'),
+        'success',
+      );
+    } catch (err) {
+      ui.notify(t(`断开连接失败：${errorMessage(err)}`, `Failed to close connections: ${errorMessage(err)}`), 'error');
+    }
+  };
+
+  const handleCloseConnection = async (source: 'tun' | 'browser', id: string) => {
+    try {
+      await api.closeTrafficConnection(source, id);
+      await refreshNow();
+    } catch (err) {
+      ui.notify(t(`断开连接失败：${errorMessage(err)}`, `Failed to close connection: ${errorMessage(err)}`), 'error');
+    }
+  };
+
+  const visibleConnections = filteredConnections.slice(0, CONNECTION_LIST_LIMIT);
+
+  return (
+    <section className="card">
+      <div className="card-head" style={{ flexWrap: 'wrap' }}>
+        <div>
+          <h2>{t('实时流量与活跃连接（Clash API）', 'Live Traffic & Active Connections (Clash API)')}</h2>
+          <p className="card-sub">
+            {traffic
+              ? t(
+                  `每 1.5 秒自动刷新 · 最近更新 ${formatRelative(traffic.updatedAt, lang)}`,
+                  `Auto-refreshes every 1.5s · last update ${formatRelative(traffic.updatedAt, lang)}`,
+                )
+              : tunRunning || browserCoreRunning
+                ? t('正在读取内核流量数据…', 'Reading core traffic data…')
+                : t('TUN 或浏览器内核未运行，开启后自动开始监控。', 'TUN and browser cores are stopped. Monitoring starts automatically once one is running.')}
+          </p>
+        </div>
+        <div className="header-actions">
+          <button type="button" className="btn btn-sm" onClick={() => setPaused((prev) => !prev)}>
+            {paused ? t('恢复监控', 'Resume') : t('暂停监控', 'Pause')}
+          </button>
+          <button type="button" className="btn btn-sm" onClick={() => void refreshNow()}>
+            <ReloadIcon size={13} /> {t('立即刷新', 'Refresh Now')}
+          </button>
+          {tunRunning ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-danger-ghost"
+              onClick={() => void handleCloseAllConnections('tun')}
+            >
+              <StopIcon size={13} /> {t('断开全部 TUN 连接', 'Close All TUN Connections')}
+            </button>
+          ) : null}
+          {browserCoreRunning ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-danger-ghost"
+              onClick={() => void handleCloseAllConnections('browser')}
+            >
+              <StopIcon size={13} /> {t('断开浏览器连接', 'Close Browser Connections')}
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="traffic-summary-grid">
+        <div className="traffic-summary-card">
+          <div className="traffic-summary-head">
+            <span>{t('TUN 软件内核', 'TUN App Core')}</span>
+            <span className={`chip chip-tiny ${tunRunning ? 'chip-ok' : ''}`}>
+              {tunRunning ? t('运行中', 'Running') : t('未运行', 'Stopped')}
+            </span>
+          </div>
+          <div className="traffic-speed-row">
+            <span className="speed-up">↑ {formatSpeed(traffic?.tun.upSpeedBps)}</span>
+            <span className="speed-down">↓ {formatSpeed(traffic?.tun.downSpeedBps)}</span>
+            <span style={{ color: 'var(--text-dim)' }}>
+              {t('活跃', 'Active')} {traffic?.tun.activeCount ?? 0}
+            </span>
+          </div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
+            {t('累计', 'Total')} ↑ {formatBytes(traffic?.tun.uploadTotal)} · ↓ {formatBytes(traffic?.tun.downloadTotal)}
+          </div>
+        </div>
+
+        <div className="traffic-summary-card">
+          <div className="traffic-summary-head">
+            <span>{t('浏览器多路内核', 'Browser Multi-Route Core')}</span>
+            <span className={`chip chip-tiny ${browserCoreRunning ? 'chip-ok' : ''}`}>
+              {browserCoreRunning ? t('运行中', 'Running') : t('未运行', 'Stopped')}
+            </span>
+          </div>
+          <div className="traffic-speed-row">
+            <span className="speed-up">↑ {formatSpeed(traffic?.browser.upSpeedBps)}</span>
+            <span className="speed-down">↓ {formatSpeed(traffic?.browser.downSpeedBps)}</span>
+            <span style={{ color: 'var(--text-dim)' }}>
+              {t('活跃', 'Active')} {traffic?.browser.activeCount ?? 0}
+            </span>
+          </div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
+            {t('累计', 'Total')} ↑ {formatBytes(traffic?.browser.uploadTotal)} · ↓ {formatBytes(traffic?.browser.downloadTotal)}
+          </div>
+        </div>
+      </div>
+
+      <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 12 }}>
+        <div className="seg-tabs">
+          {([
+            { id: 'all', label: t('全部', 'All') },
+            { id: 'tun', label: t('TUN 软件', 'TUN Apps') },
+            { id: 'browser', label: t('浏览器', 'Browser') },
+          ] as Array<{ id: 'all' | 'tun' | 'browser'; label: string }>).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              className={`seg-tab${sourceFilter === tab.id ? ' is-active' : ''}`}
+              style={{ height: 26, fontSize: 12 }}
+              onClick={() => setSourceFilter(tab.id)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <div style={{ position: 'relative', flex: 1, minWidth: 220 }}>
+          <input
+            className="input"
+            style={{ width: '100%', paddingLeft: 30, height: 30 }}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={t('过滤进程名、域名或出站…', 'Filter by process, host or outbound…')}
+          />
+          <span style={{ position: 'absolute', left: 9, top: 7, color: 'var(--text-dim)' }}>
+            <SearchIcon size={14} />
+          </span>
+        </div>
+      </div>
+
+      {visibleConnections.length > 0 ? (
+        <>
+          <div className="table-scroll connections-scroll">
+            <table className="data-table connections-table">
+              <thead>
+                <tr>
+                  <th style={{ width: 64 }}>{t('来源', 'Source')}</th>
+                  <th>{t('进程', 'Process')}</th>
+                  <th>{t('目标地址', 'Destination')}</th>
+                  <th>{t('实际命中出站', 'Actual Outbound')}</th>
+                  <th>{t('命中规则', 'Matched Rule')}</th>
+                  <th>{t('实时速率', 'Live Speed')}</th>
+                  <th>{t('累计', 'Total')}</th>
+                  <th style={{ textAlign: 'right' }}>{t('操作', 'Actions')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleConnections.map((conn) => (
+                  <tr key={`${conn.source}-${conn.id}`}>
+                    <td>
+                      <span className={`chip chip-tiny ${conn.source === 'tun' ? 'chip-accent' : ''}`}>
+                        {conn.source === 'tun' ? 'TUN' : t('浏览器', 'Browser')}
+                      </span>
+                    </td>
+                    <td style={{ maxWidth: 180 }}>
+                      <span
+                        className="mono"
+                        style={{ fontSize: 11.5 }}
+                        title={conn.processPath || conn.processName}
+                      >
+                        {conn.processName ? truncate(conn.processName, 26) : '—'}
+                      </span>
+                    </td>
+                    <td style={{ maxWidth: 240 }}>
+                      <span title={conn.destination || conn.host}>{truncate(conn.host || '—', 38)}</span>
+                    </td>
+                    <td>
+                      <span
+                        className={`outbound-pill ${
+                          conn.outbound === 'direct'
+                            ? ''
+                            : conn.outbound === 'block' || conn.outbound === 'reject'
+                              ? 'is-block'
+                              : 'is-proxy'
+                        }`}
+                      >
+                        {describeOutbound(
+                          conn.outbound,
+                          nodeById,
+                          countryGroupsByCode,
+                          t,
+                          countryName,
+                          conn.outboundLabel,
+                        )}
+                      </span>
+                    </td>
+                    <td style={{ maxWidth: 160, color: 'var(--text-soft)' }}>
+                      {conn.rule ? truncate(conn.rule, 22) : '—'}
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <span className="speed-up">↑ {formatSpeed(conn.upSpeedBps)}</span>{' '}
+                      <span className="speed-down">↓ {formatSpeed(conn.downSpeedBps)}</span>
+                    </td>
+                    <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                      {formatBytes(conn.upload + conn.download)}
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-danger-ghost"
+                        onClick={() => void handleCloseConnection(conn.source, conn.id)}
+                      >
+                        {t('断开', 'Close')}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {filteredConnections.length > CONNECTION_LIST_LIMIT ? (
+            <div style={{ marginTop: 6, fontSize: 11.5, color: 'var(--text-dim)' }}>
+              {t(
+                `显示前 ${CONNECTION_LIST_LIMIT} / 共 ${filteredConnections.length} 条`,
+                `Showing first ${CONNECTION_LIST_LIMIT} of ${filteredConnections.length}`,
+              )}
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <div className="empty-state">
+          {tunRunning || browserCoreRunning
+            ? t('当前没有匹配的活跃连接。', 'No matching active connections right now.')
+            : t('开启 TUN 或浏览器内核后，这里会显示实时连接与流量。', 'Start TUN or the browser core to see live connections and traffic here.')}
+        </div>
+      )}
+    </section>
+  );
+});
+
+interface RuleTrafficLineProps {
+  ruleId: string;
+  targetNodeId: string;
+  nodeById: Map<string, ProxyNode>;
+  countryGroupsByCode: Map<string, CountryGroup>;
+}
+
+/** Per-rule live counters, subscribed directly to the traffic store. */
+const RuleTrafficLine = memo(function RuleTrafficLine({
+  ruleId,
+  targetNodeId,
+  nodeById,
+  countryGroupsByCode,
+}: RuleTrafficLineProps) {
+  const { t, countryName } = useI18n();
+  const traffic = useLiveTrafficSnapshot();
+  const ruleTraffic = traffic?.byRuleId[ruleId];
+  if (
+    !ruleTraffic ||
+    (ruleTraffic.activeCount <= 0 &&
+      ruleTraffic.uploadTotal <= 0 &&
+      ruleTraffic.downloadTotal <= 0)
+  ) {
+    return null;
+  }
+  return (
+    <div className="rule-traffic-line">
+      <span className="speed-up">↑ {formatSpeed(ruleTraffic.upSpeedBps)}</span>
+      <span className="speed-down">↓ {formatSpeed(ruleTraffic.downSpeedBps)}</span>
+      <span style={{ color: 'var(--text-dim)' }}>
+        {t('活跃', 'Active')} {ruleTraffic.activeCount}
+      </span>
+      {ruleTraffic.actualOutbounds.map((out) => (
+        <span key={out} className="chip chip-tiny">
+          {describeOutbound(out, nodeById, countryGroupsByCode, t, countryName)}
+        </span>
+      ))}
+      {targetNodeId !== DIRECT_NODE_ID &&
+      targetNodeId !== BLOCK_NODE_ID &&
+      ruleTraffic.actualOutbounds.includes('direct') ? (
+        <span className="chip chip-tiny chip-warn">{t('发现直连流量', 'Direct traffic detected')}</span>
+      ) : null}
+    </div>
+  );
+});
+
+
 export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewProps) {
   const ui = useUi();
   const { t, lang, countryName } = useI18n();
@@ -70,6 +467,16 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
 
   const [tunBusy, setTunBusy] = useState(false);
   const countryGroups = useMemo(() => groupNodesByCountry(nodes), [nodes]);
+
+  // Pre-index nodes and country groups once so rendering a row never re-runs the
+  // country regex sweep or does a linear lookup over every node.
+  const { nodeById, countryGroupsByCode } = useMemo(() => {
+    const byId = new Map<string, ProxyNode>();
+    for (const node of nodes) byId.set(node.id, node);
+    const byCode = new Map<string, CountryGroup>();
+    for (const group of countryGroups) byCode.set(group.code, group);
+    return { nodeById: byId, countryGroupsByCode: byCode };
+  }, [nodes, countryGroups]);
 
   // Auto-scanned installed & running Windows apps
   const [apps, setApps] = useState<InstalledAppInfo[]>([]);
@@ -86,6 +493,12 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
   const [manualMatch, setManualMatch] = useState<'process_name' | 'process_path'>('process_name');
   const [manualTarget, setManualTarget] = useState<string>(nodes[0]?.id ?? DIRECT_NODE_ID);
 
+  // One shared searchable outbound picker for both the app list and the rules table.
+  const [pickerTarget, setPickerTarget] = useState<
+    { kind: 'app'; app: InstalledAppInfo } | { kind: 'rule'; rule: AppRouteRule } | null
+  >(null);
+  const [pickerQuery, setPickerQuery] = useState('');
+
   // TUN config preview
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewJson, setPreviewJson] = useState('');
@@ -100,27 +513,12 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
   const [testProgress, setTestProgress] = useState<BatchTestProgress | null>(null);
   const [testingRuleId, setTestingRuleId] = useState<string | null>(null);
 
-  // Live traffic monitor (Clash API)
-  const [traffic, setTraffic] = useState<TrafficSnapshot | null>(null);
-  const [trafficPaused, setTrafficPaused] = useState(false);
-  const [trafficSourceFilter, setTrafficSourceFilter] = useState<'all' | 'tun' | 'browser'>('all');
-  const [trafficQuery, setTrafficQuery] = useState('');
-
   const refreshSystemProxy = useCallback(async () => {
     try {
       const next = await api.getSystemProxyStatus();
       setSysProxy(next);
     } catch {
       // ignore on unsupported platforms
-    }
-  }, []);
-
-  const refreshTrafficNow = useCallback(async () => {
-    try {
-      const snapshot = await api.getTrafficSnapshot();
-      setTraffic(snapshot);
-    } catch {
-      // Polling failures are transient (core restarting); keep the last snapshot.
     }
   }, []);
 
@@ -146,31 +544,39 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     });
   }, [loadScannedApps, refreshSystemProxy]);
 
-  // Poll system proxy status while TUN is running so conflicts (e.g. third-party VPNs) surface immediately.
+  // Poll system proxy status while TUN is running so conflicts (e.g. third-party VPNs) surface.
+  // 30s is frequent enough for a conflict warning and avoids hammering the OS proxy query.
   useEffect(() => {
     if (!coreStatus.tunRunning) return;
+    const timer = window.setInterval(() => {
+      void refreshSystemProxy();
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [coreStatus.tunRunning, refreshSystemProxy]);
+
+  // Refresh immediately when the window regains focus, regardless of TUN state.
+  useEffect(() => {
     const onFocus = () => {
       void refreshSystemProxy();
     };
     window.addEventListener('focus', onFocus);
-    const timer = window.setInterval(() => {
-      void refreshSystemProxy();
-    }, 5000);
-    return () => {
-      window.removeEventListener('focus', onFocus);
-      window.clearInterval(timer);
-    };
-  }, [coreStatus.tunRunning, refreshSystemProxy]);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [refreshSystemProxy]);
 
-  // Poll the Clash API every 1.5s while at least one core is running.
-  useEffect(() => {
-    if (trafficPaused || (!coreStatus.tunRunning && !coreStatus.browserCoreRunning)) return;
-    void refreshTrafficNow();
-    const timer = window.setInterval(() => {
-      void refreshTrafficNow();
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [trafficPaused, coreStatus.tunRunning, coreStatus.browserCoreRunning, refreshTrafficNow]);
+  /** Pre-index rules by path and by process name; first match wins, matching the old `find` order. */
+  const { pathRules, nameRules } = useMemo(() => {
+    const byPath = new Map<string, AppRouteRule>();
+    const byName = new Map<string, AppRouteRule>();
+    for (const rule of appRules) {
+      const key = rule.matchValue.trim().toLowerCase();
+      if (rule.matchType === 'process_path') {
+        if (!byPath.has(key)) byPath.set(key, rule);
+      } else if (!byName.has(key)) {
+        byName.set(key, rule);
+      }
+    }
+    return { pathRules: byPath, nameRules: byName };
+  }, [appRules]);
 
   /**
    * A scanned app can be covered by either a precise rule (this exact executable
@@ -181,17 +587,22 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
    */
   const findRuleForApp = useCallback(
     (appItem: InstalledAppInfo): AppRouteRule | undefined => {
-      const lowerPath = appItem.path.toLowerCase();
-      const lowerName = appItem.name.toLowerCase();
-      const byPath = appRules.find(
-        (r) => r.matchType === 'process_path' && r.matchValue.trim().toLowerCase() === lowerPath,
-      );
-      if (byPath) return byPath;
-      return appRules.find(
-        (r) => r.matchType === 'process_name' && r.matchValue.trim().toLowerCase() === lowerName,
-      );
+      const exact = pathRules.get(appItem.path.trim().toLowerCase());
+      if (exact) return exact;
+      return nameRules.get(appItem.name.trim().toLowerCase());
     },
-    [appRules],
+    [pathRules, nameRules],
+  );
+
+  /** Resolve a rule's target id without scanning every node for country codes. */
+  const resolveRuleTarget = useCallback(
+    (targetId: string): ProxyNode | undefined => {
+      if (targetId === DIRECT_NODE_ID || targetId === BLOCK_NODE_ID) return undefined;
+      const countryCode = extractCountryCode(targetId);
+      if (countryCode) return countryGroupsByCode.get(countryCode)?.fastestNode ?? undefined;
+      return nodeById.get(targetId);
+    },
+    [countryGroupsByCode, nodeById],
   );
 
   /** How many scanned apps share one exe file name — those are the merge risks. */
@@ -220,22 +631,6 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
       );
     });
   }, [appFilter, appQuery, apps, findRuleForApp]);
-
-  const filteredConnections = useMemo(() => {
-    const q = trafficQuery.trim().toLowerCase();
-    return (traffic?.connections ?? []).filter((conn) => {
-      if (trafficSourceFilter !== 'all' && conn.source !== trafficSourceFilter) return false;
-      if (!q) return true;
-      return (
-        conn.processName.toLowerCase().includes(q) ||
-        conn.processPath.toLowerCase().includes(q) ||
-        conn.host.toLowerCase().includes(q) ||
-        conn.destination.toLowerCase().includes(q) ||
-        conn.outbound.toLowerCase().includes(q) ||
-        conn.outboundLabel.toLowerCase().includes(q)
-      );
-    });
-  }, [traffic, trafficSourceFilter, trafficQuery]);
 
   const handleTunAction = async (action: 'start' | 'stop' | 'reload') => {
     if (tunBusy) return;
@@ -303,7 +698,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     }
     const countryCode = extractCountryCode(targetNodeId);
     if (countryCode) {
-      const matching = nodes.filter((n) => detectNodeCountry(n).code === countryCode);
+      const matching = countryGroupsByCode.get(countryCode)?.nodes ?? [];
       if (matching.length === 0) {
         return { text: t('该国家暂无可用节点', 'No available nodes in this country'), bad: true };
       }
@@ -435,13 +830,23 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     return `${n.name}${withServer ? ` (${n.server})` : ''}${suffix}`;
   };
 
-  const connectionOutboundLabel = (outbound: string, fallback: string): string => {
-    if (outbound === 'direct') return t('直连', 'Direct');
-    if (outbound === 'block' || outbound === 'reject') return t('拦截', 'Block');
-    if (extractCountryCode(outbound)) return outboundLabel(nodes, outbound, lang);
-    const nodeId = outbound.replace(/^out-/, '');
-    return nodes.some((n) => n.id === nodeId) ? outboundLabel(nodes, nodeId, lang) : fallback;
-  };
+  /** Compact label shown on the outbound button for any target id. */
+  const outboundButtonLabel = useCallback(
+    (targetId: string): string => {
+      if (targetId === UNSET_VALUE) return t('跟随默认出口 (不接管)', 'Follow default (unmanaged)');
+      if (targetId === DIRECT_NODE_ID) return t('强制直连', 'Force Direct');
+      if (targetId === BLOCK_NODE_ID) return t('拦截联网', 'Block Network');
+      const countryCode = extractCountryCode(targetId);
+      if (countryCode) {
+        const group = countryGroupsByCode.get(countryCode);
+        return group
+          ? `${group.flag} ${countryName(group.code, group.name)} · ${t('最快', 'Fastest')}`
+          : `${t('国家', 'Country')} ${countryCode}`;
+      }
+      return nodeById.get(targetId)?.name ?? t('节点已删除', 'Node missing');
+    },
+    [countryGroupsByCode, nodeById, t, countryName],
+  );
 
   const handleDisableSystemProxy = async (permanent = false) => {
     if (proxyBusy) return;
@@ -614,32 +1019,13 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     }
   };
 
-  const handleCloseAllConnections = async (source: 'tun' | 'browser') => {
-    try {
-      await api.closeTrafficConnection(source);
-      await refreshTrafficNow();
-      ui.notify(
-        source === 'tun'
-          ? t('已断开全部 TUN 连接', 'Closed all TUN connections')
-          : t('已断开全部浏览器连接', 'Closed all browser connections'),
-        'success',
-      );
-    } catch (err) {
-      ui.notify(t(`断开连接失败：${errorMessage(err)}`, `Failed to close connections: ${errorMessage(err)}`), 'error');
-    }
-  };
-
   const handleAssignAppOutbound = async (appItem: InstalledAppInfo, nextTarget: string) => {
     setSavingPath(appItem.path);
     try {
-      const lowerPath = appItem.path.toLowerCase();
-      const lowerName = appItem.name.toLowerCase();
-      const pathRule = appRules.find(
-        (r) => r.matchType === 'process_path' && r.matchValue.trim().toLowerCase() === lowerPath,
-      );
-      const nameRule = appRules.find(
-        (r) => r.matchType === 'process_name' && r.matchValue.trim().toLowerCase() === lowerName,
-      );
+      const lowerPath = appItem.path.trim().toLowerCase();
+      const lowerName = appItem.name.trim().toLowerCase();
+      const pathRule = pathRules.get(lowerPath);
+      const nameRule = nameRules.get(lowerName);
 
       if (nextTarget === UNSET_VALUE) {
         const removable = pathRule ?? nameRule;
@@ -691,10 +1077,10 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
       const createdPathRule = !pathRule && Boolean(appItem.path);
       ui.notify(
         t(
-          `已将「${appItem.label}」设为：${outboundLabel(nodes, nextTarget, lang)}${
+          `已将「${appItem.label}」设为：${outboundButtonLabel(nextTarget)}${
             createdPathRule ? '（按完整路径匹配，只影响这条安装）' : ''
           }`,
-          `Set "${appItem.label}" to: ${outboundLabel(nodes, nextTarget, lang)}${
+          `Set "${appItem.label}" to: ${outboundButtonLabel(nextTarget)}${
             createdPathRule ? ' (matched by full path, affects only this installation)' : ''
           }`,
         ),
@@ -749,8 +1135,95 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
   };
 
   const handleDeleteRule = async (id: string) => {
-    await api.deleteAppRule(id);
-    await onRefresh();
+    try {
+      await api.deleteAppRule(id);
+      await onRefresh();
+    } catch (err) {
+      ui.notify(t(`删除规则失败：${errorMessage(err)}`, `Failed to delete rule: ${errorMessage(err)}`), 'error');
+    }
+  };
+
+  const pickerCurrentTarget =
+    pickerTarget?.kind === 'app'
+      ? (findRuleForApp(pickerTarget.app)?.targetNodeId ?? UNSET_VALUE)
+      : pickerTarget?.kind === 'rule'
+        ? pickerTarget.rule.targetNodeId
+        : UNSET_VALUE;
+
+  const pickerKnownTargets = useMemo(() => {
+    const known = new Set<string>([UNSET_VALUE, DIRECT_NODE_ID, BLOCK_NODE_ID]);
+    for (const group of countryGroups) known.add(makeCountryTargetId(group.code));
+    for (const node of nodes) known.add(node.id);
+    return known;
+  }, [countryGroups, nodes]);
+
+  const pickerCountryMatches = useMemo(() => {
+    const q = pickerQuery.trim().toLowerCase();
+    if (!q) return countryGroups;
+    return countryGroups.filter((group) => {
+      const haystack = `${group.code} ${group.name} ${group.flag} ${countryName(group.code, group.name)}`.toLowerCase();
+      return (
+        haystack.includes(q) ||
+        group.nodes.some(
+          (node) => node.name.toLowerCase().includes(q) || node.server.toLowerCase().includes(q),
+        )
+      );
+    });
+  }, [countryGroups, countryName, pickerQuery]);
+
+  const pickerNodeMatches = useMemo(() => {
+    const q = pickerQuery.trim().toLowerCase();
+    if (!q) return nodes;
+    return nodes.filter(
+      (node) =>
+        node.name.toLowerCase().includes(q) ||
+        node.server.toLowerCase().includes(q) ||
+        (node.exitIp ?? '').toLowerCase().includes(q),
+    );
+  }, [nodes, pickerQuery]);
+
+  const openOutboundPicker = (target: { kind: 'app'; app: InstalledAppInfo } | { kind: 'rule'; rule: AppRouteRule }) => {
+    setPickerQuery('');
+    setPickerTarget(target);
+  };
+
+  const handlePickOutbound = async (nextTarget: string) => {
+    const target = pickerTarget;
+    if (!target) return;
+    setPickerTarget(null);
+    setPickerQuery('');
+    if (target.kind === 'app') {
+      await handleAssignAppOutbound(target.app, nextTarget);
+      return;
+    }
+    try {
+      await handleUpdateRule({ ...target.rule, targetNodeId: nextTarget });
+    } catch (err) {
+      ui.notify(t(`保存分流规则失败：${errorMessage(err)}`, `Failed to save routing rule: ${errorMessage(err)}`), 'error');
+    }
+  };
+
+  const renderPickerOption = (value: string, label: string, hint?: string) => {
+    const active = value === pickerCurrentTarget;
+    return (
+      <button
+        key={value}
+        type="button"
+        className={`drawer-row${active ? ' is-active' : ''}`}
+        style={{ width: '100%', textAlign: 'left', cursor: 'pointer' }}
+        onClick={() => void handlePickOutbound(value)}
+      >
+        <span className="drawer-row-main">
+          <span className="drawer-row-name" title={label}>
+            {label}
+          </span>
+          {hint ? (
+            <span style={{ fontSize: 11, color: 'var(--text-dim)', whiteSpace: 'nowrap' }}>{hint}</span>
+          ) : null}
+        </span>
+        {active ? <CheckIcon size={13} /> : null}
+      </button>
+    );
   };
 
   const toggleConfigPreview = async () => {
@@ -1338,7 +1811,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                         {rule ? (
                           <span className="chip chip-tiny chip-accent">
                             {t('已分流：', 'Routed: ')}
-                            {outboundLabel(nodes, rule.targetNodeId, lang)}
+                            {outboundButtonLabel(rule.targetNodeId)}
                           </span>
                         ) : null}
                         {rule &&
@@ -1361,43 +1834,29 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                     </div>
 
                     <div className="app-row-ctrl">
-                      <select
-                        className="select"
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ width: 225, height: 30, justifyContent: 'space-between', gap: 6 }}
                         disabled={savingPath === appItem.path}
-                        value={selectedVal}
-                        onChange={(e) => void handleAssignAppOutbound(appItem, e.target.value)}
+                        title={t('选择该软件的出口', 'Choose this app’s outbound')}
+                        onClick={() => openOutboundPicker({ kind: 'app', app: appItem })}
                       >
-                        <option value={UNSET_VALUE}>{t('跟随默认出口 (不接管)', 'Follow default (unmanaged)')}</option>
-                        <option value={DIRECT_NODE_ID}>{t('强制直连 (Direct)', 'Force Direct')}</option>
-                        <option value={BLOCK_NODE_ID}>{t('拦截联网 (Block)', 'Block Network')}</option>
-                        {countryGroups.length > 0 ? (
-                          <optgroup label={t('按国家自动最快', 'Fastest by country')}>
-                            {countryGroups.map((g) => (
-                              <option key={g.code} value={makeCountryTargetId(g.code)}>
-                                {formatCountryOption(g)}
-                              </option>
-                            ))}
-                          </optgroup>
-                        ) : null}
-                        {nodes.length > 0 ? (
-                          <optgroup label={t('指定单个节点', 'Specific node')}>
-                            {nodes.map((n) => (
-                              <option key={n.id} value={n.id}>
-                                {t('走节点：', 'Via node: ')}
-                                {formatNodeOption(n)}
-                              </option>
-                            ))}
-                          </optgroup>
-                        ) : null}
-                        {rule &&
-                        rule.targetNodeId !== DIRECT_NODE_ID &&
-                        rule.targetNodeId !== BLOCK_NODE_ID &&
-                        !nodes.some((n) => n.id === rule.targetNodeId) ? (
-                          <option value={rule.targetNodeId}>
-                            {outboundLabel(nodes, rule.targetNodeId, lang)}
-                          </option>
-                        ) : null}
-                      </select>
+                        <span
+                          style={{
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {outboundButtonLabel(selectedVal)}
+                        </span>
+                        {savingPath === appItem.path ? (
+                          <span className="spinner spinner-xs" />
+                        ) : (
+                          <ChevronDownIcon size={12} />
+                        )}
+                      </button>
                     </div>
                   </div>
                 );
@@ -1468,9 +1927,8 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   {appRules.map((rule) => {
                     const isDirectOrBlock =
                       rule.targetNodeId === DIRECT_NODE_ID || rule.targetNodeId === BLOCK_NODE_ID;
-                    const resolved = isDirectOrBlock ? undefined : resolveTargetNode(nodes, rule.targetNodeId);
+                    const resolved = isDirectOrBlock ? undefined : resolveRuleTarget(rule.targetNodeId);
                     const tone = latencyTone(resolved?.latencyMs);
-                    const ruleTraffic = traffic?.byRuleId[rule.id];
                     const toneClass =
                       tone === 'fast' || tone === 'ok'
                         ? 'chip-ok'
@@ -1516,42 +1974,24 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                         </span>
                       </td>
                       <td>
-                        <select
-                          className="select"
-                          style={{ height: 28, width: '100%' }}
-                          value={rule.targetNodeId}
-                          onChange={(e) =>
-                            void handleUpdateRule({ ...rule, targetNodeId: e.target.value })
-                          }
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ height: 28, width: '100%', justifyContent: 'space-between', gap: 6 }}
+                          title={t('选择目标出口', 'Choose target outbound')}
+                          onClick={() => openOutboundPicker({ kind: 'rule', rule })}
                         >
-                          <option value={DIRECT_NODE_ID}>{t('直连 (Direct)', 'Direct')}</option>
-                          <option value={BLOCK_NODE_ID}>{t('拦截 (Block)', 'Block')}</option>
-                          {countryGroups.length > 0 ? (
-                            <optgroup label={t('按国家自动最快', 'Fastest by country')}>
-                              {countryGroups.map((g) => (
-                                <option key={g.code} value={makeCountryTargetId(g.code)}>
-                                  {formatCountryOption(g)}
-                                </option>
-                              ))}
-                            </optgroup>
-                          ) : null}
-                          {nodes.length > 0 ? (
-                            <optgroup label={t('指定单个节点', 'Specific node')}>
-                              {nodes.map((n) => (
-                                <option key={n.id} value={n.id}>
-                                  {formatNodeOption(n)}
-                                </option>
-                              ))}
-                            </optgroup>
-                          ) : null}
-                          {rule.targetNodeId !== DIRECT_NODE_ID &&
-                          rule.targetNodeId !== BLOCK_NODE_ID &&
-                          !nodes.some((n) => n.id === rule.targetNodeId) ? (
-                            <option value={rule.targetNodeId}>
-                              {outboundLabel(nodes, rule.targetNodeId, lang)}
-                            </option>
-                          ) : null}
-                        </select>
+                          <span
+                            style={{
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {outboundButtonLabel(rule.targetNodeId)}
+                          </span>
+                          <ChevronDownIcon size={12} />
+                        </button>
                       </td>
                       <td>
                         {rule.targetNodeId === DIRECT_NODE_ID ? (
@@ -1587,28 +2027,12 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                             ) : null}
                           </div>
                         )}
-                        {ruleTraffic &&
-                        (ruleTraffic.activeCount > 0 ||
-                          ruleTraffic.uploadTotal > 0 ||
-                          ruleTraffic.downloadTotal > 0) ? (
-                          <div className="rule-traffic-line">
-                            <span className="speed-up">↑ {formatSpeed(ruleTraffic.upSpeedBps)}</span>
-                            <span className="speed-down">↓ {formatSpeed(ruleTraffic.downSpeedBps)}</span>
-                            <span style={{ color: 'var(--text-dim)' }}>
-                              {t('活跃', 'Active')} {ruleTraffic.activeCount}
-                            </span>
-                            {ruleTraffic.actualOutbounds.map((out) => (
-                              <span key={out} className="chip chip-tiny">
-                                {outboundLabel(nodes, out.replace(/^out-/, ''), lang)}
-                              </span>
-                            ))}
-                            {rule.targetNodeId !== DIRECT_NODE_ID &&
-                            rule.targetNodeId !== BLOCK_NODE_ID &&
-                            ruleTraffic.actualOutbounds.includes('direct') ? (
-                              <span className="chip chip-tiny chip-warn">{t('发现直连流量', 'Direct traffic detected')}</span>
-                            ) : null}
-                          </div>
-                        ) : null}
+                        <RuleTrafficLine
+                          ruleId={rule.id}
+                          targetNodeId={rule.targetNodeId}
+                          nodeById={nodeById}
+                          countryGroupsByCode={countryGroupsByCode}
+                        />
                       </td>
                       <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                         <div className="rule-actions">
@@ -1628,13 +2052,14 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                               {t('测速', 'Test')}
                             </button>
                           ) : null}
-                          <button
-                            type="button"
+                          <ConfirmButton
                             className="btn btn-xs btn-danger-ghost"
-                            onClick={() => void handleDeleteRule(rule.id)}
+                            confirmChildren={t('确认?', 'Confirm?')}
+                            title={t('删除规则', 'Delete rule')}
+                            onConfirm={() => handleDeleteRule(rule.id)}
                           >
                             <TrashIcon size={12} />
-                          </button>
+                          </ConfirmButton>
                         </div>
                       </td>
                     </tr>
@@ -1647,208 +2072,12 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
         ) : null}
 
         {/* Live Traffic & Active Connections (Clash API) */}
-        <section className="card">
-          <div className="card-head" style={{ flexWrap: 'wrap' }}>
-            <div>
-              <h2>{t('实时流量与活跃连接（Clash API）', 'Live Traffic & Active Connections (Clash API)')}</h2>
-              <p className="card-sub">
-                {traffic
-                  ? t(
-                      `每 1.5 秒自动刷新 · 最近更新 ${formatRelative(traffic.updatedAt, lang)}`,
-                      `Auto-refreshes every 1.5s · last update ${formatRelative(traffic.updatedAt, lang)}`,
-                    )
-                  : coreStatus.tunRunning || coreStatus.browserCoreRunning
-                    ? t('正在读取内核流量数据…', 'Reading core traffic data…')
-                    : t('TUN 或浏览器内核未运行，开启后自动开始监控。', 'TUN and browser cores are stopped. Monitoring starts automatically once one is running.')}
-              </p>
-            </div>
-            <div className="header-actions">
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => setTrafficPaused((prev) => !prev)}
-              >
-                {trafficPaused ? t('恢复监控', 'Resume') : t('暂停监控', 'Pause')}
-              </button>
-              <button type="button" className="btn btn-sm" onClick={() => void refreshTrafficNow()}>
-                <ReloadIcon size={13} /> {t('立即刷新', 'Refresh Now')}
-              </button>
-              {coreStatus.tunRunning ? (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-danger-ghost"
-                  onClick={() => void handleCloseAllConnections('tun')}
-                >
-                  <StopIcon size={13} /> {t('断开全部 TUN 连接', 'Close All TUN Connections')}
-                </button>
-              ) : null}
-              {coreStatus.browserCoreRunning ? (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-danger-ghost"
-                  onClick={() => void handleCloseAllConnections('browser')}
-                >
-                  <StopIcon size={13} /> {t('断开浏览器连接', 'Close Browser Connections')}
-                </button>
-              ) : null}
-            </div>
-          </div>
-
-          <div className="traffic-summary-grid">
-            <div className="traffic-summary-card">
-              <div className="traffic-summary-head">
-                <span>{t('TUN 软件内核', 'TUN App Core')}</span>
-                <span className={`chip chip-tiny ${coreStatus.tunRunning ? 'chip-ok' : ''}`}>
-                  {coreStatus.tunRunning ? t('运行中', 'Running') : t('未运行', 'Stopped')}
-                </span>
-              </div>
-              <div className="traffic-speed-row">
-                <span className="speed-up">↑ {formatSpeed(traffic?.tun.upSpeedBps)}</span>
-                <span className="speed-down">↓ {formatSpeed(traffic?.tun.downSpeedBps)}</span>
-                <span style={{ color: 'var(--text-dim)' }}>
-                  {t('活跃', 'Active')} {traffic?.tun.activeCount ?? 0}
-                </span>
-              </div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
-                {t('累计', 'Total')} ↑ {formatBytes(traffic?.tun.uploadTotal)} · ↓ {formatBytes(traffic?.tun.downloadTotal)}
-              </div>
-            </div>
-
-            <div className="traffic-summary-card">
-              <div className="traffic-summary-head">
-                <span>{t('浏览器多路内核', 'Browser Multi-Route Core')}</span>
-                <span className={`chip chip-tiny ${coreStatus.browserCoreRunning ? 'chip-ok' : ''}`}>
-                  {coreStatus.browserCoreRunning ? t('运行中', 'Running') : t('未运行', 'Stopped')}
-                </span>
-              </div>
-              <div className="traffic-speed-row">
-                <span className="speed-up">↑ {formatSpeed(traffic?.browser.upSpeedBps)}</span>
-                <span className="speed-down">↓ {formatSpeed(traffic?.browser.downSpeedBps)}</span>
-                <span style={{ color: 'var(--text-dim)' }}>
-                  {t('活跃', 'Active')} {traffic?.browser.activeCount ?? 0}
-                </span>
-              </div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
-                {t('累计', 'Total')} ↑ {formatBytes(traffic?.browser.uploadTotal)} · ↓ {formatBytes(traffic?.browser.downloadTotal)}
-              </div>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 12 }}>
-            <div className="seg-tabs">
-              {([
-                { id: 'all', label: t('全部', 'All') },
-                { id: 'tun', label: t('TUN 软件', 'TUN Apps') },
-                { id: 'browser', label: t('浏览器', 'Browser') },
-              ] as Array<{ id: 'all' | 'tun' | 'browser'; label: string }>).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  className={`seg-tab${trafficSourceFilter === tab.id ? ' is-active' : ''}`}
-                  style={{ height: 26, fontSize: 12 }}
-                  onClick={() => setTrafficSourceFilter(tab.id)}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-
-            <div style={{ position: 'relative', flex: 1, minWidth: 220 }}>
-              <input
-                className="input"
-                style={{ width: '100%', paddingLeft: 30, height: 30 }}
-                value={trafficQuery}
-                onChange={(e) => setTrafficQuery(e.target.value)}
-                placeholder={t('过滤进程名、域名或出站…', 'Filter by process, host or outbound…')}
-              />
-              <span style={{ position: 'absolute', left: 9, top: 7, color: 'var(--text-dim)' }}>
-                <SearchIcon size={14} />
-              </span>
-            </div>
-          </div>
-
-          {filteredConnections.length > 0 ? (
-            <div className="table-scroll connections-scroll">
-              <table className="data-table connections-table">
-                <thead>
-                  <tr>
-                    <th style={{ width: 64 }}>{t('来源', 'Source')}</th>
-                    <th>{t('进程', 'Process')}</th>
-                    <th>{t('目标地址', 'Destination')}</th>
-                    <th>{t('实际命中出站', 'Actual Outbound')}</th>
-                    <th>{t('命中规则', 'Matched Rule')}</th>
-                    <th>{t('实时速率', 'Live Speed')}</th>
-                    <th>{t('累计', 'Total')}</th>
-                    <th style={{ textAlign: 'right' }}>{t('操作', 'Actions')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredConnections.slice(0, 40).map((conn) => (
-                    <tr key={`${conn.source}-${conn.id}`}>
-                      <td>
-                        <span className={`chip chip-tiny ${conn.source === 'tun' ? 'chip-accent' : ''}`}>
-                          {conn.source === 'tun' ? 'TUN' : t('浏览器', 'Browser')}
-                        </span>
-                      </td>
-                      <td style={{ maxWidth: 180 }}>
-                        <span
-                          className="mono"
-                          style={{ fontSize: 11.5 }}
-                          title={conn.processPath || conn.processName}
-                        >
-                          {conn.processName ? truncate(conn.processName, 26) : '—'}
-                        </span>
-                      </td>
-                      <td style={{ maxWidth: 240 }}>
-                        <span title={conn.destination || conn.host}>{truncate(conn.host || '—', 38)}</span>
-                      </td>
-                      <td>
-                        <span
-                          className={`outbound-pill ${
-                            conn.outbound === 'direct'
-                              ? ''
-                              : conn.outbound === 'block' || conn.outbound === 'reject'
-                                ? 'is-block'
-                                : 'is-proxy'
-                          }`}
-                        >
-                          {connectionOutboundLabel(conn.outbound, conn.outboundLabel)}
-                        </span>
-                      </td>
-                      <td style={{ maxWidth: 160, color: 'var(--text-soft)' }}>
-                        {conn.rule ? truncate(conn.rule, 22) : '—'}
-                      </td>
-                      <td style={{ whiteSpace: 'nowrap' }}>
-                        <span className="speed-up">↑ {formatSpeed(conn.upSpeedBps)}</span>{' '}
-                        <span className="speed-down">↓ {formatSpeed(conn.downSpeedBps)}</span>
-                      </td>
-                      <td className="mono" style={{ whiteSpace: 'nowrap' }}>
-                        {formatBytes(conn.upload + conn.download)}
-                      </td>
-                      <td style={{ textAlign: 'right' }}>
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-danger-ghost"
-                          onClick={() =>
-                            void api.closeTrafficConnection(conn.source, conn.id).then(refreshTrafficNow)
-                          }
-                        >
-                          {t('断开', 'Close')}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <div className="empty-state">
-              {coreStatus.tunRunning || coreStatus.browserCoreRunning
-                ? t('当前没有匹配的活跃连接。', 'No matching active connections right now.')
-                : t('开启 TUN 或浏览器内核后，这里会显示实时连接与流量。', 'Start TUN or the browser core to see live connections and traffic here.')}
-            </div>
-          )}
-        </section>
+        <LiveTrafficPanel
+          tunRunning={coreStatus.tunRunning}
+          browserCoreRunning={coreStatus.browserCoreRunning}
+          nodeById={nodeById}
+          countryGroupsByCode={countryGroupsByCode}
+        />
 
         {previewOpen ? (
           <section className="card">
@@ -1944,9 +2173,22 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               >
                 <option value={DIRECT_NODE_ID}>{t('直连 (Direct)', 'Direct')}</option>
                 <option value={BLOCK_NODE_ID}>{t('拦截 (Block)', 'Block')}</option>
-                {nodes.map((n) => (
-                  <option key={n.id} value={n.id}>{n.name}</option>
-                ))}
+                {countryGroups.length > 0 ? (
+                  <optgroup label={t('按国家自动最快', 'Fastest by country')}>
+                    {countryGroups.map((g) => (
+                      <option key={g.code} value={makeCountryTargetId(g.code)}>
+                        {formatCountryOption(g)}
+                      </option>
+                    ))}
+                  </optgroup>
+                ) : null}
+                {nodes.length > 0 ? (
+                  <optgroup label={t('指定单个节点', 'Specific node')}>
+                    {nodes.map((n) => (
+                      <option key={n.id} value={n.id}>{formatNodeOption(n)}</option>
+                    ))}
+                  </optgroup>
+                ) : null}
               </select>
             </label>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
@@ -1956,6 +2198,94 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               <button type="submit" className="btn btn-primary">{t('保存规则', 'Save Rule')}</button>
             </div>
           </form>
+        </Modal>
+      ) : null}
+
+      {/* Single shared, searchable outbound picker for every app/rule row */}
+      {pickerTarget ? (
+        <Modal
+          id="outbound-picker-modal"
+          title={t('选择出口', 'Choose Outbound')}
+          subtitle={pickerTarget.kind === 'app' ? pickerTarget.app.label : pickerTarget.rule.label}
+          size="lg"
+          onClose={() => {
+            setPickerTarget(null);
+            setPickerQuery('');
+          }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ position: 'relative' }}>
+              <input
+                autoFocus
+                className="input"
+                style={{ width: '100%', paddingLeft: 30 }}
+                value={pickerQuery}
+                onChange={(e) => setPickerQuery(e.target.value)}
+                placeholder={t('搜索国家、节点名称或服务器…', 'Search countries, node names or servers…')}
+              />
+              <span style={{ position: 'absolute', left: 9, top: 8, color: 'var(--text-dim)' }}>
+                <SearchIcon size={14} />
+              </span>
+            </div>
+
+            <div className="drawer-list" style={{ maxHeight: 420, overflowY: 'auto', paddingRight: 4 }}>
+              <div style={{ fontSize: 11, color: 'var(--text-dim)', margin: '2px 4px' }}>
+                {t('基础出口', 'Base outbounds')}
+              </div>
+              {pickerTarget.kind === 'app'
+                ? renderPickerOption(
+                    UNSET_VALUE,
+                    t('跟随默认出口 (不接管)', 'Follow default (unmanaged)'),
+                    t('移除该软件的独立规则', 'Remove this app’s dedicated rule'),
+                  )
+                : null}
+              {renderPickerOption(DIRECT_NODE_ID, t('直连 (本机真实 IP)', 'Direct (real local IP)'))}
+              {renderPickerOption(BLOCK_NODE_ID, t('拦截联网 (Block)', 'Block network'))}
+              {pickerCurrentTarget !== UNSET_VALUE && !pickerKnownTargets.has(pickerCurrentTarget)
+                ? renderPickerOption(
+                    pickerCurrentTarget,
+                    outboundButtonLabel(pickerCurrentTarget),
+                    t('当前值（已失效）', 'Current value (unavailable)'),
+                  )
+                : null}
+
+              {pickerCountryMatches.length > 0 ? (
+                <>
+                  <div style={{ fontSize: 11, color: 'var(--text-dim)', margin: '2px 4px' }}>
+                    {t('按国家自动最快', 'Fastest by country')}
+                  </div>
+                  {pickerCountryMatches.map((group) =>
+                    renderPickerOption(
+                      makeCountryTargetId(group.code),
+                      `${group.flag} ${countryName(group.code, group.name)}`,
+                      group.fastestNode
+                        ? t(`最快：${group.fastestNode.name}`, `Fastest: ${group.fastestNode.name}`)
+                        : t('暂无可用节点', 'No nodes yet'),
+                    ),
+                  )}
+                </>
+              ) : null}
+
+              {pickerNodeMatches.length > 0 ? (
+                <>
+                  <div style={{ fontSize: 11, color: 'var(--text-dim)', margin: '2px 4px' }}>
+                    {t('全部节点', 'All nodes')}
+                  </div>
+                  {pickerNodeMatches.map((node) =>
+                    renderPickerOption(node.id, node.name, formatNodeOption(node, true)),
+                  )}
+                </>
+              ) : null}
+
+              {pickerQuery.trim() &&
+              pickerCountryMatches.length === 0 &&
+              pickerNodeMatches.length === 0 ? (
+                <div className="empty-state">
+                  {t('没有匹配的国家或节点。', 'No matching countries or nodes.')}
+                </div>
+              ) : null}
+            </div>
+          </div>
         </Modal>
       ) : null}
     </div>

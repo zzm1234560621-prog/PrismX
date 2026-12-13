@@ -63,6 +63,9 @@ export interface TrafficRateState {
   browserTotals: TrafficTotals;
   tunTotals: TrafficTotals;
   connBytes: Map<string, { up: number; down: number }>;
+  /** Last time each core actually returned a usable payload (optional for old persisted state). */
+  browserSampledAt?: number;
+  tunSampledAt?: number;
 }
 
 export function createInitialTrafficRateState(): TrafficRateState {
@@ -71,6 +74,8 @@ export function createInitialTrafficRateState(): TrafficRateState {
     browserTotals: { upload: 0, download: 0 },
     tunTotals: { upload: 0, download: 0 },
     connBytes: new Map(),
+    browserSampledAt: 0,
+    tunSampledAt: 0,
   };
 }
 
@@ -213,14 +218,48 @@ export function aggregateTrafficSnapshot(
   rules: AppRouteRule[],
   nodes: ProxyNode[]
 ): { snapshot: TrafficSnapshot; nextState: TrafficRateState } {
-  const dtSec =
-    prevState.prevAt > 0 && now > prevState.prevAt ? (now - prevState.prevAt) / 1000 : 0;
-
   const browserCore = parseCorePayload(browserRaw);
   const tunCore = parseCorePayload(tunRaw);
 
-  const browser = summarizeCore(browserCore, prevState.browserTotals, dtSec);
-  const tun = summarizeCore(tunCore, prevState.tunTotals, dtSec);
+  const prevBrowserTotals = prevState.browserTotals ?? { upload: 0, download: 0 };
+  const prevTunTotals = prevState.tunTotals ?? { upload: 0, download: 0 };
+
+  /**
+   * Seconds since the last *successful* sample of one core. When a core is
+   * briefly unreachable we keep its previous totals, so using the global poll
+   * interval here would turn the whole outage's byte delta into a single-poll
+   * spike once it comes back; measuring from the last good sample spreads it
+   * over the real elapsed time instead.
+   */
+  const rateWindow = (available: boolean, sampledAt: number | undefined): number => {
+    if (!available) return 0;
+    const previousAt =
+      typeof sampledAt === 'number' && sampledAt > 0 ? sampledAt : prevState.prevAt;
+    return previousAt > 0 && now > previousAt ? (now - previousAt) / 1000 : 0;
+  };
+  const browserDtSec = rateWindow(browserCore.available, prevState.browserSampledAt);
+  const tunDtSec = rateWindow(tunCore.available, prevState.tunSampledAt);
+
+  const browser = browserCore.available
+    ? summarizeCore(browserCore, prevBrowserTotals, browserDtSec)
+    : {
+        available: false,
+        uploadTotal: prevBrowserTotals.upload,
+        downloadTotal: prevBrowserTotals.download,
+        upSpeedBps: 0,
+        downSpeedBps: 0,
+        activeCount: 0,
+      };
+  const tun = tunCore.available
+    ? summarizeCore(tunCore, prevTunTotals, tunDtSec)
+    : {
+        available: false,
+        uploadTotal: prevTunTotals.upload,
+        downloadTotal: prevTunTotals.download,
+        upSpeedBps: 0,
+        downSpeedBps: 0,
+        activeCount: 0,
+      };
 
   const nodeNames = new Map<string, string>();
   for (const node of Array.isArray(nodes) ? nodes : []) {
@@ -230,6 +269,9 @@ export function aggregateTrafficSnapshot(
   const safeRules = Array.isArray(rules) ? rules : [];
   const prevConnBytes = prevState.connBytes instanceof Map ? prevState.connBytes : new Map();
   const nextConnBytes = new Map<string, { up: number; down: number }>();
+  // Hundreds of connections usually belong to a handful of processes; matching
+  // each one against every enabled rule is O(connections * rules) work per poll.
+  const ruleMatchCache = new Map<string, AppRouteRule | null>();
 
   const byOutbound: Record<string, OutboundTrafficStats> = {};
   const byRuleId: Record<string, RuleTrafficStats> = {};
@@ -238,7 +280,8 @@ export function aggregateTrafficSnapshot(
   const aggregateConnection = (
     source: 'browser' | 'tun',
     raw: RawClashConnection,
-    core: 'browser' | 'tun'
+    core: 'browser' | 'tun',
+    coreDtSec: number,
   ): void => {
     const metadata: RawClashConnectionMetadata =
       raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {};
@@ -251,13 +294,21 @@ export function aggregateTrafficSnapshot(
     const prev = prevConnBytes.get(connKey);
     const prevUp = finiteOr(prev?.up, 0);
     const prevDown = finiteOr(prev?.down, 0);
-    const upSpeedBps = dtSec > 0 ? Math.max(0, upload - prevUp) / dtSec : 0;
-    const downSpeedBps = dtSec > 0 ? Math.max(0, download - prevDown) / dtSec : 0;
+    const upSpeedBps = coreDtSec > 0 ? Math.max(0, upload - prevUp) / coreDtSec : 0;
+    const downSpeedBps = coreDtSec > 0 ? Math.max(0, download - prevDown) / coreDtSec : 0;
 
     const processPath = stringOr(metadata.processPath);
     const processName = stringOr(metadata.process);
-    const matchedRule =
-      source === 'tun' ? matchConnectionToRule(processPath, processName, safeRules) : null;
+    let matchedRule: AppRouteRule | null = null;
+    if (source === 'tun') {
+      const cacheKey = `${processPath}\0${processName}`;
+      if (ruleMatchCache.has(cacheKey)) {
+        matchedRule = ruleMatchCache.get(cacheKey) ?? null;
+      } else {
+        matchedRule = matchConnectionToRule(processPath, processName, safeRules);
+        ruleMatchCache.set(cacheKey, matchedRule);
+      }
+    }
 
     const chains = Array.isArray(raw.chains) ? raw.chains : [];
     const outbound = stringOr(chains[0]) || 'direct';
@@ -308,8 +359,24 @@ export function aggregateTrafficSnapshot(
     nextConnBytes.set(connKey, { up: upload, down: download });
   };
 
-  for (const raw of browserCore.connections) aggregateConnection('browser', raw, 'browser');
-  for (const raw of tunCore.connections) aggregateConnection('tun', raw, 'tun');
+  for (const raw of browserCore.connections) {
+    aggregateConnection('browser', raw, 'browser', browserDtSec);
+  }
+  for (const raw of tunCore.connections) aggregateConnection('tun', raw, 'tun', tunDtSec);
+
+  // A core that is temporarily unreachable must keep its last byte counters and
+  // per-connection deltas. Zeroing them made the next successful poll report the
+  // entire outage as one second of traffic (a fake multi-MB/s spike).
+  if (!browserCore.available) {
+    for (const [key, value] of prevConnBytes) {
+      if (key.startsWith('browser:')) nextConnBytes.set(key, value);
+    }
+  }
+  if (!tunCore.available) {
+    for (const [key, value] of prevConnBytes) {
+      if (key.startsWith('tun:')) nextConnBytes.set(key, value);
+    }
+  }
 
   connections.sort((a, b) => {
     const speedDelta = b.upSpeedBps + b.downSpeedBps - (a.upSpeedBps + a.downSpeedBps);
@@ -326,13 +393,28 @@ export function aggregateTrafficSnapshot(
     connections: connections.slice(0, MAX_LIVE_CONNECTIONS),
   };
 
+  const prevBrowserSampledAt =
+    typeof prevState.browserSampledAt === 'number' && prevState.browserSampledAt > 0
+      ? prevState.browserSampledAt
+      : prevState.prevAt;
+  const prevTunSampledAt =
+    typeof prevState.tunSampledAt === 'number' && prevState.tunSampledAt > 0
+      ? prevState.tunSampledAt
+      : prevState.prevAt;
+
   return {
     snapshot,
     nextState: {
       prevAt: now,
-      browserTotals: { upload: browserCore.uploadTotal, download: browserCore.downloadTotal },
-      tunTotals: { upload: tunCore.uploadTotal, download: tunCore.downloadTotal },
+      browserTotals: browserCore.available
+        ? { upload: browserCore.uploadTotal, download: browserCore.downloadTotal }
+        : prevBrowserTotals,
+      tunTotals: tunCore.available
+        ? { upload: tunCore.uploadTotal, download: tunCore.downloadTotal }
+        : prevTunTotals,
       connBytes: nextConnBytes,
+      browserSampledAt: browserCore.available ? now : prevBrowserSampledAt,
+      tunSampledAt: tunCore.available ? now : prevTunSampledAt,
     },
   };
 }

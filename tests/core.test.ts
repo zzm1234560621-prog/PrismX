@@ -994,9 +994,27 @@ describe(
             rule.outbound === `out-${vless.id}`
         )
       );
-      assert.ok(
-        config.route.rules.some((rule) => rule.protocol === 'dns' && rule.action === 'hijack-dns')
+      // Sniffing must time out at 100ms instead of the 300ms default, otherwise
+      // WeChat MMTLS and other binary protocols stall on every new connection.
+      const sniffRule = config.route.rules.find((rule) => rule.action === 'sniff');
+      assert.ok(sniffRule, 'expected a sniff route rule');
+      assert.equal(sniffRule.timeout, '100ms');
+
+      // hijack-dns must be scoped to port 53 so binary UDP from WeChat/QQ/games on
+      // other ports is not mistaken for DNS and dropped by the DNS stack.
+      const hijackDnsRule = config.route.rules.find(
+        (rule) => rule.protocol === 'dns' && rule.action === 'hijack-dns'
       );
+      assert.ok(hijackDnsRule, 'expected a hijack-dns route rule');
+      assert.ok(
+        Array.isArray(hijackDnsRule.port) && (hijackDnsRule.port as number[]).includes(53),
+        'hijack-dns must carry port: [53]'
+      );
+
+      // `WeChatAppEx.exe` reports to `report-online.sh.wxgateway.com`; the suffix must
+      // stay out of FakeIP by resolving through the local CN resolver.
+      assert.ok(CN_BYPASS_DOMAIN_SUFFIXES.includes('wxgateway.com'));
+
       assert.ok(
         config.route.rules.some((rule) =>
           isPrivateDirectRule(rule as Record<string, unknown>, [FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE])
@@ -1534,7 +1552,7 @@ describe('Country auto-fastest grouping', () => {
     assert.equal(tunCfg.route.final, 'auto-US');
     const autoUs = tunCfg.outbounds.find((o) => o.tag === 'auto-US');
     assert.ok(autoUs && autoUs.type === 'urltest');
-    assert.deepEqual(autoUs.outbounds, [`out-${parsed[3].id}`, `out-${parsed[2].id}`]);
+    assert.deepEqual(autoUs.outbounds, [`out-${parsed[3].id}`, `out-${parsed[2].id}`].sort());
     // A dead member must be noticed within a minute, not three: with `3m` a tab
     // whose selected Japan node died sat on it for minutes.
     assert.equal(autoUs.interval, '1m');
@@ -4134,7 +4152,7 @@ describe('Universal algorithmic speed optimizations (v1.2.0)', () => {
     const autoSg = tunCfg.outbounds.find((o) => o.tag === 'auto-SG');
     assert.ok(autoSg);
     assert.equal(autoSg.type, 'urltest');
-    assert.deepEqual(autoSg.outbounds, [`out-${vless1.id}`, `out-${vless2.id}`]);
+    assert.deepEqual(autoSg.outbounds, [`out-${vless1.id}`, `out-${vless2.id}`].sort());
     assert.equal(autoSg.tolerance, 50);
     assert.equal(autoSg.interrupt_exist_connections, false);
     assert.equal(tunCfg.route.final, 'auto-SG');

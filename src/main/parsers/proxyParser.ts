@@ -9,14 +9,50 @@ export interface ParseOutput {
 const PORT_START = 21001;
 const PORT_END = 39999;
 
-export function allocateLocalPort(usedPorts: Set<number>): number {
-  for (let port = PORT_START; port <= PORT_END; port++) {
+/**
+ * `decodeURIComponent` that leaves the raw value untouched when it contains an
+ * invalid escape (e.g. a node name like `#HK 100% 流量`). A malformed `%` must
+ * never drop an otherwise valid node.
+ */
+export function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch (error) {
+    if (error instanceof URIError) return value;
+    throw error;
+  }
+}
+
+export function isValidPort(port: number): boolean {
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+export function allocateLocalPort(usedPorts: Set<number>, startPort: number = PORT_START): number {
+  const start =
+    Number.isInteger(startPort) && startPort >= PORT_START && startPort <= PORT_END
+      ? startPort
+      : PORT_START;
+  for (let port = start; port <= PORT_END; port++) {
     if (!usedPorts.has(port)) {
       usedPorts.add(port);
       return port;
     }
   }
   throw new Error('No available local ports in range 21001-39999');
+}
+
+/** Monotonic per-parse cursor: batch allocation is O(N), not O(N^2). */
+interface PortAllocationCursor {
+  next: number;
+}
+
+let activePortCursor: PortAllocationCursor | null = null;
+
+function allocateLocalPortForParse(usedPorts: Set<number>): number {
+  if (!activePortCursor) return allocateLocalPort(usedPorts);
+  const port = allocateLocalPort(usedPorts, activePortCursor.next);
+  activePortCursor.next = port + 1;
+  return port;
 }
 
 function makeId(prefix = 'node'): string {
@@ -59,11 +95,7 @@ export function normalizeRealityPublicKey(value: string): string {
   let trimmed = value.trim();
   if (!trimmed) return '';
   if (trimmed.includes('%')) {
-    try {
-      trimmed = decodeURIComponent(trimmed).trim();
-    } catch {
-      // Keep raw string so strict validation below can flag invalid input cleanly.
-    }
+    trimmed = safeDecodeURIComponent(trimmed).trim();
   }
   const stripped = trimmed.replace(/\s+/g, '');
   if (/^[A-Za-z0-9_-]+$/.test(stripped)) return stripped;
@@ -287,7 +319,7 @@ function createNode(
     subscriptionId: base.subscriptionId,
     rawUri: base.rawUri,
     singboxOutbound: base.singboxOutbound,
-    localPort: allocateLocalPort(usedPorts),
+    localPort: allocateLocalPortForParse(usedPorts),
     createdAt: Date.now(),
   };
 }
@@ -300,7 +332,7 @@ function parseVmessUri(uri: string, usedPorts: Set<number>, subscriptionId?: str
   const server = String(cfg.add || '').trim();
   const port = Number(cfg.port);
   const uuid = String(cfg.id || '').trim();
-  if (!server || !Number.isFinite(port) || !uuid) {
+  if (!server || !isValidPort(port) || !uuid) {
     throw new Error('VMess payload missing add/port/id');
   }
 
@@ -351,10 +383,10 @@ function parseVmessUri(uri: string, usedPorts: Set<number>, subscriptionId?: str
 
 function parseVlessUri(uri: string, usedPorts: Set<number>, subscriptionId?: string): ProxyNode {
   const url = new URL(uri);
-  const uuid = decodeURIComponent(url.username);
-  const server = url.hostname;
+  const uuid = safeDecodeURIComponent(url.username);
+  const server = url.hostname.replace(/^\[|\]$/g, '');
   const port = Number(url.port || 443);
-  if (!uuid || !server || !Number.isFinite(port)) {
+  if (!uuid || !server || !isValidPort(port)) {
     throw new Error('VLESS link missing uuid, host, or port');
   }
 
@@ -392,7 +424,7 @@ function parseVlessUri(uri: string, usedPorts: Set<number>, subscriptionId?: str
     ...(transport ? { transport } : {}),
   };
 
-  const name = url.hash ? decodeURIComponent(url.hash.slice(1)) : `VLESS ${server}:${port}`;
+  const name = url.hash ? safeDecodeURIComponent(url.hash.slice(1)) : `VLESS ${server}:${port}`;
   return createNode(
     {
       name,
@@ -409,10 +441,10 @@ function parseVlessUri(uri: string, usedPorts: Set<number>, subscriptionId?: str
 
 function parseTrojanUri(uri: string, usedPorts: Set<number>, subscriptionId?: string): ProxyNode {
   const url = new URL(uri);
-  const password = decodeURIComponent(url.username);
-  const server = url.hostname;
+  const password = safeDecodeURIComponent(url.username);
+  const server = url.hostname.replace(/^\[|\]$/g, '');
   const port = Number(url.port || 443);
-  if (!password || !server || !Number.isFinite(port)) {
+  if (!password || !server || !isValidPort(port)) {
     throw new Error('Trojan link missing password, host, or port');
   }
 
@@ -446,7 +478,7 @@ function parseTrojanUri(uri: string, usedPorts: Set<number>, subscriptionId?: st
     ...(transport ? { transport } : {}),
   };
 
-  const name = url.hash ? decodeURIComponent(url.hash.slice(1)) : `Trojan ${server}:${port}`;
+  const name = url.hash ? safeDecodeURIComponent(url.hash.slice(1)) : `Trojan ${server}:${port}`;
   return createNode(
     {
       name,
@@ -463,8 +495,13 @@ function parseTrojanUri(uri: string, usedPorts: Set<number>, subscriptionId?: st
 
 function parseShadowsocksUri(uri: string, usedPorts: Set<number>, subscriptionId?: string): ProxyNode {
   const hashIdx = uri.indexOf('#');
-  const name = hashIdx >= 0 ? decodeURIComponent(uri.slice(hashIdx + 1)) : '';
-  const body = hashIdx >= 0 ? uri.slice('ss://'.length, hashIdx) : uri.slice('ss://'.length);
+  const name = hashIdx >= 0 ? safeDecodeURIComponent(uri.slice(hashIdx + 1)) : '';
+  let body = hashIdx >= 0 ? uri.slice('ss://'.length, hashIdx) : uri.slice('ss://'.length);
+
+  // Strip `?plugin=...` before splitting userinfo/host: a plugin query value may
+  // itself contain `@` (e.g. `?plugin=v2ray-plugin;host=a@b`).
+  const queryIdx = body.indexOf('?');
+  if (queryIdx !== -1) body = body.slice(0, queryIdx);
 
   let method = '';
   let password = '';
@@ -472,27 +509,29 @@ function parseShadowsocksUri(uri: string, usedPorts: Set<number>, subscriptionId
   let port = 0;
 
   if (body.includes('@')) {
-    const [userinfoPart, hostAndQuery] = body.split('@');
-    const [hostPort] = hostAndQuery.split('?');
+    // The last `@` separates userinfo from the host, so a password that itself
+    // contains `@` (raw or decoded) does not shift the split point.
+    const atIdx = body.lastIndexOf('@');
+    const userinfoPart = body.slice(0, atIdx);
+    const hostPort = body.slice(atIdx + 1).replace(/\/+$/, '');
     const colonIdx = hostPort.lastIndexOf(':');
     if (colonIdx === -1) throw new Error('Invalid Shadowsocks server:port');
     server = hostPort.slice(0, colonIdx).replace(/^\[|\]$/g, '');
     port = Number(hostPort.slice(colonIdx + 1));
 
     const decodedUserinfo = userinfoPart.includes(':')
-      ? decodeURIComponent(userinfoPart)
-      : decodeBase64Flexible(decodeURIComponent(userinfoPart));
+      ? safeDecodeURIComponent(userinfoPart)
+      : decodeBase64Flexible(safeDecodeURIComponent(userinfoPart));
     const sep = decodedUserinfo.indexOf(':');
     if (sep === -1) throw new Error('Invalid Shadowsocks userinfo');
     method = decodedUserinfo.slice(0, sep);
     password = decodedUserinfo.slice(sep + 1);
   } else {
-    const [b64Part] = body.split('?');
-    const decoded = decodeBase64Flexible(b64Part);
+    const decoded = decodeBase64Flexible(body);
     const atIdx = decoded.lastIndexOf('@');
     if (atIdx === -1) throw new Error('Invalid legacy Shadowsocks URI');
     const userinfo = decoded.slice(0, atIdx);
-    const hostPort = decoded.slice(atIdx + 1);
+    const hostPort = decoded.slice(atIdx + 1).replace(/\/+$/, '');
     const sep = userinfo.indexOf(':');
     const colonIdx = hostPort.lastIndexOf(':');
     if (sep === -1 || colonIdx === -1) throw new Error('Invalid legacy Shadowsocks payload');
@@ -502,7 +541,7 @@ function parseShadowsocksUri(uri: string, usedPorts: Set<number>, subscriptionId
     port = Number(hostPort.slice(colonIdx + 1));
   }
 
-  if (!server || !Number.isFinite(port) || !method) {
+  if (!server || !isValidPort(port) || !method) {
     throw new Error('Shadowsocks node missing required fields');
   }
 
@@ -531,25 +570,26 @@ function parseShadowsocksUri(uri: string, usedPorts: Set<number>, subscriptionId
 function parseSocksUri(uri: string, usedPorts: Set<number>, subscriptionId?: string): ProxyNode {
   const normalized = uri.replace(/^socks5h?:\/\//i, 'socks://');
   const url = new URL(normalized);
-  const server = url.hostname;
+  const server = url.hostname.replace(/^\[|\]$/g, '');
   const port = Number(url.port || 1080);
-  if (!server || !Number.isFinite(port)) {
+  if (!server || !isValidPort(port)) {
     throw new Error('SOCKS link missing host or port');
   }
 
-  let username = url.username ? decodeURIComponent(url.username) : '';
-  let password = url.password ? decodeURIComponent(url.password) : '';
+  const rawUsername = url.username;
+  let username = rawUsername ? safeDecodeURIComponent(rawUsername) : '';
+  let password = url.password ? safeDecodeURIComponent(url.password) : '';
 
-  if (username && !password) {
-    try {
-      const maybeDecoded = decodeBase64Flexible(username);
+  // Only fall back to `user:pass` base64 guessing for genuine base64-shaped
+  // userinfo whose decoded bytes are valid text (no U+FFFD / control chars).
+  if (username && !password && /^[A-Za-z0-9+/_-]+=*$/.test(username)) {
+    const maybeDecoded = decodeBase64Flexible(username);
+    if (!maybeDecoded.includes('\uFFFD') && !/[\x00-\x1f\x7f]/.test(maybeDecoded)) {
       const sep = maybeDecoded.indexOf(':');
       if (sep > 0) {
         username = maybeDecoded.slice(0, sep);
         password = maybeDecoded.slice(sep + 1);
       }
-    } catch {
-      // keep raw username
     }
   }
 
@@ -562,7 +602,7 @@ function parseSocksUri(uri: string, usedPorts: Set<number>, subscriptionId?: str
     ...(password ? { password } : {}),
   };
 
-  const name = url.hash ? decodeURIComponent(url.hash.slice(1)) : `SOCKS5 ${server}:${port}`;
+  const name = url.hash ? safeDecodeURIComponent(url.hash.slice(1)) : `SOCKS5 ${server}:${port}`;
   return createNode(
     {
       name,
@@ -580,14 +620,14 @@ function parseSocksUri(uri: string, usedPorts: Set<number>, subscriptionId?: str
 function parseHttpProxyUri(uri: string, usedPorts: Set<number>, subscriptionId?: string): ProxyNode {
   const url = new URL(uri);
   const isHttps = url.protocol === 'https:';
-  const server = url.hostname;
+  const server = url.hostname.replace(/^\[|\]$/g, '');
   const port = Number(url.port || (isHttps ? 443 : 80));
-  if (!server || !Number.isFinite(port)) {
+  if (!server || !isValidPort(port)) {
     throw new Error('HTTP proxy link missing host or port');
   }
 
-  const username = url.username ? decodeURIComponent(url.username) : '';
-  const password = url.password ? decodeURIComponent(url.password) : '';
+  const username = url.username ? safeDecodeURIComponent(url.username) : '';
+  const password = url.password ? safeDecodeURIComponent(url.password) : '';
 
   const outbound: SingboxOutbound = {
     type: 'http',
@@ -598,7 +638,7 @@ function parseHttpProxyUri(uri: string, usedPorts: Set<number>, subscriptionId?:
     ...(isHttps ? { tls: { enabled: true, server_name: server } } : {}),
   };
 
-  const name = url.hash ? decodeURIComponent(url.hash.slice(1)) : `HTTP ${server}:${port}`;
+  const name = url.hash ? safeDecodeURIComponent(url.hash.slice(1)) : `HTTP ${server}:${port}`;
   return createNode(
     {
       name,
@@ -616,10 +656,10 @@ function parseHttpProxyUri(uri: string, usedPorts: Set<number>, subscriptionId?:
 function parseHysteria2Uri(uri: string, usedPorts: Set<number>, subscriptionId?: string): ProxyNode {
   const normalized = uri.replace(/^(hysteria2|hy2):\/\//i, 'https://');
   const url = new URL(normalized);
-  const server = url.hostname;
+  const server = url.hostname.replace(/^\[|\]$/g, '');
   const port = Number(url.port || 443);
-  const password = decodeURIComponent(url.username);
-  if (!server || !Number.isFinite(port) || !password) {
+  const password = safeDecodeURIComponent(url.username);
+  if (!server || !isValidPort(port) || !password) {
     throw new Error('Hysteria2 link missing password, host, or port');
   }
 
@@ -654,7 +694,7 @@ function parseHysteria2Uri(uri: string, usedPorts: Set<number>, subscriptionId?:
       : {}),
   };
 
-  const name = url.hash ? decodeURIComponent(url.hash.slice(1)) : `Hysteria2 ${server}:${port}`;
+  const name = url.hash ? safeDecodeURIComponent(url.hash.slice(1)) : `Hysteria2 ${server}:${port}`;
   return createNode(
     {
       name,
@@ -725,7 +765,7 @@ function convertV2RayOutbound(obj: Record<string, unknown>, usedPorts: Set<numbe
     const server = String(vnext.address || '');
     const port = Number(vnext.port);
     const uuid = String(user.id || '');
-    if (!server || !Number.isFinite(port) || !uuid) return null;
+    if (!server || !isValidPort(port) || !uuid) return null;
 
     const outbound: SingboxOutbound =
       protocolRaw === 'vmess'
@@ -767,7 +807,7 @@ function convertV2RayOutbound(obj: Record<string, unknown>, usedPorts: Set<numbe
     if (!srv) return null;
     const server = String(srv.address || '');
     const port = Number(srv.port);
-    if (!server || !Number.isFinite(port)) return null;
+    if (!server || !isValidPort(port)) return null;
 
     const outbound: SingboxOutbound =
       protocolRaw === 'trojan'
@@ -806,7 +846,7 @@ function convertV2RayOutbound(obj: Record<string, unknown>, usedPorts: Set<numbe
     const server = String(srv.address || '');
     const port = Number(srv.port);
     const user = Array.isArray(srv.users) ? (srv.users[0] as Record<string, unknown>) : null;
-    if (!server || !Number.isFinite(port)) return null;
+    if (!server || !isValidPort(port)) return null;
 
     const outbound: SingboxOutbound = {
       type: protocolRaw,
@@ -875,7 +915,7 @@ function parseJsonConfig(raw: string, usedPorts: Set<number>, subscriptionId?: s
         if (!proto) continue;
         const server = String(item.server || '');
         const port = Number(item.server_port);
-        if (!server || !Number.isFinite(port)) {
+        if (!server || !isValidPort(port)) {
           errors.push(`JSON outbound (${item.tag || item.type}) missing server or server_port`);
           continue;
         }
@@ -1160,7 +1200,14 @@ function parseYamlScalar(raw: string): YamlScalar {
   if (text === 'null' || text === 'Null' || text === 'NULL' || text === '~') return null;
   if (/^true$/i.test(text)) return true;
   if (/^false$/i.test(text)) return false;
-  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(text)) return Number(text);
+  if (/^-?(?:0|[1-9]\d*)$/.test(text)) {
+    // 16+ digit ids (Reality short-id) and values beyond MAX_SAFE_INTEGER would
+    // silently lose precision as JS numbers, so keep them as raw strings.
+    if (text.replace(/^-/, '').length > 15) return text;
+    const numeric = Number(text);
+    return Number.isSafeInteger(numeric) ? numeric : text;
+  }
+  if (/^-?(?:0|[1-9]\d*)\.\d+$/.test(text)) return Number(text);
   return text;
 }
 
@@ -1482,7 +1529,7 @@ function splitHostPort(raw: string): { host: string; port: number } {
   }
 
   const port = Number(portText);
-  if (!host || !/^\d{1,5}$/.test(portText) || !Number.isFinite(port) || port <= 0 || port > 65535) {
+  if (!host || !/^\d{1,5}$/.test(portText) || !isValidPort(port)) {
     throw new Error(`无效的 Endpoint: ${text}`);
   }
   return { host, port };
@@ -1622,7 +1669,7 @@ function parseBareEndpointLine(line: string): BareEndpointParts {
   if (!isPlausibleBareHost(host)) throw new Error(`无效主机名: ${host}`);
   if (!/^\d{1,5}$/.test(portText)) throw new Error(`无效端口: ${portText || '(空)'}`);
   const port = Number(portText);
-  if (port <= 0 || port > 65535) throw new Error(`端口超出范围: ${portText}`);
+  if (!isValidPort(port)) throw new Error(`端口超出范围: ${portText}`);
 
   return { host, port, username, password };
 }
@@ -1803,7 +1850,7 @@ function clashProxyToNode(
   const server = firstString(proxy.server, proxy.address, proxy.hostname);
   const port = yamlNumber(proxy.port);
   if (!server) throw new Error(`Clash ${type} 代理缺少 server`);
-  if (!Number.isFinite(port) || port <= 0 || port > 65535) {
+  if (!isValidPort(port)) {
     throw new Error(`Clash ${type} 代理端口无效: ${yamlString(proxy.port) || '(空)'}`);
   }
 
@@ -2024,6 +2071,23 @@ function parseSingleUri(line: string, usedPorts: Set<number>, subscriptionId?: s
  * `defaultBareProtocol`).
  */
 export function parseProxyInput(
+  rawInput: string,
+  existingPorts?: Set<number>,
+  subscriptionId?: string,
+  defaultBareProtocol: 'socks' | 'http' = 'socks'
+): ParseOutput {
+  // One increasing cursor per import: every node allocation resumes where the
+  // previous one stopped, turning batch allocation from O(N^2) into O(N).
+  const previousCursor = activePortCursor;
+  activePortCursor = { next: PORT_START };
+  try {
+    return parseProxyInputWithCursor(rawInput, existingPorts, subscriptionId, defaultBareProtocol);
+  } finally {
+    activePortCursor = previousCursor;
+  }
+}
+
+function parseProxyInputWithCursor(
   rawInput: string,
   existingPorts?: Set<number>,
   subscriptionId?: string,

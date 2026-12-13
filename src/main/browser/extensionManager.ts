@@ -6,8 +6,34 @@ import path from 'node:path';
 import type { Session } from 'electron';
 import type { InstalledExtension } from '../../shared/types';
 
+/** Hard cap for .crx inputs; anything larger is rejected before being read into memory. */
+const MAX_CRX_BYTES = 150 * 1024 * 1024;
+
+/** Upper bound for the external unzip/python helpers so a stuck process cannot hang installs. */
+const EXTRACT_TIMEOUT_MS = 60_000;
+
 function stripBom(raw: string): string {
   return raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+}
+
+/** `path.resolve` plus case folding on Windows, where file names are case-insensitive. */
+function normalizePathForCompare(target: string): string {
+  const resolved = path.resolve(target);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * True only when `target` resolves to a path strictly inside `root`.
+ *
+ * Uses `path.relative` (case-insensitive on Windows) instead of a bare `startsWith`,
+ * which would wrongly accept `C:\Data\extensions-evil` for root `C:\Data\extensions`
+ * and would wrongly reject a case-different but valid path on Windows.
+ */
+function isPathInsideDir(root: string, target: string): boolean {
+  const rel = path.relative(normalizePathForCompare(root), normalizePathForCompare(target));
+  if (!rel) return false;
+  if (path.isAbsolute(rel)) return false;
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../');
 }
 
 function readJsonSafe(filePath: string): Record<string, unknown> | null {
@@ -69,6 +95,7 @@ export async function extractZipToDir(zipPath: string, destDir: string): Promise
           },
           windowsHide: true,
           maxBuffer: 4 * 1024 * 1024,
+          timeout: EXTRACT_TIMEOUT_MS,
         },
         (err, _stdout, stderr) => {
           if (err) {
@@ -153,6 +180,7 @@ function extractZipToDirWithPython3(absZip: string, absDest: string): Promise<vo
           MR_ZIP_DST: absDest,
         },
         maxBuffer: 4 * 1024 * 1024,
+        timeout: EXTRACT_TIMEOUT_MS,
       },
       (err, _stdout, stderr) => {
         if (!err) {
@@ -187,12 +215,31 @@ function isUnsafeZipEntryName(entry: string): boolean {
   return name.split(/[/\\]/).some((segment) => segment === '..');
 }
 
+/**
+ * Detects symlink entries from `unzip -Z` (zipinfo long listing). A symlink is
+ * reported with a leading `l` mode (e.g. `lrwxrwxrwx ... name -> /etc/passwd`);
+ * extracting it would let a later entry write through the link outside the
+ * destination, so such archives are rejected before extraction.
+ */
+function findZipSymlinkEntry(zipInfoListing: string): string | null {
+  for (const rawLine of zipInfoListing.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const modeField = line.split(/\s+/)[0] ?? '';
+    // Windows-created zips report a short MS-DOS attribute field (`-rw-a--`) while
+    // Unix-created ones use the 10-char mode (`lrwxrwxrwx`); both start with the type char.
+    if (!/^l[-rwxsStTaA]{5,9}$/.test(modeField)) continue;
+    return line;
+  }
+  return null;
+}
+
 function extractZipToDirWithUnzip(absZip: string, absDest: string): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     execFile(
       'unzip',
       ['-Z1', absZip],
-      { windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+      { windowsHide: true, maxBuffer: 16 * 1024 * 1024, timeout: EXTRACT_TIMEOUT_MS },
       (listErr, listStdout, listStderr) => {
         if (listErr) {
           reject(
@@ -212,16 +259,44 @@ function extractZipToDirWithUnzip(absZip: string, absDest: string): Promise<void
             return;
           }
         }
+
+        // `-Z1` only lists names, so inspect the long listing for symlink mode bits.
         execFile(
           'unzip',
-          ['-oq', absZip, '-d', absDest],
-          { windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
-          (err, _stdout, stderr) => {
-            if (err) {
-              reject(new Error(`解压 .zip 失败：${stderr?.trim() || err.message}`));
+          ['-Z', absZip],
+          { windowsHide: true, maxBuffer: 16 * 1024 * 1024, timeout: EXTRACT_TIMEOUT_MS },
+          (modeErr, modeStdout, modeStderr) => {
+            if (modeErr) {
+              const detail = modeStderr?.trim() || modeErr.message;
+              reject(new Error(`无法校验 .zip 条目权限位，已拒绝解压：${detail}`));
               return;
             }
-            resolve();
+            const symlinkLine = findZipSymlinkEntry(modeStdout ?? '');
+            if (symlinkLine) {
+              reject(
+                new Error(
+                  `Unsafe zip entry path: 压缩包包含符号链接条目，已拒绝解压：${symlinkLine}`
+                )
+              );
+              return;
+            }
+
+            execFile(
+              'unzip',
+              ['-oq', absZip, '-d', absDest],
+              { windowsHide: true, maxBuffer: 4 * 1024 * 1024, timeout: EXTRACT_TIMEOUT_MS },
+              (err, _stdout, stderr) => {
+                if (err) {
+                  const detail =
+                    (err as NodeJS.ErrnoException & { killed?: boolean }).killed
+                      ? `解压超时（超过 ${EXTRACT_TIMEOUT_MS}ms）`
+                      : stderr?.trim() || err.message;
+                  reject(new Error(`解压 .zip 失败：${detail}`));
+                  return;
+                }
+                resolve();
+              }
+            );
           }
         );
       }
@@ -230,6 +305,16 @@ function extractZipToDirWithUnzip(absZip: string, absDest: string): Promise<void
 }
 
 export function extractCrxToZip(crxPath: string, outZipPath: string): void {
+  // Read the whole .crx into memory, so reject oversized inputs up front instead of OOMing.
+  const stat = fs.statSync(crxPath);
+  if (!stat.isFile()) {
+    throw new Error(`找不到 .crx 文件：${path.resolve(crxPath)}`);
+  }
+  if (stat.size > MAX_CRX_BYTES) {
+    throw new Error(
+      `.crx 文件过大（${(stat.size / (1024 * 1024)).toFixed(1)}MB），上限为 ${MAX_CRX_BYTES / (1024 * 1024)}MB。`
+    );
+  }
   const buf = fs.readFileSync(crxPath);
   if (buf.length < 16 || buf.subarray(0, 4).toString('ascii') !== 'Cr24') {
     throw new Error('无效的 .crx 文件头（缺少 Cr24 标识）。');
@@ -342,8 +427,9 @@ function readIconDataUrl(manifestDir: string, icons: unknown): string | undefine
   if (!relPath) return undefined;
 
   const cleanRel = relPath.replace(/^[/\\]+/, '');
-  const fullPath = path.resolve(manifestDir, cleanRel);
-  if (!fullPath.startsWith(path.resolve(manifestDir) + path.sep)) return undefined;
+  const manifestRoot = path.resolve(manifestDir);
+  const fullPath = path.resolve(manifestRoot, cleanRel);
+  if (!isPathInsideDir(manifestRoot, fullPath)) return undefined;
   if (!fs.existsSync(fullPath)) return undefined;
 
   try {
@@ -535,7 +621,7 @@ export class ExtensionManager {
     try {
       const rootResolved = path.resolve(this.extensionsRoot);
       const targetResolved = path.resolve(ext.dirPath);
-      if (targetResolved.startsWith(rootResolved + path.sep) && fs.existsSync(targetResolved)) {
+      if (isPathInsideDir(rootResolved, targetResolved) && fs.existsSync(targetResolved)) {
         fs.rmSync(targetResolved, { recursive: true, force: true });
       }
     } catch {
@@ -581,8 +667,11 @@ export class ExtensionManager {
     }
 
     const activeEnabledIds = new Set<string>();
+    // Work on a shallow copy: never mutate (reorder/splice) the caller's array.
+    const extensionList = [...extensions];
+    const pendingLoads: InstalledExtension[] = [];
 
-    for (const ext of extensions) {
+    for (const ext of extensionList) {
       const normDir = path.resolve(ext.dirPath).toLowerCase();
       const loadedId =
         (ext.chromeId && loadedById.has(ext.chromeId) ? ext.chromeId : undefined) ??
@@ -620,25 +709,37 @@ export class ExtensionManager {
         continue;
       }
 
-      try {
-        const loaded = await extApi.loadExtension(ext.dirPath, { allowFileAccess: true });
-        activeEnabledIds.add(loaded.id);
-        if (ext.chromeId !== loaded.id) {
-          ext.chromeId = loaded.id;
+      pendingLoads.push(ext);
+    }
+
+    // Load every not-yet-loaded extension concurrently; one failure must not abort the rest.
+    const loadResults = await Promise.allSettled(
+      pendingLoads.map((ext) =>
+        extApi.loadExtension(ext.dirPath, { allowFileAccess: false })
+      )
+    );
+
+    loadResults.forEach((result, index) => {
+      const ext = pendingLoads[index];
+      if (!ext) return;
+      if (result.status === 'fulfilled') {
+        activeEnabledIds.add(result.value.id);
+        if (ext.chromeId !== result.value.id) {
+          ext.chromeId = result.value.id;
           changed = true;
         }
         if (ext.lastError) {
           ext.lastError = undefined;
           changed = true;
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (ext.lastError !== msg) {
-          ext.lastError = msg;
-          changed = true;
-        }
+        return;
       }
-    }
+      const msg = result.reason instanceof Error ? result.reason.message : String(result.reason);
+      if (ext.lastError !== msg) {
+        ext.lastError = msg;
+        changed = true;
+      }
+    });
 
     for (const item of extApi.getAllExtensions()) {
       if (!activeEnabledIds.has(item.id)) {

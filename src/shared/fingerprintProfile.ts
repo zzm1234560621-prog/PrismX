@@ -53,8 +53,29 @@ interface GpuProfile {
   renderer: string;
 }
 
-const CHROME_MAJOR = '134';
-const CHROME_FULL = '134.0.6998.165';
+const CHROME_FALLBACK_MAJOR = '134';
+const CHROME_FALLBACK_FULL = '134.0.6998.165';
+
+/**
+ * Derives the spoofed Chrome version from the Chromium build actually embedded
+ * in the runtime (Electron exposes it as `process.versions.chrome`), so the
+ * user agent and Client Hints never claim a stale engine version. Falls back to
+ * the last known-good stable build when the runtime does not expose one.
+ */
+function resolveRuntimeChromeVersion(): string | null {
+  try {
+    if (typeof process === 'undefined' || !process || !process.versions) return null;
+    const raw = process.versions.chrome;
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    return /^\d+\.\d+/.test(trimmed) ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+const CHROME_FULL = resolveRuntimeChromeVersion() || CHROME_FALLBACK_FULL;
+const CHROME_MAJOR = CHROME_FULL.split('.')[0] || CHROME_FALLBACK_MAJOR;
 
 const CHROME_BRANDS: UserAgentBrandVersion[] = [
   { brand: 'Chromium', version: CHROME_MAJOR },
@@ -145,9 +166,9 @@ const GPU_PROFILES: Record<'win' | 'mac' | 'linux', GpuProfile[]> = {
         'ANGLE (AMD, AMD Radeon RX 6600 (RADV NAVI23), Vulkan 1.3.0)',
     },
     {
-      vendor: 'Google Inc. (Mesa)',
+      vendor: 'Google Inc. (Intel)',
       renderer:
-        'ANGLE (Mesa, llvmpipe (LLVM 16.0.6, 256 bits), OpenGL 4.5)',
+        'ANGLE (Intel, Mesa Intel(R) Iris(R) Xe Graphics (TGL GT2), OpenGL 4.6)',
     },
     {
       vendor: 'Google Inc. (NVIDIA)',
@@ -202,6 +223,10 @@ export function deriveFingerprintProfile(
       ? options.osOverride
       : resolveOsFamily(hostPlatform);
   const ultimateStealth = Boolean(options?.ultimateStealth);
+  // GPU model and CPU core count are intentionally drawn from separate bit
+  // slices of the seed. Sharing `seed % 4` made the two dimensions perfectly
+  // correlated, so every machine with a given GPU also reported one specific
+  // core count - a pattern real hardware does not have.
   const gpu = GPU_PROFILES[osFamily][seed % GPU_PROFILES[osFamily].length];
   const osMeta = OS_METADATA[osFamily];
 
@@ -241,7 +266,7 @@ export function deriveFingerprintProfile(
     platform: PLATFORMS[osFamily],
     osFamily,
     hardwareConcurrency:
-      HARDWARE_CONCURRENCY_OPTIONS[seed % HARDWARE_CONCURRENCY_OPTIONS.length],
+      HARDWARE_CONCURRENCY_OPTIONS[(seed >>> 3) % HARDWARE_CONCURRENCY_OPTIONS.length],
     deviceMemory:
       DEVICE_MEMORY_OPTIONS[(seed >>> 8) % DEVICE_MEMORY_OPTIONS.length],
     webglVendor: gpu.vendor,
@@ -668,24 +693,105 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
     }
   } catch (e) {}
 
-  // Ensure standard window.chrome runtime presence in Chromium shells.
-  try {
-    var noop = maskAsNative(function () {}, '');
-    if (!window.chrome) {
-      Object.defineProperty(window, 'chrome', {
-        configurable: true,
-        enumerable: true,
-        value: {
-          app: { isInstalled: false },
-          runtime: { id: undefined, connect: noop, sendMessage: noop },
-          loadTimes: maskAsNative(function loadTimes() { return {}; }, 'loadTimes'),
-          csi: maskAsNative(function csi() { return { startE: Date.now(), onloadT: Date.now(), pageT: 120, tran: 15 }; }, 'csi'),
-        },
+  // Single source of truth for window.chrome. Previously a bare stub was
+  // installed here and the richer object was defined again at the bottom of the
+  // Ultimate Stealth block; both used 'if (!(key in obj))', so the stub's keys
+  // short-circuited the complete app/csi/loadTimes/runtime shape and Ultimate
+  // Stealth ended up with the minimal version. One installer now owns the whole
+  // surface and, in Ultimate Stealth mode, force-upgrades (merging into) any
+  // pre-existing object instead of trusting it to be complete.
+  function installChromeSurface(force) {
+    try {
+      var chromeObj = (typeof window.chrome === 'object' && window.chrome !== null) ? window.chrome : {};
+      var defineChromeValue = function (target, key, value) {
+        try {
+          Object.defineProperty(target, key, {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value: value,
+          });
+        } catch (e) {
+          try { target[key] = value; } catch (e2) {}
+        }
+      };
+      // When 'force' is off we only fill genuinely missing keys. When it is on
+      // we merge missing members into pre-existing objects (keeping native
+      // members such as runtime.connect) and replace non-object stubs.
+      var installEntry = function (key, value) {
+        try {
+          var current = chromeObj[key];
+          var canMerge =
+            Boolean(force) &&
+            current !== null &&
+            typeof current === 'object' &&
+            typeof current !== 'function' &&
+            value !== null &&
+            typeof value === 'object' &&
+            typeof value !== 'function';
+          if (canMerge) {
+            for (var mk in value) {
+              if (Object.prototype.hasOwnProperty.call(value, mk)) {
+                defineChromeValue(current, mk, value[mk]);
+              }
+            }
+            return;
+          }
+          if (force || !(key in chromeObj)) defineChromeValue(chromeObj, key, value);
+        } catch (e) {}
+      };
+      var noop = maskAsNative(function () {}, '');
+      installEntry('app', {
+        isInstalled: false,
+        InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+        RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+        getDetails: maskAsNative(function getDetails() { return null; }, 'getDetails'),
+        getIsInstalled: maskAsNative(function getIsInstalled() { return false; }, 'getIsInstalled'),
+        runningState: maskAsNative(function runningState() { return 'cannot_run'; }, 'runningState'),
       });
-    } else if (!window.chrome.runtime) {
-      window.chrome.runtime = { id: undefined, connect: noop, sendMessage: noop };
-    }
-  } catch (e) {}
+      installEntry('csi', maskAsNative(function csi() {
+        return { onloadT: Date.now(), pageT: typeof performance !== 'undefined' ? performance.now() : 0, startE: Date.now(), tran: 15 };
+      }, 'csi'));
+      installEntry('loadTimes', maskAsNative(function loadTimes() {
+        var nowSec = Date.now() / 1000;
+        return {
+          requestTime: nowSec,
+          startLoadTime: nowSec,
+          commitLoadTime: nowSec,
+          finishDocumentLoadTime: nowSec,
+          finishLoadTime: nowSec,
+          firstPaintTime: nowSec,
+          firstPaintAfterLoadTime: 0,
+          navigationType: 'Other',
+          wasFetchedViaSpdy: true,
+          wasNpnNegotiated: true,
+          npnNegotiatedProtocol: 'h2',
+          wasAlternateProtocolAvailable: false,
+          connectionInfo: 'h2',
+        };
+      }, 'loadTimes'));
+      installEntry('runtime', {
+        id: undefined,
+        connect: noop,
+        sendMessage: noop,
+        OnInstalledReason: { CHROME_UPDATE: 'chrome_update', INSTALL: 'install', SHARED_MODULE_UPDATE: 'shared_module_update', UPDATE: 'update' },
+        OnRestartRequiredReason: { APP_UPDATE: 'app_update', OS_UPDATE: 'os_update', PERIODIC: 'periodic' },
+        PlatformArch: { ARM: 'arm', ARM64: 'arm64', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
+        PlatformNaclArch: { ARM: 'arm', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
+        PlatformOs: { ANDROID: 'android', CROS: 'cros', LINUX: 'linux', MAC: 'mac', OPENBSD: 'openbsd', WIN: 'win' },
+        RequestUpdateCheckStatus: { NO_UPDATE: 'no_update', THROTTLED: 'throttled', UPDATE_AVAILABLE: 'update_available' },
+      });
+      if (window.chrome !== chromeObj) {
+        Object.defineProperty(window, 'chrome', {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: chromeObj,
+        });
+      }
+    } catch (e) {}
+  }
+  installChromeSurface(Boolean(profile.ultimateStealth));
 
   // Standard Chrome PDF Viewer plugins/mimeTypes fallback if empty.
   try {
@@ -779,6 +885,11 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
   try {
     if (originalGetImageData) {
       CanvasRenderingContext2D.prototype.getImageData = maskAsNative(function getImageData() {
+        // Short-circuit before any readback when the profile disables canvas
+        // noise: skip perturbImageData entirely instead of reading pixels back.
+        if (profile.canvasNoise === false) {
+          return originalGetImageData.apply(this, arguments);
+        }
         var imageData = originalGetImageData.apply(this, arguments);
         try {
           perturbImageData(imageData.data, imageData.width, imageData.height);
@@ -791,6 +902,11 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
   try {
     if (originalToDataURL) {
       HTMLCanvasElement.prototype.toDataURL = maskAsNative(function toDataURL() {
+        // No-noise profiles must not pay for the offscreen clone/drawImage/
+        // getImageData/putImageData round trip.
+        if (profile.canvasNoise === false) {
+          return originalToDataURL.apply(this, arguments);
+        }
         try {
           var width = this.width;
           var height = this.height;
@@ -807,6 +923,9 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
   try {
     if (originalToBlob) {
       HTMLCanvasElement.prototype.toBlob = maskAsNative(function toBlob() {
+        if (profile.canvasNoise === false) {
+          return originalToBlob.apply(this, arguments);
+        }
         try {
           var width = this.width;
           var height = this.height;
@@ -839,16 +958,29 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
     patchGetParameter(window.WebGL2RenderingContext);
   } catch (e) {}
 
-  // Deterministic AudioBuffer noise (stable per partition seed, idempotent per buffer).
+  // Deterministic AudioBuffer noise (stable per partition seed, idempotent per
+  // (buffer, channel) pair). A plain WeakSet keyed only by the buffer skipped
+  // every channel after the first, so stereo buffers leaked an untouched
+  // right channel; tracking a Set of channel indices keeps both channels
+  // perturbed exactly once, in a consistent way.
   try {
     if (typeof AudioBuffer !== 'undefined' && AudioBuffer.prototype && typeof AudioBuffer.prototype.getChannelData === 'function') {
-      var perturbedBuffers = typeof WeakSet === 'function' ? new WeakSet() : null;
+      var perturbedChannels = typeof WeakMap === 'function' ? new WeakMap() : null;
       var origGetChannelData = AudioBuffer.prototype.getChannelData;
       AudioBuffer.prototype.getChannelData = maskAsNative(function getChannelData(channel) {
         var samples = origGetChannelData.apply(this, arguments);
         try {
-          if (samples && samples.length > 0 && (!perturbedBuffers || !perturbedBuffers.has(this))) {
-            if (perturbedBuffers) perturbedBuffers.add(this);
+          if (samples && samples.length > 0) {
+            var channelIndex = typeof channel === 'number' ? channel : 0;
+            var patched = perturbedChannels ? perturbedChannels.get(this) : null;
+            if (patched && patched.has(channelIndex)) return samples;
+            if (perturbedChannels) {
+              if (!patched) {
+                patched = new Set();
+                perturbedChannels.set(this, patched);
+              }
+              patched.add(channelIndex);
+            }
             var audioRand = mulberry32((seed ^ 0x9e3779b9) >>> 0);
             var step = Math.max(1, Math.floor(samples.length / 8));
             for (var pos = 0; pos < samples.length; pos += step) {
@@ -1154,60 +1286,10 @@ export function buildFingerprintInjectionScript(profile: TabFingerprintProfile):
       }
     } catch (e) {}
 
-    // Expose natural window.chrome baseline in Ultimate Stealth tabs as well.
-    try {
-      var existingChromeStealth = (typeof window.chrome === 'object' && window.chrome !== null) ? window.chrome : {};
-      var ensureStealthChromeProp = function (obj, key, val) {
-        if (!(key in obj)) {
-          Object.defineProperty(obj, key, { configurable: true, enumerable: true, writable: true, value: val });
-        }
-      };
-      ensureStealthChromeProp(existingChromeStealth, 'app', {
-        isInstalled: false,
-        InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
-        RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
-        getDetails: maskAsNative(function getDetails() { return null; }, 'getDetails'),
-        getIsInstalled: maskAsNative(function getIsInstalled() { return false; }, 'getIsInstalled'),
-        runningState: maskAsNative(function runningState() { return 'cannot_run'; }, 'runningState'),
-      });
-      ensureStealthChromeProp(existingChromeStealth, 'csi', maskAsNative(function csi() {
-        return { onloadT: Date.now(), pageT: typeof performance !== 'undefined' ? performance.now() : 0, startE: Date.now(), tran: 15 };
-      }, 'csi'));
-      ensureStealthChromeProp(existingChromeStealth, 'loadTimes', maskAsNative(function loadTimes() {
-        var nowSec = Date.now() / 1000;
-        return {
-          requestTime: nowSec,
-          startLoadTime: nowSec,
-          commitLoadTime: nowSec,
-          finishDocumentLoadTime: nowSec,
-          finishLoadTime: nowSec,
-          firstPaintTime: nowSec,
-          firstPaintAfterLoadTime: 0,
-          navigationType: 'Other',
-          wasFetchedViaSpdy: true,
-          wasNpnNegotiated: true,
-          npnNegotiatedProtocol: 'h2',
-          wasAlternateProtocolAvailable: false,
-          connectionInfo: 'h2',
-        };
-      }, 'loadTimes'));
-      ensureStealthChromeProp(existingChromeStealth, 'runtime', {
-        OnInstalledReason: { CHROME_UPDATE: 'chrome_update', INSTALL: 'install', SHARED_MODULE_UPDATE: 'shared_module_update', UPDATE: 'update' },
-        OnRestartRequiredReason: { APP_UPDATE: 'app_update', OS_UPDATE: 'os_update', PERIODIC: 'periodic' },
-        PlatformArch: { ARM: 'arm', ARM64: 'arm64', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
-        PlatformNaclArch: { ARM: 'arm', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
-        PlatformOs: { ANDROID: 'android', CROS: 'cros', LINUX: 'linux', MAC: 'mac', OPENBSD: 'openbsd', WIN: 'win' },
-        RequestUpdateCheckStatus: { NO_UPDATE: 'no_update', THROTTLED: 'throttled', UPDATE_AVAILABLE: 'update_available' },
-      });
-      if (window.chrome !== existingChromeStealth) {
-        Object.defineProperty(window, 'chrome', {
-          configurable: true,
-          enumerable: true,
-          writable: true,
-          value: existingChromeStealth,
-        });
-      }
-    } catch (e) {}
+    // window.chrome is installed once by installChromeSurface() near the top of
+    // this script. It already force-upgrades to the complete app/csi/loadTimes/
+    // runtime shape when profile.ultimateStealth is set, so there is no second
+    // definition here that could be short-circuited by an earlier stub.
 
     // Avoid headless/unattached zero outerWidth/outerHeight anomaly.
     try {

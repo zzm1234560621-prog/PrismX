@@ -5,6 +5,7 @@ import {
   pickBestNodeWithHysteresis,
   pickFastestNode,
 } from '../../shared/countryGroups';
+import * as countryGroupsModule from '../../shared/countryGroups';
 import { resolveTunTargetOutboundTag } from './configBuilder';
 import type { AppRouteRule, ProxyNode } from '../../shared/types';
 
@@ -37,6 +38,19 @@ export interface HealthCheckResult {
 
 const FAILOVER_LATENCY_THRESHOLD_MS = 1500;
 const PROBE_CONCURRENCY = 4;
+
+/**
+ * Persist the promoted winner in the shared country-group state so later
+ * `pickBestNodeWithHysteresis` calls (including the ones made by the TUN
+ * signature / target resolution) keep the incumbent instead of flapping back
+ * to a merely similar node. The setter is optional so older shared builds that
+ * do not export it keep working unchanged.
+ */
+const setCountryWinnerId = (
+  countryGroupsModule as {
+    setCountryWinnerId?: (code: string, nodeId: string | null) => void;
+  }
+).setCountryWinnerId;
 
 /** Deduplicate active country:<CODE> groups and pinned node IDs across tabs, rules, and TUN default. */
 export function collectActiveTargets(
@@ -174,6 +188,7 @@ export class CountryHealthMonitor {
   private timer?: NodeJS.Timeout;
   private intervalMinutes = 5;
   private inFlight: Promise<HealthCheckResult> | null = null;
+  private readonly pendingSpecificCountries = new Set<string>();
   private startupRetryTimer?: NodeJS.Timeout;
   private startupRetryCount = 0;
 
@@ -210,6 +225,7 @@ export class CountryHealthMonitor {
       clearTimeout(this.startupRetryTimer);
       this.startupRetryTimer = undefined;
     }
+    this.pendingSpecificCountries.clear();
     this.startupRetryCount = 0;
   }
 
@@ -218,6 +234,11 @@ export class CountryHealthMonitor {
     specificCountryCode?: string,
   ): Promise<HealthCheckResult> {
     if (this.inFlight) {
+      // A scheduled full check may already be probing this country, but a
+      // caller that asked for one specific country must not be silently
+      // swallowed by the in-flight coalescing: remember it and re-run once the
+      // current pass finishes.
+      if (specificCountryCode) this.pendingSpecificCountries.add(specificCountryCode);
       return this.inFlight;
     }
 
@@ -225,9 +246,20 @@ export class CountryHealthMonitor {
       if (this.inFlight === run) {
         this.inFlight = null;
       }
+      this.flushPendingSpecificCountries(reason);
     });
     this.inFlight = run;
     return run;
+  }
+
+  /** Re-run checks for countries that arrived while one was already in flight. */
+  private flushPendingSpecificCountries(reason: HealthCheckReason): void {
+    if (this.pendingSpecificCountries.size === 0) return;
+    const pending = [...this.pendingSpecificCountries];
+    this.pendingSpecificCountries.clear();
+    for (const code of pending) {
+      void this.checkNow(reason, code).catch(() => {});
+    }
   }
 
   private async executeCheck(
@@ -369,6 +401,7 @@ export class CountryHealthMonitor {
     let mergedNodes = this.options.mergeNodes(updatedById);
 
     const switchedCountries: string[] = [];
+    const exitIpLookups: ProxyNode[] = [];
     for (const code of countryCodes) {
       const matching = mergedNodes.filter((n) => detectNodeCountry(n).code === code);
       const oldWinnerId = beforeWinnerByCountry.get(code);
@@ -377,6 +410,11 @@ export class CountryHealthMonitor {
         oldWinnerId,
         FAILOVER_LATENCY_THRESHOLD_MS,
       );
+      // Publish the hysteresis result so later selections do not immediately
+      // fall back to a marginally faster (but not meaningfully better) node.
+      if (typeof setCountryWinnerId === 'function') {
+        setCountryWinnerId(code, newWinner ? newWinner.id : null);
+      }
       if (newWinner && newWinner.id !== oldWinnerId) {
         switchedCountries.push(code);
         this.options.onLog?.(
@@ -385,11 +423,19 @@ export class CountryHealthMonitor {
         );
       }
       if (newWinner && !newWinner.testError && !newWinner.exitIp && this.options.lookupExitIp) {
-        const enriched = await this.options.lookupExitIp(newWinner.id).catch(() => null);
-        if (enriched) {
-          mergedNodes = this.options.getNodes();
-        }
+        exitIpLookups.push(newWinner);
       }
+    }
+
+    if (exitIpLookups.length > 0 && this.options.lookupExitIp) {
+      const lookupExitIp = this.options.lookupExitIp;
+      // Probe the winners of all switched/active countries concurrently instead
+      // of serially awaiting every lookup inside the selection loop.
+      await runWithConcurrency(exitIpLookups, PROBE_CONCURRENCY, (node) =>
+        lookupExitIp(node.id).catch(() => null),
+      );
+      // Pick up all enrichment results in one refresh after every lookup landed.
+      mergedNodes = this.options.getNodes();
     }
 
     const latestTargets = this.options.getActiveTargets();

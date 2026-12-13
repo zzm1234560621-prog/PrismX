@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import type { EnvProxyEntry, SystemProxyStatus } from '../../shared/types';
 
 const INTERNET_SETTINGS_KEY = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+const INTERNET_SETTINGS_REG_PATH = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 
 /** networksetup lives in /usr/sbin, which is not always on the PATH of a bundled app. */
 const MAC_NETWORKSETUP = '/usr/sbin/networksetup';
@@ -57,6 +58,71 @@ function runCommand(file: string, args: string[], timeoutMs = 8000): Promise<str
   });
 }
 
+interface RegValue {
+  type: string;
+  data: string;
+}
+
+/**
+ * Run a native `reg.exe query` (cheap compared to spawning powershell.exe) and
+ * resolve with its stdout. Rejects with the child-process error so callers can
+ * distinguish a missing key (numeric exit code) from a spawn failure.
+ */
+function runRegQuery(keyPath: string, timeoutMs = 8000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'reg.exe',
+      ['query', keyPath],
+      { timeout: timeoutMs, windowsHide: true, encoding: 'utf8', maxBuffer: 1024 * 1024 },
+      (error, stdout, stderr) => {
+        if (error) {
+          const failure = new Error((stderr && stderr.trim()) || error.message) as Error & {
+            code?: string | number;
+          };
+          failure.code = (error as NodeJS.ErrnoException & { code?: string | number }).code;
+          reject(failure);
+          return;
+        }
+        resolve(typeof stdout === 'string' ? stdout : String(stdout ?? ''));
+      },
+    );
+  });
+}
+
+/**
+ * Parse `reg.exe query <key>` output. Each value line looks like:
+ *
+ *     ProxyServer    REG_SZ    http=127.0.0.1:10808
+ *
+ * Names are matched case-insensitively (registry semantics); the returned map
+ * is keyed by lower-cased value name.
+ */
+function parseRegQueryOutput(output: string): Map<string, RegValue> {
+  const values = new Map<string, RegValue>();
+  for (const rawLine of output.split(/\r?\n/)) {
+    const match = rawLine.match(/^\s+(.+?)\s+(REG_[A-Z_]+)(?:\s+(.*))?$/);
+    if (!match) continue;
+    const name = match[1].trim();
+    if (!name) continue;
+    values.set(name.toLowerCase(), {
+      type: match[2].toUpperCase(),
+      data: match[3] ?? '',
+    });
+  }
+  return values;
+}
+
+/** Read all values of a key; an absent key yields an empty map, spawn failures throw. */
+async function queryRegValues(keyPath: string): Promise<Map<string, RegValue>> {
+  try {
+    return parseRegQueryOutput(await runRegQuery(keyPath));
+  } catch (error) {
+    // reg.exe exits with code 1 when the key (or value) does not exist.
+    if (typeof (error as { code?: unknown }).code === 'number') return new Map();
+    throw error;
+  }
+}
+
 const PROXY_ENV_KEYS = [
   'HTTP_PROXY',
   'HTTPS_PROXY',
@@ -91,10 +157,37 @@ export function collectProcessEnvProxies(
   return entries;
 }
 
-async function readWindowsEnvProxies(): Promise<EnvProxyEntry[]> {
-  const processEntries = collectProcessEnvProxies(process.env);
-  if (process.platform !== 'win32') return processEntries;
+interface RegEnvScope {
+  scope: 'machine' | 'user';
+  key: string;
+}
 
+const REG_ENV_SCOPES: readonly RegEnvScope[] = [
+  { scope: 'machine', key: 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment' },
+  { scope: 'user', key: 'HKCU\\Environment' },
+];
+
+/** Read the machine/user proxy env vars through the native `reg.exe`. */
+async function readRegistryEnvProxiesViaReg(): Promise<EnvProxyEntry[]> {
+  const perScope = await Promise.all(
+    REG_ENV_SCOPES.map(async ({ scope, key }) => {
+      const values = await queryRegValues(key);
+      const entries: EnvProxyEntry[] = [];
+      for (const name of REG_PROXY_ENV_KEYS) {
+        const value = values.get(name.toLowerCase())?.data.trim() ?? '';
+        if (value) entries.push({ name, value, scope });
+      }
+      return entries;
+    }),
+  );
+
+  const entries: EnvProxyEntry[] = [];
+  for (const scopeEntries of perScope) entries.push(...scopeEntries);
+  return entries;
+}
+
+/** Fallback used only when `reg.exe` itself fails to run. */
+async function readRegistryEnvProxiesViaPowerShell(): Promise<EnvProxyEntry[]> {
   const keysLiteral = REG_PROXY_ENV_KEYS.map(psSingleQuote).join(',');
   const script = [
     '$out = @()',
@@ -134,6 +227,21 @@ async function readWindowsEnvProxies(): Promise<EnvProxyEntry[]> {
     // Ignore registry read failure and fall back to process env vars.
   }
 
+  return registryEntries;
+}
+
+async function readWindowsEnvProxies(): Promise<EnvProxyEntry[]> {
+  const processEntries = collectProcessEnvProxies(process.env);
+  if (process.platform !== 'win32') return processEntries;
+
+  let registryEntries: EnvProxyEntry[];
+  try {
+    registryEntries = await readRegistryEnvProxiesViaReg();
+  } catch {
+    // `reg.exe` is missing or failed unexpectedly: fall back to the PowerShell read.
+    registryEntries = await readRegistryEnvProxiesViaPowerShell();
+  }
+
   // Merge in priority order: machine > user > process, deduplicating on (upperName, value).
   const ordered: EnvProxyEntry[] = [];
   const seen = new Set<string>();
@@ -159,10 +267,25 @@ function psSingleQuote(value: string): string {
 // Windows — Registry + WinINet notification (unchanged behaviour)
 // ---------------------------------------------------------------------------
 
-async function readWindowsProxy(): Promise<{ enabled: boolean; server: string; autoConfigUrl: string }> {
-  if (process.platform !== 'win32') {
-    return { enabled: false, server: '', autoConfigUrl: '' };
-  }
+function readProxyStateFromRegValues(values: Map<string, RegValue>): {
+  enabled: boolean;
+  server: string;
+  autoConfigUrl: string;
+} {
+  const proxyEnable = values.get('proxyenable')?.data.trim() ?? '';
+  const numeric = proxyEnable ? Number(proxyEnable) : Number.NaN;
+  return {
+    enabled: Number.isFinite(numeric) && numeric === 1,
+    server: values.get('proxyserver')?.data.trim() ?? '',
+    autoConfigUrl: values.get('autoconfigurl')?.data.trim() ?? '',
+  };
+}
+
+async function readWindowsProxyViaPowerShell(): Promise<{
+  enabled: boolean;
+  server: string;
+  autoConfigUrl: string;
+}> {
   const script = [
     `$p = Get-ItemProperty -Path ${psSingleQuote(INTERNET_SETTINGS_KEY)} -ErrorAction SilentlyContinue`,
     '$en = if ($p -and $p.ProxyEnable -eq 1) { $true } else { $false }',
@@ -182,6 +305,19 @@ async function readWindowsProxy(): Promise<{ enabled: boolean; server: string; a
     };
   } catch {
     return { enabled: false, server: '', autoConfigUrl: '' };
+  }
+}
+
+async function readWindowsProxy(): Promise<{ enabled: boolean; server: string; autoConfigUrl: string }> {
+  if (process.platform !== 'win32') {
+    return { enabled: false, server: '', autoConfigUrl: '' };
+  }
+  try {
+    // Polling response path: one cheap `reg.exe query` instead of a powershell.exe spawn.
+    return readProxyStateFromRegValues(await queryRegValues(INTERNET_SETTINGS_REG_PATH));
+  } catch {
+    // `reg.exe` is missing or failed unexpectedly: fall back to PowerShell.
+    return readWindowsProxyViaPowerShell();
   }
 }
 
