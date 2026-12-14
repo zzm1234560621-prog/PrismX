@@ -304,6 +304,11 @@ jobs:
           - **自动更新**：内置更新器按架构严格匹配安装包，请下载与你的机器架构一致的版本，否则更新会被跳过并提示无可用安装包。
 
           ### Highlights / 更新亮点
+          - **1.6.16 — 软件分流（TUN）深度重构：直连 0ms 免嗅探、DNS 彻底解耦、国家自动组实时选路与环境自检**:
+            - **消除直连软件 100ms 嗅探卡顿**: 仅对端口 53 执行 DNS 协议嗅探与劫持（消除 \`bad header bits\` / \`bad question size\` 刷屏）；默认直连模式下将非 FakeIP 显式直连规则前置 0ms 放行，并用 \`logical(or)\` 将 \`sniff\` 严格限定在 FakeIP、代理规则进程与接管端口，微信 MMTLS、QQ、B站、游戏等直连连接彻底告别发粘。
+            - **修复 \`Real-IP\` 模式国内 CDN 被海外 DoH 拖慢/黑屏**: 扩充国内主流 CDN/PCDN 后缀（B 站 \`bilivideo.cn\`/\`mcdn.bilivideo.cn\`/\`szbdyd.com\`、阿里云/腾讯云/华为云/网宿/金山/七牛/SteamCN 等）；\`Real-IP\` + 默认直连下不再将未知 \`svchost.exe\` 查询兜底发往海外 \`1.1.1.1\`，改为国内与未知查询走 \`local-dns\`、仅代理进程与常见海外域名走远程 DoH。
+            - **\`auto-XX\` 国家组协议多样性、动态同步与精准清理旧慢连接**: 候选池扩大至 10 个并保障 Hysteria2 / VLESS / Trojan 协议多样性与未测速探索位；\`auto-XX\` 升级为 \`selector\` 包装 \`urltest\`，支持 Clash API 零重启手动切换与「重测并清理旧慢连接」（只断旧慢代理连接，不碰直连）；\`nodes:testAll\` 与健康巡检纳入组成员 ID 签名并带防抖同步。
+            - **进程防漏、多虚拟网卡共存与可观测性升级**: Windows 完整路径规则自动覆盖外部伴生进程（\`WeChatAppEx.exe\`、\`language_server_windows_x64.exe\`、\`steamwebhelper.exe\` 等）；FakeIP 模式下为瞬时 \`unknown\` 进程海外连接增加防漏兜底并在连接表高亮告警；TUN 排除 Tailscale/APIPA/多播网段；新增「网络环境自检」、Win11 协议栈/MTU 推荐配置一键恢复、TUN 重载状态反馈及 \`tun-core.log\` 5MB 自动轮转。
           - **1.6.15 — 全链路算法修复、主进程与前端性能重构、自动更新与 MCP 加固**:
             - **核心选路/测速/订阅与唤醒修复**: 稳定 \`urltest\` 成员顺序消除每 5 分钟 TUN 无故断网；国家组迟滞选路真正生效，修复 \`Ukraine/Fukuoka/Busan\` 等国家正则误判与多流测速卡死流失真；订阅刷新保留节点 ID/端口与历史测速且无变动跳过重启；修复睡眠唤醒空网关负缓存与 Windows \`ping\` 假阳性。
             - **主进程与指纹性能重构**: 每 HTTP 请求改 \`WeakMap\` O(1) 缓存请求头，消除全量遍历与重复指纹计算；解耦 GPU/CPU 核数绑定并修复 \`window.chrome\` 终极隐身补丁死代码；\`StateStore\` 改异步防抖落盘、分区 GC 保护持久化 Profile、Windows 代理探测改原生 \`reg.exe\`、规则变更 600ms 防抖合并 TUN 重载。
