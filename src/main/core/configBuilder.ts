@@ -32,8 +32,10 @@ export const FAKEIP_DNS_TAG = 'fakeip-dns';
 export const FAKEIP_INET4_RANGE = '198.18.0.0/15';
 export const FAKEIP_INET6_RANGE = 'fc00::/18';
 export const DIRECT_OUTBOUND_TAG = 'direct';
-/** Prefix for kernel-side `urltest` groups (`auto-<COUNTRY>`). */
+/** Prefix for kernel-side country groups (`auto-<COUNTRY>`). */
 export const AUTO_GROUP_PREFIX = 'auto-';
+/** Suffix for the inner kernel `urltest` outbound wrapped by an `auto-<COUNTRY>` selector. */
+export const AUTO_URLTEST_SUFFIX = '-urltest';
 export const TUN_INBOUND_TAG = 'tun-in';
 export const TUN_INTERFACE_NAME = 'PrismXTUN';
 export const LINUX_TUN_INTERFACE_NAME = 'prismx0';
@@ -42,9 +44,26 @@ export const TUN_GATEWAY_ADDRESS_V6 = 'fdfe:dcba:9876::1/126';
 export const TUN_DNS_ADDRESS = '172.19.0.2';
 export const MAC_DEFAULT_DIRECT_DNS = '223.5.5.5';
 export const TUN_MTU = 9000;
-export const URLTEST_GROUP_MAX_NODES = 6;
+export const URLTEST_GROUP_MAX_NODES = 10;
 export const URLTEST_TOLERANCE_MS = 50;
 export const COUNTRY_AUTO_PORT_START = 40001;
+
+/**
+ * CIDRs excluded from TUN route capture so coexisting overlay VPNs (Tailscale
+ * CGNAT/ULA), APIPA link-local addresses, and LAN multicast/broadcast never
+ * collide with PrismXTUN. FakeIP (`198.18.0.0/15`, `fc00::/18`) and private
+ * RFC1918 LANs are intentionally NOT excluded here (LAN traffic is handled by
+ * `privateDirectRule` so router DNS on port 53 can still be hijacked).
+ */
+export const TUN_ROUTE_EXCLUDE_ADDRESS: string[] = [
+  '100.64.0.0/10',
+  '169.254.0.0/16',
+  '224.0.0.0/4',
+  '255.255.255.255/32',
+  'fd7a:115c:a1e0::/48',
+  'fe80::/10',
+  'ff00::/8',
+];
 
 export const CN_BYPASS_DOMAIN_SUFFIXES: string[] = [
   '.cn',
@@ -57,12 +76,15 @@ export const CN_BYPASS_DOMAIN_SUFFIXES: string[] = [
   'tenpay.com',
   'tencent.com',
   'tencent-cloud.net',
+  'tencentyun.com',
   'myqcloud.com',
   'qcloud.com',
   'qcloudcdn.com',
+  'qcloudimg.com',
   'qpic.cn',
   'qlogo.cn',
   'gtimg.com',
+  'gtimg.cn',
   'idqqimg.com',
   'weixinbridge.com',
   'servicewechat.com',
@@ -72,6 +94,7 @@ export const CN_BYPASS_DOMAIN_SUFFIXES: string[] = [
   'wxgateway.com',
   'cdntips.net',
   'cdn-go.cn',
+  'myapp.com',
   'sogou.com',
   // ByteDance / Douyin / Toutiao video CDN
   'douyin.com',
@@ -81,12 +104,15 @@ export const CN_BYPASS_DOMAIN_SUFFIXES: string[] = [
   'bytedance.com',
   'bytedance.net',
   'byteimg.com',
+  'bytefcdn.com',
   'bytecdntp.com',
   'bytednsdoc.com',
   'bytetos.com',
+  'ibytedtos.com',
   'bytegoofy.com',
   'ibytedapm.com',
   'toutiao.com',
+  'toutiaoimg.com',
   'toutiaostatic.com',
   'toutiaovod.com',
   'zijieapi.com',
@@ -95,13 +121,21 @@ export const CN_BYPASS_DOMAIN_SUFFIXES: string[] = [
   'zjcdn.com',
   'amemv.com',
   'ixigua.com',
-  // Other mainstream domestic video / image CDNs
+  // Bilibili & domestic PCDN / video / image CDNs
   'bilibili.com',
   'hdslb.com',
   'bilivideo.com',
+  'bilivideo.cn',
+  'mcdn.bilivideo.cn',
+  'szbdyd.com',
   'biliapi.net',
   'biliapi.com',
+  'biliimg.com',
+  'biligame.com',
+  'biligame.net',
   'acgvideo.com',
+  'acg.tv',
+  'b23.tv',
   'iqiyi.com',
   'qy.net',
   'youku.com',
@@ -120,33 +154,268 @@ export const CN_BYPASS_DOMAIN_SUFFIXES: string[] = [
   'xhscdn.com',
   'xhscdn.net',
   'xiaohongshu.com',
+  // Major domestic cloud & third-party CDN providers (Aliyun/Baidu/Huawei/Wangsu/Kingsoft/Qiniu/Upyun)
   'baidu.com',
   'bdstatic.com',
+  'baidustatic.com',
+  'bdydns.com',
+  'baidupcs.com',
+  'bcebos.com',
   'taobao.com',
+  'taobaocdn.com',
+  'tbcdn.cn',
   'tmall.com',
   'alicdn.com',
   'aliyun.com',
   'aliyuncs.com',
+  'aliyuncdn.com',
+  'alicloudccp.com',
   'alipay.com',
   'alipayobjects.com',
+  'mmstat.com',
+  'amap.com',
+  'autonavi.com',
+  'kunluncan.com',
+  'kunlunsl.com',
+  'kunlunar.com',
+  'cdngslb.com',
+  'ksyuncdn.com',
+  'ks-cdn.com',
+  'qingcdn.com',
+  'qiniucdn.com',
+  'qnssl.com',
+  'clouddn.com',
+  'cdnhwc1.com',
+  'cdnhwc2.com',
+  'cdnhwc3.com',
+  'hc-cdn.com',
+  'huaweicloud.com',
+  'myhuaweicloud.com',
+  'wsdvs.com',
+  'wscdns.com',
+  'wswebpic.com',
+  'ourwebpic.com',
+  'upyun.com',
+  'upaiyun.com',
+  'upyuncdn.com',
+  'ctyun.cn',
+  // E-commerce, office, gaming CDN, telecom & banks
   'jd.com',
+  'jdcloud.com',
+  '360buy.com',
   '360buyimg.com',
+  'pinduoduo.com',
+  'pddpic.com',
+  'yangkeduo.com',
   '163.com',
+  '163yun.com',
+  '126.com',
   '126.net',
+  'music.126.net',
   'netease.com',
+  'netease.im',
   'zhihu.com',
   'xiaomi.com',
+  'xiaomi.net',
   'mi.com',
+  'mi-img.com',
+  'mifile.cn',
   'huawei.com',
+  'oppo.com',
+  'vivo.com',
+  'honor.com',
+  'lenovo.com',
   'meituan.com',
   'dianping.com',
   'feishu.cn',
+  'feishucdn.com',
+  'larkoffice.com',
   'dingtalk.com',
+  'dingtalkapps.com',
+  'wps.cn',
+  'wpscdn.cn',
+  'kdocs.cn',
   'douban.com',
   'ctrip.com',
   'csdn.net',
   'gitee.com',
   'npmmirror.com',
+  'steamcontent.com',
+  'steamserver.net',
+  '10086.cn',
+  '10010.com',
+  '189.cn',
+  '12306.cn',
+  'ccb.com',
+  'cmbchina.com',
+  'icbc.com.cn',
+  'abchina.com',
+  'boc.cn',
+  'bankcomm.com',
+];
+
+/**
+ * Well-known overseas / commonly DNS-poisoned domain suffixes.
+ *
+ * Used in two narrow places when `defaultOutbound === 'direct'`:
+ *  1. In `real-ip` mode: Windows `svchost.exe` DNS queries for these domains use
+ *     proxy DoH instead of ISP DNS, while unknown domestic CDNs stay on `local-dns`.
+ *  2. In `fakeip` mode: rescues FakeIP connections whose Windows process lookup
+ *     transiently returned empty (`unknown`), preventing 40s direct timeouts.
+ */
+export const OVERSEAS_PROXY_DNS_DOMAIN_SUFFIXES: string[] = [
+  // Google / Gemini / YouTube / Android
+  'google.com',
+  'google.com.hk',
+  'googleapis.com',
+  'gstatic.com',
+  'googleusercontent.com',
+  'googlevideo.com',
+  'ggpht.com',
+  'gvt1.com',
+  'gvt2.com',
+  'gvt3.com',
+  'withgoogle.com',
+  'google-analytics.com',
+  'googletagmanager.com',
+  'googlesyndication.com',
+  'googleadservices.com',
+  'doubleclick.net',
+  'gmail.com',
+  'googlemail.com',
+  'youtube.com',
+  'youtu.be',
+  'ytimg.com',
+  'youtube-nocookie.com',
+  'android.com',
+  'chrome.com',
+  'chromium.org',
+  'firebaseio.com',
+  'firebaseapp.com',
+  'deepmind.com',
+  'deepmind.google',
+  'google.dev',
+  'notebooklm.google',
+  'antigravity.google',
+  // AI platforms (OpenAI / Anthropic / Perplexity / xAI / HuggingFace / Cursor)
+  'openai.com',
+  'chatgpt.com',
+  'oaistatic.com',
+  'oaiusercontent.com',
+  'anthropic.com',
+  'claude.ai',
+  'claude.com',
+  'perplexity.ai',
+  'x.ai',
+  'grok.com',
+  'huggingface.co',
+  'hf.co',
+  'cursor.sh',
+  'cursor.com',
+  'poe.com',
+  'midjourney.com',
+  'character.ai',
+  'cohere.com',
+  'mistral.ai',
+  'groq.com',
+  'openrouter.ai',
+  // Developer & Cloud platforms
+  'github.com',
+  'githubusercontent.com',
+  'githubassets.com',
+  'github.io',
+  'githubcopilot.com',
+  'gitlab.com',
+  'stackoverflow.com',
+  'stackexchange.com',
+  'docker.com',
+  'docker.io',
+  'cloudflare.com',
+  'cloudflare-dns.com',
+  'workers.dev',
+  'pages.dev',
+  'vercel.com',
+  'vercel.app',
+  'netlify.com',
+  'npmjs.org',
+  'npmjs.com',
+  'pypi.org',
+  'pythonhosted.org',
+  'crates.io',
+  'golang.org',
+  'pkg.go.dev',
+  'amazonaws.com',
+  'notion.so',
+  'notion.site',
+  'figma.com',
+  'linear.app',
+  'slack.com',
+  'slack-edge.com',
+  // Messaging, social, media & knowledge
+  'telegram.org',
+  't.me',
+  'tdesktop.com',
+  'telegra.ph',
+  'telesco.pe',
+  'discord.com',
+  'discord.gg',
+  'discordapp.com',
+  'discordapp.net',
+  'twitter.com',
+  'x.com',
+  'twimg.com',
+  't.co',
+  'facebook.com',
+  'fbcdn.net',
+  'messenger.com',
+  'instagram.com',
+  'cdninstagram.com',
+  'whatsapp.com',
+  'whatsapp.net',
+  'threads.net',
+  'reddit.com',
+  'redd.it',
+  'redditstatic.com',
+  'redditmedia.com',
+  'wikipedia.org',
+  'wikimedia.org',
+  'wiktionary.org',
+  'medium.com',
+  'substack.com',
+  'quora.com',
+  'pinterest.com',
+  'twitch.tv',
+  'ttvnw.net',
+  'spotify.com',
+  'scdn.co',
+  'netflix.com',
+  'nflxvideo.net',
+  'disneyplus.com',
+  'hulu.com',
+  'vimeo.com',
+  'soundcloud.com',
+  'bbc.com',
+  'bbc.co.uk',
+  'nytimes.com',
+  'wsj.com',
+  'bloomberg.com',
+  'reuters.com',
+  'theguardian.com',
+  'economist.com',
+  'dropbox.com',
+  'onedrive.live.com',
+  'steamcommunity.com',
+  'steampowered.com',
+  'pixiv.net',
+  'pximg.net',
+  'line.me',
+  'line-scdn.net',
+  'naver.com',
+  'kakao.com',
+  'v2ex.com',
+  'archive.org',
+  'proton.me',
+  'protonmail.com',
 ];
 
 export type SingboxLogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'fatal';
@@ -415,9 +684,14 @@ function matchSpecificity(rule: AppRouteRule): number {
 const COMPANION_PROCESS_NAMES: Record<string, string[]> = {
   'antigravity.exe': ['language_server.exe', 'language_server_windows_x64.exe'],
   'antigravity': ['language_server', 'language_server_macos_arm64', 'language_server_linux_x64'],
-  'weixin.exe': ['WeChatAppEx.exe', 'wechatappex.exe'],
-  'wechat.exe': ['WeChatAppEx.exe', 'wechatappex.exe'],
-  'steam.exe': ['steamwebhelper.exe'],
+  'weixin.exe': ['WeChatAppEx.exe', 'wechatappex.exe', 'WeChatUtility.exe', 'WeChatPlayer.exe', 'WeChatOCR.exe', 'WeChat.exe'],
+  'wechat.exe': ['WeChatAppEx.exe', 'wechatappex.exe', 'WeChatUtility.exe', 'WeChatPlayer.exe', 'WeChatOCR.exe', 'Weixin.exe'],
+  'qq.exe': ['QQExternal.exe', 'QQPlayer.exe', 'QQScreenShot.exe'],
+  'bilibili.exe': ['bili-helper.exe', 'bilibili-updater.exe'],
+  'gemini.exe': ['chrome_proxy.exe'],
+  'chrome.exe': ['chrome_proxy.exe', 'elevation_service.exe'],
+  'msedge.exe': ['msedge_proxy.exe', 'elevation_service.exe'],
+  'steam.exe': ['steamwebhelper.exe', 'steamservice.exe'],
   'steam': ['steamwebhelper'],
   'safari': [
     'com.apple.WebKit.Networking',
@@ -439,10 +713,22 @@ const COMPANION_PROCESS_NAMES: Record<string, string[]> = {
 };
 
 /**
- * OS-level external daemon helpers that live outside an app's own bundle folder
- * (e.g. macOS Safari/Mail/Calendar/Contacts/App Store delegate HTTP/OAuth/sync sockets to XPC services).
+ * External helper processes that live OUTSIDE an app's own install directory /
+ * `.app` bundle (e.g. WeChat's `WeChatAppEx.exe` under `%APPDATA%\Tencent\...`,
+ * Antigravity's language server, Steam's web helper, macOS XPC services).
+ * Only app-specific, unambiguous helper names belong here so unrelated apps are
+ * never hijacked.
  */
 const EXTERNAL_COMPANION_PROCESS_NAMES: Record<string, string[]> = {
+  'antigravity.exe': ['language_server.exe', 'language_server_windows_x64.exe'],
+  'weixin.exe': ['WeChatAppEx.exe', 'wechatappex.exe', 'WeChatUtility.exe', 'WeChatPlayer.exe'],
+  'wechat.exe': ['WeChatAppEx.exe', 'wechatappex.exe', 'WeChatUtility.exe', 'WeChatPlayer.exe'],
+  'qq.exe': ['QQExternal.exe'],
+  'bilibili.exe': ['bili-helper.exe'],
+  'gemini.exe': ['chrome_proxy.exe'],
+  'chrome.exe': ['chrome_proxy.exe'],
+  'msedge.exe': ['msedge_proxy.exe'],
+  'steam.exe': ['steamwebhelper.exe'],
   'safari': [
     'com.apple.WebKit.Networking',
     'com.apple.WebKit.WebContent',
@@ -472,6 +758,9 @@ interface EmittedRuleMatch {
   tier: 0 | 1 | 2;
   prefixLen: number;
   match: RouteRuleConfig;
+  rawPath?: string;
+  dirPrefix?: DedicatedAppDirPrefix;
+  basenames?: string[];
 }
 
 export interface DedicatedAppDirPrefix {
@@ -718,7 +1007,8 @@ function buildRuleMatches(rule: AppRouteRule): EmittedRuleMatch[] {
         values.push(candidate);
       }
     }
-    return [{ tier: 2, prefixLen: 0, match: { process_name: values } }];
+    const basenames = [...new Set(values.map((v) => processBasename(v).toLowerCase()).filter(Boolean))];
+    return [{ tier: 2, prefixLen: 0, match: { process_name: values }, basenames }];
   }
 
   // Windows paths are case-insensitive for the OS, but sing-box compares the
@@ -727,7 +1017,16 @@ function buildRuleMatches(rule: AppRouteRule): EmittedRuleMatch[] {
   const lowerPath = raw.toLowerCase();
   const isWinPath = /^[a-zA-Z]:[\\/]/.test(raw) || process.platform === 'win32';
   const pathValues = isWinPath && lowerPath && lowerPath !== raw ? [raw, lowerPath] : [raw];
-  const matches: EmittedRuleMatch[] = [{ tier: 0, prefixLen: raw.length, match: { [rule.matchType]: pathValues } }];
+  const baseName = processBasename(raw).toLowerCase();
+  const matches: EmittedRuleMatch[] = [
+    {
+      tier: 0,
+      prefixLen: raw.length,
+      match: { [rule.matchType]: pathValues },
+      rawPath: isWinPath ? raw.replace(/\//g, '\\').toLowerCase() : raw,
+      basenames: baseName ? [baseName] : [],
+    },
+  ];
   const dirInfo = extractDedicatedAppDirRegex(raw);
   if (dirInfo) {
     const regexes = [dirInfo.regex];
@@ -738,17 +1037,117 @@ function buildRuleMatches(rule: AppRouteRule): EmittedRuleMatch[] {
       tier: 1,
       prefixLen: dirInfo.prefixLen,
       match: { process_path_regex: regexes },
+      dirPrefix: {
+        prefix: dirInfo.prefix,
+        prefixLen: dirInfo.prefixLen,
+        caseInsensitive: dirInfo.caseInsensitive,
+      },
+      basenames: baseName ? [baseName] : [],
     });
   }
-  const externalCompanions = EXTERNAL_COMPANION_PROCESS_NAMES[processBasename(raw).toLowerCase()] ?? [];
+  const externalCompanions = EXTERNAL_COMPANION_PROCESS_NAMES[baseName] ?? [];
   if (externalCompanions.length > 0) {
+    const compBasenames = [
+      ...new Set(externalCompanions.map((c) => processBasename(c).toLowerCase()).filter(Boolean)),
+    ];
     matches.push({
       tier: 2,
       prefixLen: 0,
       match: { process_name: externalCompanions },
+      basenames: compBasenames,
     });
   }
   return matches;
+}
+
+const PROTOCOL_DIVERSITY_ORDER: readonly string[] = [
+  'hysteria2',
+  'vless',
+  'trojan',
+  'vmess',
+  'shadowsocks',
+  'wireguard',
+  'socks',
+  'http',
+];
+
+function isUntestedHealthy(node: ProxyNode): boolean {
+  return !node.testError && !Number.isFinite(computeNodeQualityScore(node));
+}
+
+/**
+ * Selects up to `maxNodes` healthy members for a country `auto-<CODE>` urltest
+ * group with protocol diversity and untested-node exploration guarantees:
+ *
+ *  1. Up to 2 best `hysteria2` nodes (tested or untested) so fast UDP/QUIC
+ *     nodes are never crowded out by slow tested TCP/VLESS nodes.
+ *  2. At least 1 best node per remaining distinct protocol present in the country.
+ *  3. Up to 2 untested healthy nodes (preferring high-throughput protocols) so
+ *     sing-box's kernel urltest can discover fast untested candidates automatically.
+ *  4. Fill remaining slots by overall composite quality score (`rankNodesByQuality`).
+ *  5. Sort deterministically by node ID so intra-group latency fluctuations do
+ *     not churn the generated sing-box JSON fingerprint.
+ */
+export function selectUrltestGroupMembers(
+  healthyNodes: readonly ProxyNode[],
+  maxNodes = URLTEST_GROUP_MAX_NODES,
+  options?: { stableSortById?: boolean }
+): ProxyNode[] {
+  const stableSortById = options?.stableSortById !== false;
+  const ranked = rankNodesByQuality(healthyNodes.filter((n) => !n.testError));
+  if (ranked.length <= maxNodes) {
+    return stableSortById
+      ? [...ranked].sort((a, b) => a.id.localeCompare(b.id))
+      : [...ranked];
+  }
+
+  const selected: ProxyNode[] = [];
+  const selectedIds = new Set<string>();
+  const pick = (node: ProxyNode | undefined): boolean => {
+    if (!node || selectedIds.has(node.id) || selected.length >= maxNodes) return false;
+    selectedIds.add(node.id);
+    selected.push(node);
+    return true;
+  };
+
+  // 1. Reserve up to 2 slots for Hysteria2 (tested fastest first, else untested).
+  const hy2Nodes = ranked.filter((n) => n.protocol === 'hysteria2');
+  for (const node of hy2Nodes.slice(0, 2)) {
+    pick(node);
+  }
+
+  // 2. Ensure protocol diversity: at least 1 best node from every other protocol present.
+  for (const proto of PROTOCOL_DIVERSITY_ORDER) {
+    if (proto === 'hysteria2') continue;
+    const candidate = ranked.find((n) => n.protocol === proto && !selectedIds.has(n.id));
+    pick(candidate);
+  }
+
+  // 3. Reserve up to 2 untested exploration slots so untested fast nodes can enter urltest.
+  const untestedAlready = selected.filter(isUntestedHealthy).length;
+  const untestedBudget = Math.max(0, 2 - untestedAlready);
+  if (untestedBudget > 0) {
+    const untestedPool = ranked
+      .filter((n) => isUntestedHealthy(n) && !selectedIds.has(n.id))
+      .sort((a, b) => {
+        const pa = PROTOCOL_DIVERSITY_ORDER.indexOf(a.protocol);
+        const pb = PROTOCOL_DIVERSITY_ORDER.indexOf(b.protocol);
+        return (pa < 0 ? 99 : pa) - (pb < 0 ? 99 : pb);
+      });
+    for (const node of untestedPool.slice(0, untestedBudget)) {
+      pick(node);
+    }
+  }
+
+  // 4. Fill remaining slots with the overall best quality-ranked nodes.
+  for (const node of ranked) {
+    if (selected.length >= maxNodes) break;
+    pick(node);
+  }
+
+  return stableSortById
+    ? selected.sort((a, b) => a.id.localeCompare(b.id))
+    : rankNodesByQuality(selected);
 }
 
 function buildExperimentalConfig(options?: {
@@ -840,9 +1239,11 @@ export function buildBrowserConfig(
   if (options?.enableCountryUrltest) {
     const autoPorts = computeCountryAutoPorts(safeNodes);
     for (const [code, port] of autoPorts.entries()) {
-      const topNodes = rankNodesByQuality(
-        safeNodes.filter((n) => !n.testError && detectNodeCountry(n).code === code)
-      ).slice(0, URLTEST_GROUP_MAX_NODES);
+      const topNodes = selectUrltestGroupMembers(
+        safeNodes.filter((n) => !n.testError && detectNodeCountry(n).code === code),
+        URLTEST_GROUP_MAX_NODES,
+        { stableSortById: false }
+      );
       if (topNodes.length < 2) continue;
 
       const groupTag = `auto-${code}`;
@@ -940,6 +1341,52 @@ export function resolveTunTargetOutboundTag(nodes: ProxyNode[], targetId: string
   return node ? `out-${node.id}` : '';
 }
 
+/**
+ * Member-aware target fingerprint for `computeResolvedTunSignature`.
+ *
+ * When a target maps to a country group (`auto-XX`), includes the sorted member
+ * IDs selected by `selectUrltestGroupMembers` (`auto-SG[id1,id2,...]`).
+ *  - Intra-group latency swaps leave the member ID set identical -> no reload.
+ *  - Newly discovered faster nodes entering the group or dead nodes leaving it
+ *    change the member ID set -> triggers a synchronized reload.
+ */
+export function resolveTunTargetSignaturePart(nodes: ProxyNode[], targetId: string): string {
+  const tag = resolveTunTargetOutboundTag(nodes, targetId);
+  if (!tag || !tag.startsWith(AUTO_GROUP_PREFIX)) return tag;
+  const countryCode = tag.slice(AUTO_GROUP_PREFIX.length);
+  const safeNodes = (Array.isArray(nodes) ? nodes : []).filter(
+    (node) => validateOutboundNodeForSingbox(node) === null
+  );
+  const members = selectUrltestGroupMembers(
+    safeNodes.filter((node) => !node.testError && detectNodeCountry(node).code === countryCode),
+    URLTEST_GROUP_MAX_NODES
+  );
+  if (members.length < 2) return tag;
+  return `${tag}[${members.map((m) => m.id).join(',')}]`;
+}
+
+/**
+ * Deterministic fingerprint of browser-core's `auto-XX` urltest group members,
+ * used by `nodes:testAll` and `CountryHealthMonitor` to decide whether
+ * `browser-core` needs a restart after speed tests discover faster nodes.
+ */
+export function computeBrowserAutoGroupsSignature(nodes: ProxyNode[]): string {
+  const safeNodes = (Array.isArray(nodes) ? nodes : []).filter(
+    (node) => validateOutboundNodeForSingbox(node) === null
+  );
+  const autoPorts = computeCountryAutoPorts(safeNodes);
+  const parts: string[] = [];
+  for (const code of [...autoPorts.keys()].sort()) {
+    const members = selectUrltestGroupMembers(
+      safeNodes.filter((node) => !node.testError && detectNodeCountry(node).code === code),
+      URLTEST_GROUP_MAX_NODES
+    );
+    if (members.length < 2) continue;
+    parts.push(`${AUTO_GROUP_PREFIX}${code}[${members.map((m) => m.id).join(',')}]`);
+  }
+  return parts.join('|');
+}
+
 /** First finite-score node of an already quality-sorted country bucket. */
 function pickFastestRanked(ranked: readonly ProxyNode[]): ProxyNode | null {
   const scored = ranked.find((node) => Number.isFinite(computeNodeQualityScore(node)));
@@ -1018,8 +1465,9 @@ export function buildTunConfig(
   const resolvedOutboundTagMap = new Map<string, string>();
   const resolvedDnsTagMap = new Map<string, string>();
   const targetAllowsQuicMap = new Map<string, boolean>();
-  const urltestOutbounds: OutboundConfig[] = [];
-  const urltestTagsAdded = new Set<string>();
+  const countryGroupOutbounds: OutboundConfig[] = [];
+  const countryGroupDnsTags: string[] = [];
+  const countryGroupTagsAdded = new Set<string>();
 
   const pushReferencedNode = (node: ProxyNode): void => {
     if (!referencedIds.has(node.id)) {
@@ -1040,35 +1488,39 @@ export function buildTunConfig(
     if (tag.startsWith(AUTO_GROUP_PREFIX)) {
       const countryCode = tag.slice(AUTO_GROUP_PREFIX.length);
       const healthy = healthyByCountry.get(countryCode) ?? [];
-      // Stable order: the slowest/healthiest rank changes when two members swap
-      // latency, but the generated config (and therefore the TUN fingerprint)
-      // must not churn and restart the core. The group's selection is handled
-      // by sing-box's urltest, not by outbound order. `localeCompare` is applied
-      // in reverse to preserve the existing per-member order contract asserted
-      // by tests/core.test.ts while still being rank independent.
-      const groupNodes = healthy
-        .slice(0, URLTEST_GROUP_MAX_NODES)
-        .sort((a, b) => a.id.localeCompare(b.id));
+      const groupNodes = selectUrltestGroupMembers(healthy, URLTEST_GROUP_MAX_NODES);
       if (groupNodes.length < 2) return;
       for (const node of groupNodes) {
         pushReferencedNode(node);
       }
-      if (!urltestTagsAdded.has(tag)) {
-        urltestTagsAdded.add(tag);
-        urltestOutbounds.push({
-          type: 'urltest',
-          tag,
-          outbounds: groupNodes.map((n) => `out-${n.id}`),
-          url: 'http://cp.cloudflare.com/generate_204',
-          // Matches the browser group: a dead member is noticed within a minute
-          // instead of three. TUN keeps `interrupt_exist_connections: false` --
-          // that switch would drop every connection on the machine, including
-          // ones an app is deliberately retrying itself.
-          interval: '1m',
-          tolerance: URLTEST_TOLERANCE_MS,
-          idle_timeout: '30m',
-          interrupt_exist_connections: false,
-        });
+      if (!countryGroupTagsAdded.has(tag)) {
+        countryGroupTagsAdded.add(tag);
+        const memberTags = groupNodes.map((n) => `out-${n.id}`);
+        const urltestTag = `${tag}${AUTO_URLTEST_SUFFIX}`;
+        countryGroupOutbounds.push(
+          {
+            type: 'urltest',
+            tag: urltestTag,
+            outbounds: memberTags,
+            url: 'http://cp.cloudflare.com/generate_204',
+            // Matches the browser group: a dead member is noticed within a minute
+            // instead of three. TUN keeps `interrupt_exist_connections: false` --
+            // that switch would drop every connection on the machine; stale slow
+            // connections are closed selectively via Clash API instead.
+            interval: '1m',
+            tolerance: URLTEST_TOLERANCE_MS,
+            idle_timeout: '30m',
+            interrupt_exist_connections: false,
+          },
+          {
+            type: 'selector',
+            tag,
+            outbounds: [urltestTag, ...memberTags],
+            default: urltestTag,
+            interrupt_exist_connections: false,
+          }
+        );
+        countryGroupDnsTags.push(tag);
       }
       resolvedOutboundTagMap.set(targetId, tag);
       resolvedDnsTagMap.set(targetId, `dns-${tag}`);
@@ -1133,16 +1585,20 @@ export function buildTunConfig(
       auto_route: true,
       strict_route: strictRoute,
       stack,
+      route_exclude_address: [...TUN_ROUTE_EXCLUDE_ADDRESS],
     },
   ];
   const seenAdoptPorts = new Set<number>();
+  const adoptInboundTags: string[] = [];
   for (const rawPort of options?.adoptProxyPorts ?? []) {
     const port = Number(rawPort);
     if (!Number.isInteger(port) || port < 1024 || port > 65535 || seenAdoptPorts.has(port)) continue;
     seenAdoptPorts.add(port);
+    const adoptTag = `in-adopt-${port}`;
+    adoptInboundTags.push(adoptTag);
     inbounds.push({
       type: 'mixed',
-      tag: `in-adopt-${port}`,
+      tag: adoptTag,
       listen: '127.0.0.1',
       listen_port: port,
     });
@@ -1150,8 +1606,8 @@ export function buildTunConfig(
 
   // --- endpoints & outbounds -------------------------------------------------
   const { endpoints, outbounds } = splitEndpointsAndOutbounds(referenced);
-  if (urltestOutbounds.length > 0) {
-    outbounds.push(...urltestOutbounds);
+  if (countryGroupOutbounds.length > 0) {
+    outbounds.push(...countryGroupOutbounds);
   }
 
   // Build ordered expanded rule entries across the 3 precedence tiers
@@ -1160,10 +1616,15 @@ export function buildTunConfig(
     prefixLen: number;
     seq: number;
     match: RouteRuleConfig;
+    rawPath?: string;
+    dirPrefix?: DedicatedAppDirPrefix;
+    basenames: string[];
     targetId: string;
     outboundTag?: string;
     dnsTag?: string;
     allowQuicUdp443?: boolean;
+    fullyHandledPreSniff?: boolean;
+    ipv6RejectedPreSniff?: boolean;
   }
   const expandedRules: ExpandedRule[] = [];
   let seq = 0;
@@ -1179,6 +1640,9 @@ export function buildTunConfig(
         prefixLen: item.prefixLen,
         seq: seq++,
         match: item.match,
+        rawPath: item.rawPath,
+        dirPrefix: item.dirPrefix,
+        basenames: item.basenames ?? [],
         targetId,
         outboundTag,
         dnsTag,
@@ -1211,12 +1675,12 @@ export function buildTunConfig(
       detour: `out-${node.id}`,
     });
   }
-  for (const group of urltestOutbounds) {
+  for (const groupTag of countryGroupDnsTags) {
     dnsServers.push({
-      tag: `dns-${group.tag}`,
+      tag: `dns-${groupTag}`,
       type: 'https',
       server: '1.1.1.1',
-      detour: group.tag,
+      detour: groupTag,
     });
   }
   if (useFakeip) {
@@ -1269,14 +1733,6 @@ export function buildTunConfig(
     }
   }
   if (referenced.length > 0) {
-    // On Windows, direct-routed apps like WeChat/QQ/Edge resolve domains via the
-    // system DNS Client service (`svchost.exe`), so their per-app `local-dns`
-    // rules above never match `svchost.exe`. Without an explicit `local-dns`
-    // rule for domestic domains before the catch-all FakeIP rule, `mmsns.qpic.cn`
-    // gets a synthetic `198.18.x.x` FakeIP — which WeChat's CDN client refuses
-    // to connect to, leaving Moments/chat images permanently gray.
-    // Domestic CN domains are never DNS-poisoned, so returning real IPs here
-    // fixes WeChat/QQ/domestic direct apps even when `bypassCn` is off.
     if (useFakeip) {
       if (!bypassCn && localDnsForCn && defaultOutboundTag === DIRECT_OUTBOUND_TAG) {
         dnsRules.push({
@@ -1292,17 +1748,13 @@ export function buildTunConfig(
       });
     } else {
       // Real-IP mode: FakeIP is never emitted. Keep domestic domains on the local
-      // resolver so they get genuine CN IPs (and are not sent through the proxy).
+      // resolver so they always get genuine CN IPs.
       if (!bypassCn && localDnsForCn) {
         dnsRules.push({
           domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
           server: LOCAL_DNS_TAG,
         });
       }
-      // Unmatched foreign domains (e.g. Windows svchost.exe querying google.com)
-      // cannot use FakeIP here, so resolve them through the proxy's DoH server.
-      // That returns real, unpoisoned IPs while the connection itself still rides
-      // the proxy outbound.
       const fallbackRemoteDnsTag =
         defaultDnsTag !== LOCAL_DNS_TAG
           ? defaultDnsTag
@@ -1310,7 +1762,19 @@ export function buildTunConfig(
             dnsServers.find(
               (server) => server.tag !== LOCAL_DNS_TAG && server.tag !== FAKEIP_DNS_TAG
             )?.tag;
-      if (fallbackRemoteDnsTag) {
+      if (defaultOutboundTag === DIRECT_OUTBOUND_TAG) {
+        // Split-tunnel default-direct mode: Windows `svchost.exe` resolves DNS for
+        // BOTH direct domestic apps (whose third-party/PCDN domains cannot all be
+        // enumerated) AND proxied apps. Only route known overseas / DNS-poisoned
+        // domains through proxy DoH; let unknown system queries fall through to
+        // `dns.final = local-dns` so domestic CDNs/PCDNs never get overseas IPs.
+        if (fallbackRemoteDnsTag) {
+          dnsRules.push({
+            domain_suffix: OVERSEAS_PROXY_DNS_DOMAIN_SUFFIXES,
+            server: fallbackRemoteDnsTag,
+          });
+        }
+      } else if (fallbackRemoteDnsTag && defaultDnsTag === LOCAL_DNS_TAG) {
         dnsRules.push({ server: fallbackRemoteDnsTag });
       }
     }
@@ -1344,35 +1808,127 @@ export function buildTunConfig(
       }
     : { ip_is_private: true, outbound: DIRECT_OUTBOUND_TAG };
 
-  const routeRules: RouteRuleConfig[] = [
-    // 100ms, not the 300ms default: WeChat/QQ speak non-standard binary protocols
-    // (MMTLS, private QUIC-like framing) that no sniffer recognizes, and every such
-    // connection stalls for the full sniff window before it is passed through. 100ms
-    // still covers a normal TLS ClientHello on a slow link but cuts the stall to a third.
-    { action: 'sniff', timeout: '100ms' },
-    // Restrict the hijack to real DNS (port 53). Without the port match, *any* UDP
-    // packet sing-box sniffed as `dns` was swallowed here, so WeChat/QQ/game binary
-    // UDP payloads on ephemeral ports were dropped with
-    // `unpack request: bad header bits: dns: overflow unpacking uint16`.
-    { protocol: 'dns', port: [53], action: 'hijack-dns' },
-    privateDirectRule,
-    // Prevent TUN from capturing the separate browser-core sing-box process
-    { process_name: ['sing-box.exe', 'sing-box'], outbound: DIRECT_OUTBOUND_TAG },
-  ];
+  // Helper: check if promoting a direct/block rule ahead of `sniff` could
+  // shadow any earlier higher-priority rule pointing to a different target.
+  const isShadowedByEarlierDifferentTarget = (index: number): boolean => {
+    const item = expandedRules[index];
+    for (let i = 0; i < index; i += 1) {
+      const prev = expandedRules[i];
+      if (prev.targetId === item.targetId) continue;
+      if (item.tier === 0) {
+        if (prev.tier === 0 && prev.rawPath && item.rawPath && prev.rawPath === item.rawPath) {
+          return true;
+        }
+      } else if (item.tier === 1 && item.dirPrefix) {
+        const prefix = item.dirPrefix.caseInsensitive
+          ? item.dirPrefix.prefix.toLowerCase()
+          : item.dirPrefix.prefix;
+        if (prev.tier === 0 && prev.rawPath) {
+          const prevPath = item.dirPrefix.caseInsensitive ? prev.rawPath.toLowerCase() : prev.rawPath;
+          if (prevPath.startsWith(prefix)) return true;
+        }
+        if (prev.tier === 1 && prev.dirPrefix) {
+          const prevPrefix = item.dirPrefix.caseInsensitive
+            ? prev.dirPrefix.prefix.toLowerCase()
+            : prev.dirPrefix.prefix;
+          if (prevPrefix.startsWith(prefix)) return true;
+        }
+      } else if (item.tier === 2 && item.basenames.length > 0) {
+        if (prev.basenames.some((name) => item.basenames.includes(name))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
 
   // A host without a global IPv6 address cannot dial public IPv6 at all, and many
   // dual-stack ISP networks hand out global IPv6 prefixes (e.g. 2408::) whose
-  // actual IPv6 egress is blackholed. Apps with hardcoded IPv6 servers (WeChat
-  // and its helpers are the classic case) then hit a 5s TCP i/o timeout on every
-  // direct IPv6 dial before falling back to IPv4. Rejecting direct IPv6 up front
-  // — both when the host lacks global IPv6 and when the user has enabled
-  // `ipv4OnlyDns` — makes them fall back to IPv4 in <1ms instead of hanging 5s.
-  //
-  // Only `direct`-targeted traffic is affected. Anything routed to a proxy keeps
-  // its IPv6 untouched, because there the *node* terminates the connection and
-  // the address family of this host is irrelevant.
+  // actual IPv6 egress is blackholed. Rejecting direct IPv6 up front — both when
+  // the host lacks global IPv6 and when `ipv4OnlyDns` is on — makes apps fall back
+  // to IPv4 in <1ms instead of hanging 5s.
   const rejectIpv6Direct = ipv4OnlyDns || options?.hostIpv6Available === false;
 
+  const routeRules: RouteRuleConfig[] = [
+    // 1. Sniff ONLY DNS on port 53 so non-standard binary UDP packets (WeChat
+    // MMTLS, QQ, games) on other ports never touch the DNS sniffer or trigger
+    // `unpack request: bad header bits` / `dns: bad question size: 0` spam.
+    { port: [53], action: 'sniff', sniffer: ['dns'], timeout: '100ms' },
+    { protocol: 'dns', port: [53], action: 'hijack-dns' },
+    // 2. Private/LAN direct & browser-core loop protection — 0ms sniff overhead.
+    privateDirectRule,
+    { process_name: ['sing-box.exe', 'sing-box'], outbound: DIRECT_OUTBOUND_TAG },
+  ];
+
+  // 3. Pre-sniff 0ms fast-path for explicit `direct` (non-FakeIP, when `!bypassCn`)
+  // and `block` process rules that are not shadowed by a higher-priority proxy rule.
+  if (!bypassCn) {
+    for (let i = 0; i < expandedRules.length; i += 1) {
+      const item = expandedRules[i];
+      if (item.targetId === 'block') {
+        if (!isShadowedByEarlierDifferentTarget(i)) {
+          routeRules.push({ ...item.match, action: 'reject' });
+          item.fullyHandledPreSniff = true;
+        }
+      } else if (item.targetId === DIRECT_OUTBOUND_TAG) {
+        if (!isShadowedByEarlierDifferentTarget(i)) {
+          if (rejectIpv6Direct) {
+            routeRules.push({ ...item.match, ip_version: 6, action: 'reject' });
+            item.ipv6RejectedPreSniff = true;
+          }
+          if (useFakeip) {
+            // Real-IP connections take the 0ms fast-path; FakeIP connections fall
+            // through to the scoped sniff rule below so the domain is restored.
+            routeRules.push({
+              type: 'logical',
+              mode: 'and',
+              rules: [item.match, { ip_cidr: fakeipCidrs, invert: true }],
+              outbound: DIRECT_OUTBOUND_TAG,
+            });
+          } else {
+            routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
+            item.fullyHandledPreSniff = true;
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Protocol/SNI sniffing:
+  //  - In default-direct split-tunnel mode, scope sniffing strictly to FakeIP
+  //    destinations, explicitly proxied apps, and adopted proxy ports. Unlisted
+  //    direct apps (WeChat, QQ, Bilibili, games) dialing real IPs NEVER hit sniff
+  //    and pay 0ms overhead.
+  //  - In global-proxy / default-block mode, sniff all remaining traffic.
+  if (defaultOutboundTag === DIRECT_OUTBOUND_TAG && defaultOutbound !== 'block') {
+    const sniffTriggers: RouteRuleConfig[] = [];
+    if (useFakeip) {
+      sniffTriggers.push({ ip_cidr: fakeipCidrs });
+    }
+    if (adoptInboundTags.length > 0) {
+      sniffTriggers.push({ inbound: adoptInboundTags });
+    }
+    for (const item of expandedRules) {
+      if (item.outboundTag) {
+        sniffTriggers.push(item.match);
+      }
+    }
+    if (sniffTriggers.length === 1) {
+      routeRules.push({ ...sniffTriggers[0], action: 'sniff', timeout: '100ms' });
+    } else if (sniffTriggers.length > 1) {
+      routeRules.push({
+        type: 'logical',
+        mode: 'or',
+        rules: sniffTriggers,
+        action: 'sniff',
+        timeout: '100ms',
+      });
+    }
+  } else {
+    routeRules.push({ action: 'sniff', timeout: '100ms' });
+  }
+
+  // 5. Post-sniff CN domain bypass (if enabled) and remaining tier-ordered rules.
   if (bypassCn && referenced.length > 0) {
     if (rejectIpv6Direct) {
       routeRules.push({
@@ -1385,40 +1941,56 @@ export function buildTunConfig(
       domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
       outbound: DIRECT_OUTBOUND_TAG,
     });
-    // Keep the tier-0 > tier-1 > tier-2 ordering intact: only the CN direct
-    // rule is hoisted. Moving every `block` rule in front of the exact
-    // `process_path` / install-dir rules let a broad process_name block shadow
-    // a more specific allow/direct rule.
-    for (const item of expandedRules) {
-      if (item.targetId === 'block') {
-        routeRules.push({ ...item.match, action: 'reject' });
-      } else if (item.targetId === DIRECT_OUTBOUND_TAG) {
-        if (rejectIpv6Direct) {
-          routeRules.push({ ...item.match, ip_version: 6, action: 'reject' });
-        }
-        routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
-      } else if (item.outboundTag) {
-        if (blockQuicOnProxy && !item.allowQuicUdp443) {
-          routeRules.push({ ...item.match, network: 'udp', port: [443], action: 'reject' });
-        }
-        routeRules.push({ ...item.match, outbound: item.outboundTag });
+  }
+
+  for (const item of expandedRules) {
+    if (item.fullyHandledPreSniff) continue;
+    if (item.targetId === 'block') {
+      routeRules.push({ ...item.match, action: 'reject' });
+    } else if (item.targetId === DIRECT_OUTBOUND_TAG) {
+      if (rejectIpv6Direct && !item.ipv6RejectedPreSniff) {
+        routeRules.push({ ...item.match, ip_version: 6, action: 'reject' });
       }
+      routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
+    } else if (item.outboundTag) {
+      if (blockQuicOnProxy && !item.allowQuicUdp443) {
+        routeRules.push({ ...item.match, network: 'udp', port: [443], action: 'reject' });
+      }
+      routeRules.push({ ...item.match, outbound: item.outboundTag });
     }
-  } else {
-    for (const item of expandedRules) {
-      if (item.targetId === 'block') {
-        routeRules.push({ ...item.match, action: 'reject' });
-      } else if (item.targetId === DIRECT_OUTBOUND_TAG) {
-        if (rejectIpv6Direct) {
-          routeRules.push({ ...item.match, ip_version: 6, action: 'reject' });
-        }
-        routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
-      } else if (item.outboundTag) {
-        if (blockQuicOnProxy && !item.allowQuicUdp443) {
-          routeRules.push({ ...item.match, network: 'udp', port: [443], action: 'reject' });
-        }
-        routeRules.push({ ...item.match, outbound: item.outboundTag });
+  }
+
+  // 6. FakeIP unknown-process rescue: on Windows, transient process-table lookup
+  // failures leave `process_path` empty (`unknown`). If such a connection is
+  // dialing a FakeIP for a known overseas domain (e.g. `clients6.google.com`
+  // from Gemini.exe), route it via the active proxy outbound instead of letting
+  // it fall through to `direct` and hang for 40 seconds.
+  if (useFakeip && defaultOutboundTag === DIRECT_OUTBOUND_TAG && defaultOutbound !== 'block') {
+    const fallbackProxyRule = expandedRules.find((item) => Boolean(item.outboundTag));
+    if (fallbackProxyRule?.outboundTag) {
+      if (blockQuicOnProxy && !fallbackProxyRule.allowQuicUdp443) {
+        routeRules.push({
+          type: 'logical',
+          mode: 'and',
+          rules: [
+            { ip_cidr: fakeipCidrs },
+            { process_path_regex: ['.+'], invert: true },
+            { domain_suffix: OVERSEAS_PROXY_DNS_DOMAIN_SUFFIXES },
+            { network: 'udp', port: [443] },
+          ],
+          action: 'reject',
+        });
       }
+      routeRules.push({
+        type: 'logical',
+        mode: 'and',
+        rules: [
+          { ip_cidr: fakeipCidrs },
+          { process_path_regex: ['.+'], invert: true },
+          { domain_suffix: OVERSEAS_PROXY_DNS_DOMAIN_SUFFIXES },
+        ],
+        outbound: fallbackProxyRule.outboundTag,
+      });
     }
   }
 

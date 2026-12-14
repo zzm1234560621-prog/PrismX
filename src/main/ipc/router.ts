@@ -5,13 +5,14 @@ import { dialog, ipcMain, net } from 'electron';
 import { resolveTargetNode } from '../../shared/countryGroups';
 import { assetRuntimeNodeId, buildExtractedAssetPatch, isAssetUsable, makeAssetSessionId, parseAssetImport, selectAssetsDueForRotation, shouldExpireAsset, shouldRotateAfterFailures } from '../../shared/proxyAsset';
 import { decideTunRestoreOnLaunch } from '../../shared/tunRestore';
-import type { AssetAuditAction, ProxyAsset, ProxyNode, Subscription, SubscriptionRefreshNotice, SystemProxyStatus, TunSettings } from '../../shared/types';
+import type { AssetAuditAction, ProxyAsset, ProxyNode, Subscription, SubscriptionRefreshNotice, SystemProxyStatus, TunDiagnostics, TunSettings } from '../../shared/types';
 import type { MainCtx } from './context';
 import { buildAssetNodes, isAssetNodeId } from '../core/assetNodes';
-import { ClashApiClient } from '../core/clashApiClient';
+import { ClashApiClient, buildCountryGroupStatuses } from '../core/clashApiClient';
+import { AUTO_URLTEST_SUFFIX, computeBrowserAutoGroupsSignature } from '../core/configBuilder';
 import { CountryHealthMonitor, computeResolvedTunSignature } from '../core/countryHealthMonitor';
 import { lookupNodeExitIp, measureNodeDownloadSpeed, testProxyNode, testProxyNodes } from '../core/nodeTester';
-import type { SingboxManager } from '../core/singboxManager';
+import { detectRivalProxyClients, detectVirtualAdapters, type SingboxManager } from '../core/singboxManager';
 import { SubscriptionAutoRefresher, computeSubscriptionNodeDiff } from '../core/subscriptionRefresher';
 import { clearProxyEnvVars, disableSystemProxy, extractLoopbackProxyPorts, getSystemProxyStatus, restoreSystemProxy } from '../core/systemProxy';
 import { parseProxyInput } from '../parsers/proxyParser';
@@ -101,7 +102,10 @@ export function initHealthMonitor(mainCtx: MainCtx): void {
     isManualTestRunning: () => activeTestAbort !== null,
     probeNode: (node) => testProxyNode(node, { timeoutMs: 4500, lookupExitIp: false }),
     lookupExitIp: (nodeId) => lookupNodeExitIpDeduped(mainCtx, nodeId),
-    onNodesUpdated: async ({ tunTargetChanged }) => {
+    onNodesUpdated: async ({ tunTargetChanged, browserAutoChanged }) => {
+      if (browserAutoChanged && mainCtx.singbox.getStatus().browserCoreRunning) {
+        await startBrowserCoreSafely(mainCtx).catch(() => {});
+      }
       for (const ctx of mainCtx.windows.values()) {
         await ctx.tabManager.refreshProxiesForNodes();
       }
@@ -1551,6 +1555,11 @@ export function registerRouterIpc(ctx: MainCtx): void {
       await mainCtx.singbox.startBrowserCore(nodes);
     }
 
+    const tunSettingsBefore = mainCtx.store.getTunSettings();
+    const appRulesBefore = mainCtx.store.getAppRules();
+    const beforeTunSig = computeResolvedTunSignature(nodes, appRulesBefore, tunSettingsBefore.defaultOutbound);
+    const beforeBrowserAutoSig = computeBrowserAutoGroupsSignature(nodes);
+
     const controller = new AbortController();
     activeTestAbort = controller;
     const total = nodes.length;
@@ -1585,11 +1594,30 @@ export function registerRouterIpc(ctx: MainCtx): void {
       mainCtx.store.setNodes(merged, true);
       updateAssetsFromNodeMap(mainCtx, resultMap);
       mainCtx.store.schedulePersist(500);
+
+      const latestNodes = getRuntimeNodes(mainCtx);
+      const latestAppRules = mainCtx.store.getAppRules();
+      const latestTunSettings = mainCtx.store.getTunSettings();
+      const afterBrowserAutoSig = computeBrowserAutoGroupsSignature(latestNodes);
+      const afterTunSig = computeResolvedTunSignature(
+        latestNodes,
+        latestAppRules,
+        latestTunSettings.defaultOutbound
+      );
+
+      if (mainCtx.singbox.getStatus().browserCoreRunning && afterBrowserAutoSig !== beforeBrowserAutoSig) {
+        await startBrowserCoreSafely(mainCtx).catch(() => {});
+      }
       for (const ctx of mainCtx.windows.values()) {
         await ctx.tabManager.refreshProxiesForNodes();
       }
+      if (mainCtx.singbox.getStatus().tunRunning && afterTunSig !== beforeTunSig) {
+        await mainCtx.singbox
+          .reloadTun(latestNodes, latestAppRules, latestTunSettings)
+          .catch(() => {});
+      }
       mainCtx.broadcastState();
-      return getRuntimeNodes(mainCtx);
+      return latestNodes;
     } finally {
       if (activeTestAbort === controller) {
         activeTestAbort = null;
@@ -1706,6 +1734,123 @@ export function registerRouterIpc(ctx: MainCtx): void {
       const endpoints = mainCtx.singbox.getClashApiEndpoints();
       const target = source === 'tun' ? endpoints.tun : endpoints.browser;
       await clashApiClient.closeConnection(target, connId);
+    }
+  );
+
+  ipcMain.handle('tun:getDiagnostics', async (): Promise<TunDiagnostics> => {
+    if (!clashApiClient) {
+      clashApiClient = new ClashApiClient();
+    }
+    const nodes = getRuntimeNodes(mainCtx);
+    const totalNodesCount = nodes.length;
+    const untestedNodesCount = nodes.filter(
+      (n) => !n.testError && (typeof n.latencyMs !== 'number' || n.latencyMs <= 0)
+    ).length;
+    const untestedRatio = totalNodesCount > 0 ? untestedNodesCount / totalNodesCount : 0;
+
+    const endpoints = mainCtx.singbox.getClashApiEndpoints();
+    const [rivalProxyClients, tunProxies] = await Promise.all([
+      detectRivalProxyClients(false).catch(() => [] as string[]),
+      endpoints.tun ? clashApiClient.fetchProxies(endpoints.tun).catch(() => null) : Promise.resolve(null),
+    ]);
+
+    const virtualAdapters = detectVirtualAdapters();
+    const countryGroups = buildCountryGroupStatuses(tunProxies, nodes);
+
+    return {
+      checkedAt: Date.now(),
+      rivalProxyClients,
+      virtualAdapters,
+      countryGroups,
+      totalNodesCount,
+      untestedNodesCount,
+      untestedRatio,
+      tunReloading: Boolean(mainCtx.singbox.getStatus().tunReloading),
+    };
+  });
+
+  ipcMain.handle(
+    'tun:selectGroupNode',
+    async (
+      _event,
+      groupTag: string,
+      targetTag: string,
+      options?: { dropStaleConnections?: boolean }
+    ): Promise<{ ok: boolean; closedConnections: number; activeNodeTag: string | null }> => {
+      if (!clashApiClient) {
+        clashApiClient = new ClashApiClient();
+      }
+      const endpoints = mainCtx.singbox.getClashApiEndpoints();
+      if (!endpoints.tun) {
+        return { ok: false, closedConnections: 0, activeNodeTag: null };
+      }
+      const ok = await clashApiClient.selectProxy(endpoints.tun, groupTag, targetTag);
+      if (!ok) {
+        return { ok: false, closedConnections: 0, activeNodeTag: null };
+      }
+      const proxies = await clashApiClient.fetchProxies(endpoints.tun);
+      const groups = buildCountryGroupStatuses(proxies, getRuntimeNodes(mainCtx));
+      const matched = groups.find((g) => g.groupTag === groupTag);
+      const activeNodeTag = matched?.activeNodeTag ?? (targetTag.startsWith('out-') ? targetTag : null);
+      let closedConnections = 0;
+      if (options?.dropStaleConnections !== false && activeNodeTag) {
+        closedConnections = await clashApiClient.closeStaleGroupConnections(
+          endpoints.tun,
+          groupTag,
+          activeNodeTag
+        );
+      }
+      mainCtx.appendAppLog(
+        'info',
+        `国家组 ${groupTag} 切换至 ${targetTag}${closedConnections > 0 ? `，已清理 ${closedConnections} 条旧代理连接` : ''}`
+      );
+      return { ok: true, closedConnections, activeNodeTag };
+    }
+  );
+
+  ipcMain.handle(
+    'tun:retestGroupAndDropStale',
+    async (
+      _event,
+      groupTag: string
+    ): Promise<{
+      ok: boolean;
+      closedConnections: number;
+      activeNodeTag: string | null;
+      activeDelayMs: number | null;
+    }> => {
+      if (!clashApiClient) {
+        clashApiClient = new ClashApiClient();
+      }
+      const endpoints = mainCtx.singbox.getClashApiEndpoints();
+      if (!endpoints.tun) {
+        return { ok: false, closedConnections: 0, activeNodeTag: null, activeDelayMs: null };
+      }
+      const urltestTag = groupTag.endsWith(AUTO_URLTEST_SUFFIX)
+        ? groupTag
+        : `${groupTag}${AUTO_URLTEST_SUFFIX}`;
+      const beforeProxies = await clashApiClient.fetchProxies(endpoints.tun);
+      const testTarget = beforeProxies?.[urltestTag] ? urltestTag : groupTag;
+      await clashApiClient.testGroupDelay(endpoints.tun, testTarget);
+      if (beforeProxies?.[urltestTag] && beforeProxies?.[groupTag]) {
+        // Ensure selector is riding the auto urltest group so the fastest node takes effect.
+        await clashApiClient.selectProxy(endpoints.tun, groupTag, urltestTag);
+      }
+      const afterProxies = await clashApiClient.fetchProxies(endpoints.tun);
+      const groups = buildCountryGroupStatuses(afterProxies, getRuntimeNodes(mainCtx));
+      const matched = groups.find((g) => g.groupTag === groupTag);
+      const activeNodeTag = matched?.activeNodeTag ?? null;
+      const activeDelayMs = matched?.activeDelayMs ?? null;
+      const closedConnections = activeNodeTag
+        ? await clashApiClient.closeStaleGroupConnections(endpoints.tun, groupTag, activeNodeTag)
+        : 0;
+      mainCtx.appendAppLog(
+        'info',
+        `国家组 ${groupTag} 已重测优选 -> ${matched?.activeNodeName ?? activeNodeTag ?? '未知'}` +
+          (activeDelayMs ? ` (${activeDelayMs} ms)` : '') +
+          (closedConnections > 0 ? `，已断开 ${closedConnections} 条旧慢代理连接` : '')
+      );
+      return { ok: true, closedConnections, activeNodeTag, activeDelayMs };
     }
   );
 

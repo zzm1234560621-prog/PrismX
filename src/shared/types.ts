@@ -643,9 +643,50 @@ export interface CoreStatus {
   browserCoreError?: string;
   tunRunning: boolean;
   tunElevated: boolean;
+  tunReloading?: boolean;
   tunError?: string;
   isProcessAdmin: boolean;
   adoptedProxyPorts?: number[];
+}
+
+export interface VirtualAdapterInfo {
+  name: string;
+  kind: 'tailscale' | 'zerotier' | 'wintun' | 'wireguard' | 'other';
+  ipv4?: string;
+}
+
+export interface TunCountryGroupMemberStatus {
+  tag: string;
+  nodeId: string;
+  name: string;
+  protocol: string;
+  delayMs: number | null;
+  testedLatencyMs: number | null;
+  selected: boolean;
+}
+
+export interface TunCountryGroupStatus {
+  code: string;
+  groupTag: string;
+  urltestTag: string;
+  mode: 'auto' | 'manual';
+  selectedTag: string | null;
+  activeNodeTag: string | null;
+  activeNodeId: string | null;
+  activeNodeName: string | null;
+  activeDelayMs: number | null;
+  members: TunCountryGroupMemberStatus[];
+}
+
+export interface TunDiagnostics {
+  checkedAt: number;
+  rivalProxyClients: string[];
+  virtualAdapters: VirtualAdapterInfo[];
+  countryGroups: TunCountryGroupStatus[];
+  totalNodesCount: number;
+  untestedNodesCount: number;
+  untestedRatio: number;
+  tunReloading: boolean;
 }
 
 export interface ClashApiEndpoint {
@@ -685,6 +726,8 @@ export interface LiveConnectionItem {
   inbound: string;
   outbound: string;
   outboundLabel: string;
+  chains?: string[];
+  unknownProcessFakeip?: boolean;
   rule: string;
   upload: number;
   download: number;
@@ -1017,6 +1060,15 @@ export interface ElectronAPI {
   clearProxyEnvVars: () => Promise<SystemProxyStatus>;
   getTrafficSnapshot: () => Promise<TrafficSnapshot>;
   closeTrafficConnection: (source: 'browser' | 'tun', connId?: string) => Promise<void>;
+  getTunDiagnostics: () => Promise<TunDiagnostics>;
+  selectTunGroupNode: (
+    groupTag: string,
+    targetTag: string,
+    options?: { dropStaleConnections?: boolean }
+  ) => Promise<{ ok: boolean; closedConnections: number; activeNodeTag: string | null }>;
+  retestTunGroupAndDropStale: (
+    groupTag: string
+  ) => Promise<{ ok: boolean; closedConnections: number; activeNodeTag: string | null; activeDelayMs: number | null }>;
 
   // Window controls (frameless Edge/Chrome title bar)
   createNewWindow: (options?: { url?: string; nodeId?: string; incognito?: boolean }) => Promise<void>;

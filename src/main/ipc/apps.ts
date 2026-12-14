@@ -32,13 +32,17 @@ let tunRebuildTimer: NodeJS.Timeout | null = null;
  */
 function rebuildTunAfterRuleChange(ctx: MainCtx): void {
   if (!ctx.singbox.getStatus().tunRunning) return;
+  ctx.singbox.setTunReloadPending(true);
   if (tunRebuildTimer) {
     clearTimeout(tunRebuildTimer);
   }
   tunRebuildTimer = setTimeout(() => {
     tunRebuildTimer = null;
     // TUN may have been stopped while the debounce window was pending.
-    if (!ctx.singbox.getStatus().tunRunning) return;
+    if (!ctx.singbox.getStatus().tunRunning) {
+      ctx.singbox.setTunReloadPending(false);
+      return;
+    }
     void ctx.singbox
       .reloadTun(ctx.getRuntimeNodes(), ctx.store.getAppRules(), ctx.store.getTunSettings())
       .catch((err) => {
@@ -47,7 +51,10 @@ function rebuildTunAfterRuleChange(ctx: MainCtx): void {
           `规则变更后重建 TUN 失败: ${err instanceof Error ? err.message : String(err)}`,
         );
       })
-      .finally(() => ctx.broadcastState());
+      .finally(() => {
+        ctx.singbox.setTunReloadPending(false);
+        ctx.broadcastState();
+      });
   }, TUN_REBUILD_DEBOUNCE_MS);
 }
 

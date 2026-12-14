@@ -6,7 +6,11 @@ import {
   pickFastestNode,
 } from '../../shared/countryGroups';
 import * as countryGroupsModule from '../../shared/countryGroups';
-import { resolveTunTargetOutboundTag } from './configBuilder';
+import {
+  computeBrowserAutoGroupsSignature,
+  resolveTunTargetOutboundTag,
+  resolveTunTargetSignaturePart,
+} from './configBuilder';
 import type { AppRouteRule, ProxyNode } from '../../shared/types';
 
 export type HealthCheckReason = 'scheduled' | 'startup' | 'stale-select' | 'tun-start';
@@ -25,9 +29,14 @@ export interface CountryHealthMonitorOptions {
   isManualTestRunning: () => boolean;
   probeNode: (node: ProxyNode) => Promise<ProxyNode>;
   lookupExitIp?: (nodeId: string) => Promise<ProxyNode | null>;
-  onNodesUpdated: (info: { tunTargetChanged: boolean; switchedCountries: string[] }) => Promise<void>;
+  onNodesUpdated: (info: {
+    tunTargetChanged: boolean;
+    browserAutoChanged?: boolean;
+    switchedCountries: string[];
+  }) => Promise<void>;
   onLog?: (message: string) => void;
   startupRetryDelayMs?: number;
+  tunMemberSwapCooldownMs?: number;
 }
 
 export interface HealthCheckResult {
@@ -38,6 +47,8 @@ export interface HealthCheckResult {
 
 const FAILOVER_LATENCY_THRESHOLD_MS = 1500;
 const PROBE_CONCURRENCY = 4;
+/** Minimum interval between non-failover background `auto-XX` member-swap TUN reloads. */
+const DEFAULT_TUN_MEMBER_SWAP_COOLDOWN_MS = 90_000;
 
 /**
  * Persist the promoted winner in the shared country-group state so later
@@ -87,19 +98,32 @@ export function collectActiveTargets(
   };
 }
 
-/** Deterministic signature of every enabled TUN rule + default outbound resolved node ID. */
 /**
  * Fingerprint of what the TUN core would actually route to.
  *
- * Uses the same tag resolution as `buildTunConfig` on purpose. Comparing raw
- * node ids (as this used to) made the signature flip every time the health
- * check promoted a different "best" node inside a country that is already
- * routed through a kernel `urltest` group -- which restarted the whole sing-box
- * TUN core, and with it every connection on the machine, roughly every five
- * minutes. Comparing tags makes an intra-group switch invisible here, because
- * sing-box handles that switch itself without any reload.
+ * Uses the exact same resolution and `selectUrltestGroupMembers` membership as
+ * `buildTunConfig`. For country groups (`auto-XX`), includes the sorted member
+ * IDs (`auto-SG[id1,id2,...]`):
+ *  - Intra-group latency swaps leave the sorted member ID set unchanged, so no
+ *    needless TUN restart happens.
+ *  - Newly discovered fast nodes entering the group or dead nodes dropping out
+ *    change the member ID set, so TUN reloads and picks them up.
  */
 export function computeResolvedTunSignature(
+  nodes: ProxyNode[],
+  appRules: AppRouteRule[],
+  defaultOutbound: string,
+): string {
+  const parts = [`default=${resolveTunTargetSignaturePart(nodes, defaultOutbound)}`];
+  for (const rule of appRules) {
+    if (!rule || !rule.enabled) continue;
+    parts.push(`${rule.id}=${resolveTunTargetSignaturePart(nodes, rule.targetNodeId ?? '')}`);
+  }
+  return parts.join('|');
+}
+
+/** Tag-only signature (ignores `auto-XX` member sets) to detect critical tag/failover transitions. */
+function computeResolvedTunTagSignature(
   nodes: ProxyNode[],
   appRules: AppRouteRule[],
   defaultOutbound: string,
@@ -191,6 +215,7 @@ export class CountryHealthMonitor {
   private readonly pendingSpecificCountries = new Set<string>();
   private startupRetryTimer?: NodeJS.Timeout;
   private startupRetryCount = 0;
+  private lastBackgroundTunReloadAt = 0;
 
   constructor(options: CountryHealthMonitorOptions) {
     this.options = options;
@@ -295,6 +320,12 @@ export class CountryHealthMonitor {
       targets.appRules,
       targets.defaultOutbound,
     );
+    const beforeTunTagSig = computeResolvedTunTagSignature(
+      initialNodes,
+      targets.appRules,
+      targets.defaultOutbound,
+    );
+    const beforeBrowserAutoSig = computeBrowserAutoGroupsSignature(initialNodes);
 
     const updatedById = new Map<string, ProxyNode>();
     const beforeWinnerByCountry = new Map<string, string | undefined>();
@@ -444,9 +475,40 @@ export class CountryHealthMonitor {
       latestTargets.appRules,
       latestTargets.defaultOutbound,
     );
-    const tunTargetChanged = afterTunSig !== beforeTunSig;
+    const afterTunTagSig = computeResolvedTunTagSignature(
+      mergedNodes,
+      latestTargets.appRules,
+      latestTargets.defaultOutbound,
+    );
+    const afterBrowserAutoSig = computeBrowserAutoGroupsSignature(mergedNodes);
+    const browserAutoChanged = afterBrowserAutoSig !== beforeBrowserAutoSig;
 
-    await this.options.onNodesUpdated({ tunTargetChanged, switchedCountries });
+    const rawTunChanged = afterTunSig !== beforeTunSig;
+    const criticalTagChanged = afterTunTagSig !== beforeTunTagSig;
+    let tunTargetChanged = false;
+    if (rawTunChanged) {
+      const now = Date.now();
+      const cooldownMs = this.options.tunMemberSwapCooldownMs ?? DEFAULT_TUN_MEMBER_SWAP_COOLDOWN_MS;
+      // Critical tag transitions (group collapse/recovery, pinned node changes)
+      // or meaningful winner switches (already hysteresis-filtered >=20% & >=50ms)
+      // or explicit startup/tun-start/stale-select triggers reload immediately.
+      // Pure background member-tail swaps respect the cooldown to avoid churn.
+      const allowReload =
+        criticalTagChanged ||
+        switchedCountries.length > 0 ||
+        reason !== 'scheduled' ||
+        now - this.lastBackgroundTunReloadAt >= cooldownMs;
+      if (allowReload) {
+        tunTargetChanged = true;
+        this.lastBackgroundTunReloadAt = now;
+      }
+    }
+
+    await this.options.onNodesUpdated({
+      tunTargetChanged,
+      browserAutoChanged,
+      switchedCountries,
+    });
 
     return {
       probed: updatedById.size,

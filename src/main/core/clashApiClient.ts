@@ -9,8 +9,10 @@ import type {
   ProxyNode,
   RuleTrafficStats,
   TrafficSnapshot,
+  TunCountryGroupMemberStatus,
+  TunCountryGroupStatus,
 } from '../../shared/types';
-import { matchRuleToProcess } from './configBuilder';
+import { AUTO_GROUP_PREFIX, AUTO_URLTEST_SUFFIX, matchRuleToProcess } from './configBuilder';
 
 /**
  * Clash-compatible API client for the two sing-box cores.
@@ -51,6 +53,135 @@ export interface RawClashConnectionsPayload {
   downloadTotal?: number;
   uploadTotal?: number;
   connections?: RawClashConnection[] | null;
+}
+
+export interface RawClashProxyHistoryEntry {
+  time?: string;
+  delay?: number;
+}
+
+export interface RawClashProxy {
+  name?: string;
+  type?: string;
+  now?: string;
+  all?: string[];
+  history?: RawClashProxyHistoryEntry[];
+}
+
+export interface RawClashProxiesPayload {
+  proxies?: Record<string, RawClashProxy>;
+}
+
+/** True when `ip` lies inside sing-box's FakeIP pools (`198.18.0.0/15` or `fc00::/18`). */
+export function isFakeipAddress(ip: string): boolean {
+  const clean = (ip ?? '').trim().toLowerCase();
+  if (!clean) return false;
+  if (clean.startsWith('198.18.') || clean.startsWith('198.19.')) return true;
+  if (clean.startsWith('fc')) {
+    // fc00::/18 spans fc00:: .. fc3f:ffff:...
+    const firstHextet = clean.split(':')[0] ?? '';
+    const value = Number.parseInt(firstHextet, 16);
+    if (Number.isFinite(value) && value >= 0xfc00 && value <= 0xfc3f) return true;
+  }
+  return false;
+}
+
+function latestProxyDelayMs(proxy: RawClashProxy | undefined): number | null {
+  if (!proxy || !Array.isArray(proxy.history) || proxy.history.length === 0) return null;
+  for (let i = proxy.history.length - 1; i >= 0; i -= 1) {
+    const delay = proxy.history[i]?.delay;
+    if (typeof delay === 'number' && Number.isFinite(delay) && delay > 0) {
+      return Math.round(delay);
+    }
+  }
+  return null;
+}
+
+/**
+ * Pure transformer: turns Clash API `/proxies` payload into per-country
+ * `auto-XX` live routing status for the AppRoutingView diagnostics panel.
+ */
+export function buildCountryGroupStatuses(
+  proxies: Record<string, RawClashProxy> | null | undefined,
+  nodes: ProxyNode[]
+): TunCountryGroupStatus[] {
+  if (!proxies || typeof proxies !== 'object') return [];
+  const nodeById = new Map<string, ProxyNode>();
+  for (const node of Array.isArray(nodes) ? nodes : []) {
+    if (node && typeof node.id === 'string') nodeById.set(node.id, node);
+  }
+
+  const results: TunCountryGroupStatus[] = [];
+  const groupTags = Object.keys(proxies)
+    .filter((tag) => tag.startsWith(AUTO_GROUP_PREFIX) && !tag.endsWith(AUTO_URLTEST_SUFFIX))
+    .sort();
+
+  for (const groupTag of groupTags) {
+    const entry = proxies[groupTag];
+    if (!entry || typeof entry !== 'object') continue;
+    const code = groupTag.slice(AUTO_GROUP_PREFIX.length);
+    const urltestTag = `${groupTag}${AUTO_URLTEST_SUFFIX}`;
+    const urltestEntry = proxies[urltestTag];
+
+    const selectedTag = typeof entry.now === 'string' && entry.now ? entry.now : null;
+    const isSelectorWrappingUrltest =
+      Boolean(urltestEntry) &&
+      Array.isArray(entry.all) &&
+      entry.all.includes(urltestTag);
+    const mode: 'auto' | 'manual' =
+      !isSelectorWrappingUrltest || selectedTag === urltestTag || !selectedTag ? 'auto' : 'manual';
+
+    const rawActiveTag =
+      selectedTag === urltestTag
+        ? typeof urltestEntry?.now === 'string' && urltestEntry.now
+          ? urltestEntry.now
+          : null
+        : selectedTag;
+
+    const memberTags = (
+      Array.isArray(urltestEntry?.all) && urltestEntry.all.length > 0
+        ? urltestEntry.all
+        : Array.isArray(entry.all)
+          ? entry.all
+          : []
+    ).filter((tag) => tag !== urltestTag && tag.startsWith('out-'));
+
+    const members: TunCountryGroupMemberStatus[] = memberTags.map((tag) => {
+      const nodeId = tag.slice('out-'.length);
+      const node = nodeById.get(nodeId);
+      const liveDelay = latestProxyDelayMs(proxies[tag]);
+      const testedLatency =
+        typeof node?.latencyMs === 'number' && Number.isFinite(node.latencyMs) && node.latencyMs > 0
+          ? Math.round(node.latencyMs)
+          : null;
+      return {
+        tag,
+        nodeId,
+        name: node?.name ?? tag,
+        protocol: node?.protocol ?? String(proxies[tag]?.type ?? '').toLowerCase(),
+        delayMs: liveDelay,
+        testedLatencyMs: testedLatency,
+        selected: tag === rawActiveTag,
+      };
+    });
+
+    const activeMember = members.find((m) => m.tag === rawActiveTag) ?? null;
+    const activeNodeId = rawActiveTag?.startsWith('out-') ? rawActiveTag.slice('out-'.length) : null;
+    results.push({
+      code,
+      groupTag,
+      urltestTag: urltestEntry ? urltestTag : groupTag,
+      mode,
+      selectedTag,
+      activeNodeTag: rawActiveTag,
+      activeNodeId,
+      activeNodeName: activeMember?.name ?? (activeNodeId ? nodeById.get(activeNodeId)?.name ?? rawActiveTag : rawActiveTag),
+      activeDelayMs: activeMember?.delayMs ?? latestProxyDelayMs(rawActiveTag ? proxies[rawActiveTag] : undefined) ?? activeMember?.testedLatencyMs ?? null,
+      members,
+    });
+  }
+
+  return results;
 }
 
 export interface TrafficTotals {
@@ -314,6 +445,12 @@ export function aggregateTrafficSnapshot(
     const outbound = stringOr(chains[0]) || 'direct';
     const outboundLabel = resolveOutboundLabel(outbound, nodeNames);
     const { host, destination } = formatDestination(metadata);
+    const destinationIp = stringOr(metadata.destinationIP);
+    const unknownProcessFakeip =
+      source === 'tun' &&
+      !processName &&
+      !processPath &&
+      isFakeipAddress(destinationIp);
 
     const outboundStats = byOutbound[outbound] ?? createOutboundStats();
     outboundStats.upSpeedBps += upSpeedBps;
@@ -347,6 +484,8 @@ export function aggregateTrafficSnapshot(
       inbound: stringOr(metadata.inbound),
       outbound,
       outboundLabel,
+      ...(chains.length > 0 ? { chains } : {}),
+      ...(unknownProcessFakeip ? { unknownProcessFakeip: true } : {}),
       rule: stringOr(raw.rule) || matchedRule?.label || '',
       upload,
       download,
@@ -426,11 +565,18 @@ interface ClashHttpResponse {
 
 function requestClashApi(
   endpoint: ClashApiEndpoint,
-  method: 'GET' | 'DELETE',
-  pathname: string
+  method: 'GET' | 'PUT' | 'DELETE',
+  pathname: string,
+  options?: { body?: unknown; timeoutMs?: number }
 ): Promise<ClashHttpResponse | null> {
   const port = Number(endpoint.port);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) return Promise.resolve(null);
+  const timeoutMs =
+    typeof options?.timeoutMs === 'number' && options.timeoutMs > 0
+      ? options.timeoutMs
+      : REQUEST_TIMEOUT_MS;
+  const payload =
+    options?.body !== undefined ? Buffer.from(JSON.stringify(options.body), 'utf8') : null;
 
   return new Promise((resolve) => {
     let settled = false;
@@ -449,17 +595,22 @@ function requestClashApi(
     };
 
     try {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${endpoint.secret ?? ''}`,
+        Accept: 'application/json',
+      };
+      if (payload) {
+        headers['Content-Type'] = 'application/json';
+        headers['Content-Length'] = String(payload.length);
+      }
       request = http.request(
         {
           host: '127.0.0.1',
           port,
           path: pathname,
           method,
-          timeout: REQUEST_TIMEOUT_MS,
-          headers: {
-            Authorization: `Bearer ${endpoint.secret ?? ''}`,
-            Accept: 'application/json',
-          },
+          timeout: timeoutMs,
+          headers,
         },
         (response) => {
           const chunks: Buffer[] = [];
@@ -487,7 +638,7 @@ function requestClashApi(
         // ignore
       }
       finish(null);
-    }, REQUEST_TIMEOUT_MS);
+    }, timeoutMs);
     timer.unref?.();
 
     request.on('error', () => finish(null));
@@ -499,6 +650,7 @@ function requestClashApi(
       }
       finish(null);
     });
+    if (payload) request.write(payload);
     request.end();
   });
 }
@@ -545,6 +697,99 @@ export class ClashApiClient {
         ? `/connections/${encodeURIComponent(connId)}`
         : '/connections';
     await requestClashApi(endpoint, 'DELETE', pathname);
+  }
+
+  /** Reads `GET /proxies` to inspect live `auto-XX` active node and Clash API delays. */
+  async fetchProxies(endpoint: ClashApiEndpoint | null): Promise<Record<string, RawClashProxy> | null> {
+    if (!endpoint) return null;
+    const response = await requestClashApi(endpoint, 'GET', '/proxies');
+    if (!response || response.statusCode < 200 || response.statusCode >= 300) return null;
+    try {
+      const parsed = JSON.parse(response.body.trim()) as RawClashProxiesPayload;
+      if (parsed && typeof parsed === 'object' && parsed.proxies && typeof parsed.proxies === 'object') {
+        return parsed.proxies;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Switches a selector outbound (`PUT /proxies/:groupTag`) without restarting the core. */
+  async selectProxy(
+    endpoint: ClashApiEndpoint | null,
+    groupTag: string,
+    targetTag: string
+  ): Promise<boolean> {
+    if (!endpoint || !groupTag || !targetTag) return false;
+    const response = await requestClashApi(
+      endpoint,
+      'PUT',
+      `/proxies/${encodeURIComponent(groupTag)}`,
+      { body: { name: targetTag } }
+    );
+    return Boolean(response && response.statusCode >= 200 && response.statusCode < 300);
+  }
+
+  /** Triggers an immediate urltest across all members of `groupTag` via Clash API. */
+  async testGroupDelay(
+    endpoint: ClashApiEndpoint | null,
+    groupTag: string,
+    url = 'http://cp.cloudflare.com/generate_204',
+    timeoutMs = 5000
+  ): Promise<Record<string, number> | null> {
+    if (!endpoint || !groupTag) return null;
+    const query = `url=${encodeURIComponent(url)}&timeout=${encodeURIComponent(String(timeoutMs))}`;
+    const response = await requestClashApi(
+      endpoint,
+      'GET',
+      `/group/${encodeURIComponent(groupTag)}/delay?${query}`,
+      { timeoutMs: timeoutMs + 2500 }
+    );
+    if (!response || response.statusCode < 200 || response.statusCode >= 300) return null;
+    try {
+      const parsed = JSON.parse(response.body.trim()) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      return parsed as Record<string, number>;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Selectively closes ONLY stale connections belonging to `groupTag` whose leaf
+   * outbound is no longer `activeNodeTag` (e.g. long-lived HTTP/2 connections
+   * still pinned to a 400ms+ evicted node). Direct connections, other groups,
+   * and connections already on `activeNodeTag` are never touched.
+   */
+  async closeStaleGroupConnections(
+    endpoint: ClashApiEndpoint | null,
+    groupTag: string,
+    activeNodeTag: string | null
+  ): Promise<number> {
+    if (!endpoint || !groupTag || !activeNodeTag) return 0;
+    const payload = await this.fetchConnections(endpoint);
+    if (!payload || !Array.isArray(payload.connections)) return 0;
+
+    const staleIds: string[] = [];
+    for (const conn of payload.connections) {
+      if (!conn || typeof conn.id !== 'string' || !conn.id) continue;
+      const chains = Array.isArray(conn.chains) ? conn.chains : [];
+      if (!chains.includes(groupTag)) continue;
+      const leafOutbound = stringOr(chains[0]);
+      if (!leafOutbound || leafOutbound === 'direct' || leafOutbound === 'block' || leafOutbound === 'reject') {
+        continue;
+      }
+      if (leafOutbound !== activeNodeTag) {
+        staleIds.push(conn.id);
+      }
+    }
+
+    if (staleIds.length === 0) return 0;
+    await Promise.all(
+      staleIds.map((id) => this.closeConnection(endpoint, id).catch(() => {}))
+    );
+    return staleIds.length;
   }
 
   private async fetchConnections(

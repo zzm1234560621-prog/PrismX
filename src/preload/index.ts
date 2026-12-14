@@ -226,6 +226,14 @@ const api: ElectronAPI = {
   getTrafficSnapshot: () => ipcRenderer.invoke('traffic:getSnapshot'),
   closeTrafficConnection: (source: 'browser' | 'tun', connId?: string) =>
     ipcRenderer.invoke('traffic:closeConnection', source, connId),
+  getTunDiagnostics: () => ipcRenderer.invoke('tun:getDiagnostics'),
+  selectTunGroupNode: (
+    groupTag: string,
+    targetTag: string,
+    options?: { dropStaleConnections?: boolean }
+  ) => ipcRenderer.invoke('tun:selectGroupNode', groupTag, targetTag, options),
+  retestTunGroupAndDropStale: (groupTag: string) =>
+    ipcRenderer.invoke('tun:retestGroupAndDropStale', groupTag),
   updateTunSettings: (settings: Partial<TunSettings>) => ipcRenderer.invoke('tun:updateSettings', settings),
   updateBrowserSettings: (settings: Partial<BrowserSettings>) => ipcRenderer.invoke('browser:updateSettings', settings),
   startTun: () => ipcRenderer.invoke('tun:start'),

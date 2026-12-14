@@ -14,6 +14,7 @@ import type {
   LogEntry,
   ProxyNode,
   TunSettings,
+  VirtualAdapterInfo,
 } from '../../shared/types';
 import {
   TUN_DNS_ADDRESS,
@@ -109,12 +110,10 @@ const RIVAL_PROXY_CLIENT_EXES: readonly string[] = [
 ];
 
 /**
- * Pure parser over `tasklist /fo csv /nh` output: returns the first rival proxy
- * client present, or null.
- *
- * Exported for tests; the caller feeds it real tasklist output.
+ * Pure parser over `tasklist /fo csv /nh` output: returns ALL rival proxy
+ * clients present, in deterministic order.
  */
-export function detectRivalProxyClientFromTasklistCsv(csv: string): string | null {
+export function detectAllRivalProxyClientsFromTasklistCsv(csv: string): string[] {
   const running = new Set<string>();
   for (const line of csv.split(/\r?\n/)) {
     const first = line.split('","')[0];
@@ -122,10 +121,21 @@ export function detectRivalProxyClientFromTasklistCsv(csv: string): string | nul
     const name = first.replace(/^"/, '').trim().toLowerCase();
     if (name) running.add(name);
   }
+  const found: string[] = [];
   for (const exe of RIVAL_PROXY_CLIENT_EXES) {
-    if (running.has(exe)) return exe;
+    if (running.has(exe)) found.push(exe);
   }
-  return null;
+  return found;
+}
+
+/**
+ * Pure parser over `tasklist /fo csv /nh` output: returns the first rival proxy
+ * client present, or null.
+ *
+ * Exported for tests; the caller feeds it real tasklist output.
+ */
+export function detectRivalProxyClientFromTasklistCsv(csv: string): string | null {
+  return detectAllRivalProxyClientsFromTasklistCsv(csv)[0] ?? null;
 }
 
 /**
@@ -140,12 +150,13 @@ export function detectRivalProxyClientFromTasklistCsv(csv: string): string | nul
  */
 const RIVAL_PROBE_CACHE_MS = 5_000;
 
-let rivalProbeCache: { at: number; rival: string | null } | null = null;
+let rivalProbeCache: { at: number; rivals: string[] } | null = null;
 
-/** Runs `tasklist` once (asynchronously, briefly cached) and reports a rival proxy client. */
-function detectRivalProxyClient(): Promise<string | null> {
-  if (rivalProbeCache && Date.now() - rivalProbeCache.at < RIVAL_PROBE_CACHE_MS) {
-    return Promise.resolve(rivalProbeCache.rival);
+/** Runs `tasklist` once (asynchronously, briefly cached) and reports all running rival proxy clients. */
+export function detectRivalProxyClients(force = false): Promise<string[]> {
+  if (process.platform !== 'win32') return Promise.resolve([]);
+  if (!force && rivalProbeCache && Date.now() - rivalProbeCache.at < RIVAL_PROBE_CACHE_MS) {
+    return Promise.resolve([...rivalProbeCache.rivals]);
   }
   return new Promise((resolve) => {
     try {
@@ -154,21 +165,64 @@ function detectRivalProxyClient(): Promise<string | null> {
         ['/fo', 'csv', '/nh'],
         { encoding: 'utf8', windowsHide: true, timeout: 4000 },
         (error, stdout) => {
-          // No tasklist (or it timed out): fall through and keep the previous
-          // behaviour rather than refusing to start a TUN session.
           if (error) {
-            resolve(null);
+            resolve([]);
             return;
           }
-          const rival = detectRivalProxyClientFromTasklistCsv(String(stdout ?? ''));
-          rivalProbeCache = { at: Date.now(), rival };
-          resolve(rival);
+          const rivals = detectAllRivalProxyClientsFromTasklistCsv(String(stdout ?? ''));
+          rivalProbeCache = { at: Date.now(), rivals };
+          resolve([...rivals]);
         }
       );
     } catch {
-      resolve(null);
+      resolve([]);
     }
   });
+}
+
+/** Runs `tasklist` once (asynchronously, briefly cached) and reports the first rival proxy client. */
+export async function detectRivalProxyClient(): Promise<string | null> {
+  const rivals = await detectRivalProxyClients(false);
+  return rivals[0] ?? null;
+}
+
+/**
+ * Inspects `os.networkInterfaces()` for coexisting overlay/VPN virtual adapters
+ * (Tailscale, ZeroTier, extra WinTUN / WireGuard tunnels), excluding PrismX's
+ * own TUN device (`PrismXTUN` / `prismx0`) and loopback adapters.
+ */
+export function detectVirtualAdapters(
+  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces()
+): VirtualAdapterInfo[] {
+  const results: VirtualAdapterInfo[] = [];
+  for (const [name, entries] of Object.entries(interfaces)) {
+    const lower = name.toLowerCase();
+    if (lower.includes('prismx') || lower === 'lo' || lower.startsWith('loopback')) continue;
+    let ipv4: string | undefined;
+    for (const entry of entries ?? []) {
+      const isV4 = entry.family === 'IPv4' || (entry.family as unknown as number) === 4;
+      if (isV4 && !entry.internal && entry.address) {
+        ipv4 = entry.address;
+        break;
+      }
+    }
+
+    let kind: VirtualAdapterInfo['kind'] | null = null;
+    if (/tailscale/i.test(name) || (ipv4 && /^100\.(?:6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(ipv4))) {
+      kind = 'tailscale';
+    } else if (/zerotier|^zt[a-z0-9]/i.test(name)) {
+      kind = 'zerotier';
+    } else if (/wintun|clash|mihomo|sing-box|v2ray|nekobox/i.test(name)) {
+      kind = 'wintun';
+    } else if (/wireguard|^wg\d*$/i.test(name)) {
+      kind = 'wireguard';
+    }
+
+    if (kind) {
+      results.push({ name, kind, ...(ipv4 ? { ipv4 } : {}) });
+    }
+  }
+  return results;
 }
 
 function errorMessage(error: unknown): string {
@@ -709,6 +763,8 @@ export class SingboxManager {
    * country group) must therefore be a no-op.
    */
   private tunConfigFingerprint: string | null = null;
+  private tunReloadPending = false;
+  private tunReloadActive = false;
   private suspendedForwarding: Array<{ index: number; alias: string; family: 'ipv4' | 'ipv6' }> = [];
   private macDirectDnsServer?: string;
   private adoptedProxyPorts: number[] = [];
@@ -758,6 +814,7 @@ export class SingboxManager {
       browserCoreRunning: false,
       tunRunning: false,
       tunElevated: false,
+      tunReloading: false,
       isProcessAdmin: false,
       adoptedProxyPorts: [],
     };
@@ -766,6 +823,18 @@ export class SingboxManager {
   // ---------------------------------------------------------------------------
   // Introspection
   // ---------------------------------------------------------------------------
+
+  /** Marks a debounced rule-change reload as pending so the UI reflects it immediately. */
+  setTunReloadPending(pending: boolean): void {
+    const next = Boolean(pending) && this.status.tunRunning;
+    if (this.tunReloadPending === next) return;
+    this.tunReloadPending = next;
+    const reloading = this.tunReloadPending || this.tunReloadActive;
+    if (this.status.tunReloading !== reloading) {
+      this.status.tunReloading = reloading;
+      this.emitStatus();
+    }
+  }
 
   getStatus(): CoreStatus {
     return {
@@ -861,6 +930,9 @@ export class SingboxManager {
     this.status.browserCoreRunning = false;
     this.status.tunRunning = false;
     this.status.tunElevated = false;
+    this.tunReloadPending = false;
+    this.tunReloadActive = false;
+    this.status.tunReloading = false;
     this.tunMode = 'none';
     this.browserClashApi = null;
     this.tunClashApi = null;
@@ -1471,30 +1543,39 @@ export class SingboxManager {
       return this.getStatus();
     }
 
-    await this.validateConfig(this.tunConfigPath);
+    this.tunReloadPending = false;
+    this.tunReloadActive = true;
+    this.status.tunReloading = true;
+    this.emitStatus();
+    try {
+      await this.validateConfig(this.tunConfigPath);
 
-    if (this.tunMode === 'helper') {
-      const auth = this.helperAuth;
-      if (!auth) throw new Error('TUN 助手连接信息丢失，请重新启动 TUN');
-      // Commit the new endpoint/fingerprint/adopted ports only after the helper
-      // actually accepted the reload. A failed reload leaves the old core (and
-      // its config) running, so recording the new state here would make every
-      // later retry look like a no-op and silently skip the restart.
-      await this.reloadHelperWithRetry(auth);
-      this.tunClashApi = clashApi;
-      this.tunConfigFingerprint = fingerprint;
-      this.adoptedProxyPorts = adoptPorts;
-      this.status.adoptedProxyPorts = [...adoptPorts];
-      await this.flushSystemDnsCache();
-      this.appendLog('tun-core', 'info', 'TUN 配置已热重载');
+      if (this.tunMode === 'helper') {
+        const auth = this.helperAuth;
+        if (!auth) throw new Error('TUN 助手连接信息丢失，请重新启动 TUN');
+        // Commit the new endpoint/fingerprint/adopted ports only after the helper
+        // actually accepted the reload. A failed reload leaves the old core (and
+        // its config) running, so recording the new state here would make every
+        // later retry look like a no-op and silently skip the restart.
+        await this.reloadHelperWithRetry(auth);
+        this.tunClashApi = clashApi;
+        this.tunConfigFingerprint = fingerprint;
+        this.adoptedProxyPorts = adoptPorts;
+        this.status.adoptedProxyPorts = [...adoptPorts];
+        await this.flushSystemDnsCache();
+        this.appendLog('tun-core', 'info', 'TUN 配置已热重载');
+        return this.getStatus();
+      }
+
+      // Direct mode: sing-box has no hot reload, restart the child process.
+      const savedCandidates = [...adoptPorts];
+      await this.stopTunUnlocked();
+      return await this.startTunUnlocked(nodes, rules, tunSettings, { adoptCandidatePorts: savedCandidates });
+    } finally {
+      this.tunReloadActive = false;
+      this.status.tunReloading = this.tunReloadPending;
       this.emitStatus();
-      return this.getStatus();
     }
-
-    // Direct mode: sing-box has no hot reload, restart the child process.
-    const savedCandidates = [...adoptPorts];
-    await this.stopTunUnlocked();
-    return this.startTunUnlocked(nodes, rules, tunSettings, { adoptCandidatePorts: savedCandidates });
   }
 
   private async stopTunUnlocked(): Promise<CoreStatus> {
@@ -1532,6 +1613,9 @@ export class SingboxManager {
     this.stopLogTail();
     this.status.tunRunning = false;
     this.status.tunElevated = false;
+    this.tunReloadPending = false;
+    this.tunReloadActive = false;
+    this.status.tunReloading = false;
 
     for (const stale of [this.statusFile, this.sessionFile, this.tunConfigPath]) {
       try {

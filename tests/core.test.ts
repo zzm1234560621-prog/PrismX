@@ -38,7 +38,7 @@ import { getNodeSecurityWarnings } from '../src/shared/nodeSecurity.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { lookupExitInfo, measureNodeDownloadSpeed } from '../src/main/core/nodeTester.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { CN_BYPASS_DOMAIN_SUFFIXES, COUNTRY_AUTO_PORT_START, FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, MAC_DEFAULT_DIRECT_DNS, TUN_DNS_ADDRESS, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, buildBrowserConfig, buildTunConfig, computeCountryAutoPorts, extractDedicatedAppDirPrefix, matchRuleToProcess, stringifySingboxConfig, validateOutboundNodeForSingbox } from '../src/main/core/configBuilder.ts';
+import { AUTO_URLTEST_SUFFIX, CN_BYPASS_DOMAIN_SUFFIXES, COUNTRY_AUTO_PORT_START, FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, MAC_DEFAULT_DIRECT_DNS, OVERSEAS_PROXY_DNS_DOMAIN_SUFFIXES, TUN_DNS_ADDRESS, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, TUN_ROUTE_EXCLUDE_ADDRESS, URLTEST_GROUP_MAX_NODES, buildBrowserConfig, buildTunConfig, computeBrowserAutoGroupsSignature, computeCountryAutoPorts, extractDedicatedAppDirPrefix, matchRuleToProcess, selectUrltestGroupMembers, stringifySingboxConfig, validateOutboundNodeForSingbox } from '../src/main/core/configBuilder.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { allocateLocalPort, decodeBase64Flexible, isValidRealityPublicKey, parseProxyInput } from '../src/main/parsers/proxyParser.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -50,7 +50,7 @@ import { extractDroppedLinkUrl, resolveDroppedTabTarget } from '../src/shared/li
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildChromeBaselineScript, buildFingerprintInjectionScript, buildStandardChromeClientHints, deriveFingerprintProfile, isSameSiteUrl, sanitizeChromeUserAgent } from '../src/shared/fingerprintProfile.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { aggregateTrafficSnapshot, createInitialTrafficRateState, matchConnectionToRule } from '../src/main/core/clashApiClient.ts';
+import { aggregateTrafficSnapshot, buildCountryGroupStatuses, createInitialTrafficRateState, isFakeipAddress, matchConnectionToRule } from '../src/main/core/clashApiClient.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { SubscriptionAutoRefresher, computeSubscriptionNodeDiff } from '../src/main/core/subscriptionRefresher.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -1551,14 +1551,17 @@ describe('Country auto-fastest grouping', () => {
     );
     assert.equal(tunCfg.route.final, 'auto-US');
     const autoUs = tunCfg.outbounds.find((o) => o.tag === 'auto-US');
-    assert.ok(autoUs && autoUs.type === 'urltest');
-    assert.deepEqual(autoUs.outbounds, [`out-${parsed[3].id}`, `out-${parsed[2].id}`].sort());
+    const autoUsUrltest = tunCfg.outbounds.find((o) => o.tag === `auto-US${AUTO_URLTEST_SUFFIX}`);
+    assert.ok(autoUs && autoUs.type === 'selector');
+    assert.equal(autoUs.default, `auto-US${AUTO_URLTEST_SUFFIX}`);
+    assert.ok(autoUsUrltest && autoUsUrltest.type === 'urltest');
+    assert.deepEqual(autoUsUrltest.outbounds, [`out-${parsed[3].id}`, `out-${parsed[2].id}`].sort());
     // A dead member must be noticed within a minute, not three: with `3m` a tab
     // whose selected Japan node died sat on it for minutes.
-    assert.equal(autoUs.interval, '1m');
+    assert.equal(autoUsUrltest.interval, '1m');
     // TUN keeps connections: dropping every connection on the machine on a group
     // switch would interrupt apps that are retrying on their own.
-    assert.equal(autoUs.interrupt_exist_connections, false);
+    assert.equal(autoUsUrltest.interrupt_exist_connections, false);
 
     // The browser group is where a hung page is felt, so it gets the faster
     // interval -- but it must NOT drop existing connections on a group switch:
@@ -2210,11 +2213,10 @@ describe('CountryHealthMonitor (auto-refresh & failover)', () => {
     });
 
     const sigBefore = computeResolvedTunSignature(nodes, rules, 'direct');
-    // Two healthy MY nodes -> the rule rides the kernel `auto-MY` urltest group,
-    // whose tag is what the signature tracks (not the id of whichever node is
-    // currently fastest). That is the whole point: a best-node flip inside a
-    // group must NOT look like a route change, or every flip restarts the core.
-    assert.equal(sigBefore, 'default=direct|r-my=auto-MY');
+    // Two healthy MY nodes -> the rule rides the kernel `auto-MY` group, and
+    // the signature tracks its sorted member IDs so intra-group latency swaps
+    // stay stable while membership additions/removals trigger a sync.
+    assert.equal(sigBefore, 'default=direct|r-my=auto-MY[my-1,my-2]');
 
     // Run 1: my-1 is dead -> monitor fails over to my-2 and signals TUN change
     const res1 = await monitor.checkNow('scheduled');
@@ -2254,7 +2256,7 @@ describe('CountryHealthMonitor (auto-refresh & failover)', () => {
     ];
 
     const before = computeResolvedTunSignature(nodes, rules, 'direct');
-    assert.equal(before, 'default=direct|r-my=auto-MY');
+    assert.equal(before, 'default=direct|r-my=auto-MY[my-1,my-2]');
 
     // my-2 becomes the fastest; both stay healthy.
     const reordered: ProxyNode[] = [
@@ -4150,11 +4152,16 @@ describe('Universal algorithmic speed optimizations (v1.2.0)', () => {
     );
 
     const autoSg = tunCfg.outbounds.find((o) => o.tag === 'auto-SG');
+    const autoSgUrltest = tunCfg.outbounds.find((o) => o.tag === `auto-SG${AUTO_URLTEST_SUFFIX}`);
     assert.ok(autoSg);
-    assert.equal(autoSg.type, 'urltest');
-    assert.deepEqual(autoSg.outbounds, [`out-${vless1.id}`, `out-${vless2.id}`].sort());
-    assert.equal(autoSg.tolerance, 50);
+    assert.equal(autoSg.type, 'selector');
+    assert.equal(autoSg.default, `auto-SG${AUTO_URLTEST_SUFFIX}`);
     assert.equal(autoSg.interrupt_exist_connections, false);
+    assert.ok(autoSgUrltest);
+    assert.equal(autoSgUrltest.type, 'urltest');
+    assert.deepEqual(autoSgUrltest.outbounds, [`out-${vless1.id}`, `out-${vless2.id}`].sort());
+    assert.equal(autoSgUrltest.tolerance, 50);
+    assert.equal(autoSgUrltest.interrupt_exist_connections, false);
     assert.equal(tunCfg.route.final, 'auto-SG');
     assert.equal(tunCfg.dns.final, 'dns-auto-SG');
 
@@ -6698,20 +6705,49 @@ test('TUN dnsMode real-ip disables FakeIP, resolves CN locally, falls back to pr
   );
   assert.ok(cnLocalRule, 'CN domains including qpic.cn must resolve via local-dns in real-ip mode');
 
-  // Unmatched foreign domains (svchost.exe -> google.com) fall back to a
-  // proxy DoH server (`dns-*`) instead of FakeIP.
+  // In real-ip + defaultOutbound === 'direct', known overseas/DNS-poisoned
+  // domains resolve via proxy DoH (`dns-*`), while unknown domestic CDNs/PCDNs
+  // queried by svchost.exe fall through to `dns.final = local-dns` instead of
+  // being poisoned with overseas IPs by a catch-all remote DoH rule.
   const catchAllRemoteRule = (cfg.dns.rules ?? []).find(
     (rule) =>
       typeof rule.server === 'string' &&
       rule.server.startsWith('dns-') &&
       Object.keys(rule).length === 1,
   );
-  assert.ok(catchAllRemoteRule, 'unmatched foreign domains must fall back to a proxy DoH server');
-  assert.match(
-    String(catchAllRemoteRule.server),
-    /^dns-/,
-    'the foreign-domain fallback must be a proxy DoH server tag',
+  assert.equal(
+    catchAllRemoteRule,
+    undefined,
+    'real-ip + default direct must NOT emit a catch-all remote DoH rule that slows down unlisted domestic CDNs',
   );
+  const overseasRemoteRule = (cfg.dns.rules ?? []).find(
+    (rule) =>
+      typeof rule.server === 'string' &&
+      rule.server.startsWith('dns-') &&
+      Array.isArray(rule.domain_suffix) &&
+      (rule.domain_suffix as string[]).includes('google.com') &&
+      (rule.domain_suffix as string[]).includes('openai.com'),
+  );
+  assert.ok(overseasRemoteRule, 'known overseas/poisoned domains must resolve via proxy DoH in real-ip mode');
+  assert.equal(cfg.dns.final, LOCAL_DNS_TAG, 'unmatched system DNS must fall back to local-dns when defaultOutbound is direct');
+
+  // When defaultOutbound is a proxy (global proxy), dns.final points to proxy DoH.
+  const globalRealIpCfg = buildTunConfig(
+    [vless],
+    rules,
+    {
+      enabled: true,
+      defaultOutbound: vless.id,
+      strictRoute: false,
+      dnsMode: 'real-ip',
+      bypassCn: false,
+      localDnsForCn: true,
+      ipv4OnlyDns: true,
+    },
+    'win32',
+  );
+  assert.equal(globalRealIpCfg.dns.final, `dns-${vless.id}`);
+  assertCheckOk(runSingboxCheck(globalRealIpCfg, 'tun-real-ip-global-dns'), 'TUN config with global real-ip DNS mode');
 
   // Without FakeIP there are no synthetic 198.18.0.0/15 addresses to exclude.
   const privateDirectRule = cfg.route.rules.find(
@@ -6766,4 +6802,402 @@ test('TUN dnsMode real-ip disables FakeIP, resolves CN locally, falls back to pr
   const keysMatch = routerSource.match(/const TUN_CONFIG_KEYS = \[([\s\S]*?)\]/);
   assert.ok(keysMatch, 'TUN_CONFIG_KEYS declaration must exist in router.ts');
   assert.match(keysMatch[1], /'dnsMode'/, 'TUN_CONFIG_KEYS must include dnsMode');
+});
+
+describe('TUN split-tunnel separation, DNS, auto-XX diversity & coexistence hardening', () => {
+  test('P0-1: scopes DNS sniff to port 53, gives direct apps 0ms pre-sniff fast-path, and preserves tier precedence', () => {
+    const [vless, hy2] = parseClean([vlessRealityUri(), hysteria2Uri()].join('\n'));
+    const rules: AppRouteRule[] = [
+      {
+        id: 'r-wechat',
+        enabled: true,
+        label: 'WeChat Direct',
+        matchType: 'process_name',
+        matchValue: 'Weixin.exe',
+        targetNodeId: 'direct',
+      },
+      {
+        id: 'r-gemini',
+        enabled: true,
+        label: 'Gemini Proxy',
+        matchType: 'process_path',
+        matchValue: 'C:\\Users\\Alice\\AppData\\Local\\Google\\Gemini\\app-1.24.1\\Gemini.exe',
+        targetNodeId: vless.id,
+      },
+      // Higher-priority nested proxy inside a broader direct directory:
+      // tier-0 proxy MUST NOT be shadowed by tier-1 direct!
+      {
+        id: 'r-suite-direct',
+        enabled: true,
+        label: 'Suite Direct',
+        matchType: 'process_path',
+        matchValue: 'C:\\Apps\\Suite\\main.exe',
+        targetNodeId: 'direct',
+      },
+      {
+        id: 'r-suite-worker-proxy',
+        enabled: true,
+        label: 'Suite Worker Proxy',
+        matchType: 'process_path',
+        matchValue: 'C:\\Apps\\Suite\\sub\\worker.exe',
+        targetNodeId: hy2.id,
+      },
+    ];
+
+    const cfg = buildTunConfig(
+      [vless, hy2],
+      rules,
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, bypassCn: false, ipv4OnlyDns: true },
+      'win32',
+    );
+
+    // Rule 0: DNS-only sniff on port 53; Rule 1: hijack-dns on port 53.
+    assert.deepEqual(cfg.route.rules[0], {
+      port: [53],
+      action: 'sniff',
+      sniffer: ['dns'],
+      timeout: '100ms',
+    });
+    assert.deepEqual(cfg.route.rules[1], {
+      protocol: 'dns',
+      port: [53],
+      action: 'hijack-dns',
+    });
+
+    // Main sniff rule must come AFTER the pre-sniff WeChat direct fast-path and
+    // must be scoped (logical OR of FakeIP + proxy rules), NOT a global catch-all sniff.
+    const mainSniffIdx = cfg.route.rules.findIndex(
+      (r, idx) => idx > 0 && r.action === 'sniff',
+    );
+    assert.ok(mainSniffIdx > 3, 'scoped sniff must appear after DNS hijack, private direct, and direct fast-paths');
+    const mainSniff = cfg.route.rules[mainSniffIdx] as Record<string, unknown>;
+    assert.equal(mainSniff.type, 'logical', 'default-direct mode must scope sniff to FakeIP + proxy rules');
+    assert.equal(mainSniff.mode, 'or');
+
+    // WeChat explicit direct (non-FakeIP logical AND) must precede mainSniffIdx.
+    const wechatPreSniffIdx = cfg.route.rules.findIndex(
+      (r, idx) =>
+        idx < mainSniffIdx &&
+        r.outbound === 'direct' &&
+        r.type === 'logical' &&
+        r.mode === 'and' &&
+        JSON.stringify(r.rules).includes('Weixin.exe') &&
+        JSON.stringify(r.rules).includes(FAKEIP_INET4_RANGE),
+    );
+    assert.ok(wechatPreSniffIdx >= 0, 'explicit direct rule (non-FakeIP) must bypass sniff with 0ms delay');
+
+    // Tier-1 direct regex for C:\Apps\Suite\ is shadowed by tier-0 proxy C:\Apps\Suite\sub\worker.exe,
+    // so it must NOT be hoisted ahead of worker.exe!
+    const suiteDirPreSniff = cfg.route.rules.some(
+      (r, idx) =>
+        idx < mainSniffIdx &&
+        r.outbound === 'direct' &&
+        JSON.stringify(r).includes('process_path_regex') &&
+        JSON.stringify(r).toLowerCase().includes('apps\\\\\\\\suite\\\\\\\\'),
+    );
+    assert.equal(
+      suiteDirPreSniff,
+      false,
+      'a direct directory rule that shadows a nested proxy rule must NOT be hoisted before sniff',
+    );
+    const workerProxyIdx = cfg.route.rules.findIndex(
+      (r) =>
+        r.outbound === `out-${hy2.id}` &&
+        Array.isArray((r as Record<string, unknown>).process_path) &&
+        ((r as Record<string, unknown>).process_path as string[]).some((p) => p.includes('worker.exe')),
+    );
+    const suiteDirPostSniffIdx = cfg.route.rules.findIndex(
+      (r, idx) =>
+        idx > mainSniffIdx &&
+        r.outbound === 'direct' &&
+        Array.isArray((r as Record<string, unknown>).process_path_regex),
+    );
+    assert.ok(workerProxyIdx > mainSniffIdx && suiteDirPostSniffIdx > workerProxyIdx);
+
+    // With bypassCn enabled, explicit direct rules stay post-sniff.
+    const bypassCfg = buildTunConfig(
+      [vless, hy2],
+      rules,
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, bypassCn: true, ipv4OnlyDns: true },
+      'win32',
+    );
+    const bypassSniffIdx = bypassCfg.route.rules.findIndex((r, idx) => idx > 0 && r.action === 'sniff');
+    const wechatHoistedWithBypass = bypassCfg.route.rules.some(
+      (r, idx) => idx < bypassSniffIdx && JSON.stringify(r).includes('Weixin.exe'),
+    );
+    assert.equal(wechatHoistedWithBypass, false, 'bypassCn: true must not hoist explicit direct rules before sniff');
+
+    assertCheckOk(runSingboxCheck(cfg, 'tun-direct-fastpath'), 'TUN direct pre-sniff fast-path config');
+    assertCheckOk(runSingboxCheck(bypassCfg, 'tun-bypass-cn-scoped'), 'TUN bypassCn scoped sniff config');
+  });
+
+  test('P0-2: expands CN CDN/PCDN suffixes and keeps real-ip direct queries local', () => {
+    for (const suffix of ['bilivideo.cn', 'mcdn.bilivideo.cn', 'szbdyd.com', 'ksyuncdn.com', 'kunluncan.com', 'steamcontent.com']) {
+      assert.ok(CN_BYPASS_DOMAIN_SUFFIXES.includes(suffix), `CN_BYPASS_DOMAIN_SUFFIXES must include ${suffix}`);
+    }
+    for (const suffix of ['google.com', 'googleapis.com', 'openai.com', 'anthropic.com', 'github.com', 'telegram.org']) {
+      assert.ok(OVERSEAS_PROXY_DNS_DOMAIN_SUFFIXES.includes(suffix), `OVERSEAS_PROXY_DNS_DOMAIN_SUFFIXES must include ${suffix}`);
+    }
+  });
+
+  test('P0-3: auto-XX guarantees protocol diversity (Hysteria2 not starved by slow VLESS) and tracks member signature changes', () => {
+    const makeSgNode = (id: string, protocol: ProxyNode['protocol'], latencyMs?: number): ProxyNode => ({
+      id,
+      name: `SG-${id}`,
+      protocol,
+      server: '1.2.3.4',
+      port: 443,
+      localPort: 22000,
+      singboxOutbound: { type: protocol === 'hysteria2' ? 'hysteria2' : 'socks', server: '1.2.3.4', server_port: 443 },
+      createdAt: Date.now(),
+      ...(latencyMs !== undefined ? { latencyMs } : {}),
+    });
+
+    const slowVless = Array.from({ length: 10 }, (_, idx) =>
+      makeSgNode(`vless-${String(idx + 1).padStart(2, '0')}`, 'vless', 400 + idx * 50),
+    );
+    const untestedHy2 = [
+      makeSgNode('hy2-01', 'hysteria2'),
+      makeSgNode('hy2-02', 'hysteria2'),
+    ];
+    const allSg = [...slowVless, ...untestedHy2];
+
+    const selected = selectUrltestGroupMembers(allSg, URLTEST_GROUP_MAX_NODES);
+    assert.equal(selected.length, URLTEST_GROUP_MAX_NODES);
+    assert.equal(URLTEST_GROUP_MAX_NODES, 10);
+    assert.ok(selected.some((n) => n.id === 'hy2-01'), 'untested Hysteria2 must enter auto-SG despite 10 tested slow VLESS nodes');
+    assert.ok(selected.some((n) => n.id === 'hy2-02'), 'second Hysteria2 must also enter auto-SG via protocol diversity');
+
+    // Member signature: intra-group speed swap stays identical, while a new fast
+    // 11th node entering the top 10 changes the signature so TUN/browser-core sync!
+    const sgRules: AppRouteRule[] = [
+      { id: 'r-sg', enabled: true, label: 'Gemini', matchType: 'process_name', matchValue: 'Gemini.exe', targetNodeId: 'country:SG' },
+    ];
+    const sig1 = computeResolvedTunSignature(allSg, sgRules, 'direct');
+    const swapped = allSg.map((n) =>
+      n.id === 'vless-01' ? { ...n, latencyMs: 650 } : n.id === 'vless-02' ? { ...n, latencyMs: 380 } : n,
+    );
+    assert.equal(
+      computeResolvedTunSignature(swapped, sgRules, 'direct'),
+      sig1,
+      'swapping speeds among existing top-10 members must keep TUN signature stable',
+    );
+
+    const withNewFast = allSg.map((n) =>
+      n.id === 'vless-10' ? { ...n, latencyMs: 45 } : n,
+    );
+    assert.notEqual(
+      computeResolvedTunSignature(withNewFast, sgRules, 'direct'),
+      sig1,
+      'a newly tested fast node entering the top-10 member set must flip TUN signature',
+    );
+    assert.notEqual(
+      computeBrowserAutoGroupsSignature(withNewFast),
+      computeBrowserAutoGroupsSignature(allSg),
+      'browser-core auto-XX group signature must also flip when top-10 membership changes',
+    );
+
+    // buildCountryGroupStatuses parses selector -> urltest structure cleanly
+    const statuses = buildCountryGroupStatuses(
+      {
+        'auto-SG': {
+          type: 'Selector',
+          now: 'auto-SG-urltest',
+          all: ['auto-SG-urltest', 'out-hy2-01', 'out-vless-01'],
+        },
+        'auto-SG-urltest': {
+          type: 'URLTest',
+          now: 'out-hy2-01',
+          all: ['out-hy2-01', 'out-vless-01'],
+        },
+        'out-hy2-01': { type: 'Hysteria2', history: [{ delay: 62 }] },
+        'out-vless-01': { type: 'VLESS', history: [{ delay: 420 }] },
+      },
+      allSg,
+    );
+    assert.equal(statuses.length, 1);
+    assert.equal(statuses[0].mode, 'auto');
+    assert.equal(statuses[0].activeNodeTag, 'out-hy2-01');
+    assert.equal(statuses[0].activeDelayMs, 62);
+    assert.equal(statuses[0].members.length, 2);
+
+    const manualStatuses = buildCountryGroupStatuses(
+      {
+        'auto-SG': {
+          type: 'Selector',
+          now: 'out-vless-01',
+          all: ['auto-SG-urltest', 'out-hy2-01', 'out-vless-01'],
+        },
+        'auto-SG-urltest': {
+          type: 'URLTest',
+          now: 'out-hy2-01',
+          all: ['out-hy2-01', 'out-vless-01'],
+        },
+        'out-hy2-01': { type: 'Hysteria2', history: [{ delay: 62 }] },
+        'out-vless-01': { type: 'VLESS', history: [{ delay: 420 }] },
+      },
+      allSg,
+    );
+    assert.equal(manualStatuses[0].mode, 'manual');
+    assert.equal(manualStatuses[0].activeNodeTag, 'out-vless-01');
+  });
+
+  test('P1-4: matches Windows external companion processes for process_path rules and rescues unknown-process FakeIP', () => {
+    const [vless] = parseClean(vlessRealityUri());
+    const wechatPathRule: AppRouteRule = {
+      id: 'r-wechat-path',
+      enabled: true,
+      label: 'WeChat',
+      matchType: 'process_path',
+      matchValue: 'C:\\Program Files\\Tencent\\Weixin\\Weixin.exe',
+      targetNodeId: 'direct',
+    };
+    const geminiPathRule: AppRouteRule = {
+      id: 'r-gemini-path',
+      enabled: true,
+      label: 'Gemini',
+      matchType: 'process_path',
+      matchValue: 'C:\\Users\\Alice\\AppData\\Local\\Google\\Gemini\\app-1.24.1\\Gemini.exe',
+      targetNodeId: vless.id,
+    };
+
+    // WeChatAppEx.exe lives outside WeChat's install dir under %APPDATA%
+    const externalWechatMatch = matchRuleToProcess(
+      wechatPathRule,
+      'C:\\Users\\Alice\\AppData\\Roaming\\Tencent\\xwechat\\xplugin\\WeChatAppEx.exe',
+      'WeChatAppEx.exe',
+    );
+    assert.ok(externalWechatMatch, 'process_path rule for Weixin.exe must match external WeChatAppEx.exe');
+
+    const cfg = buildTunConfig(
+      [vless],
+      [wechatPathRule, geminiPathRule],
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, ipv4OnlyDns: true },
+      'win32',
+    );
+    assert.ok(
+      cfg.route.rules.some((r) => JSON.stringify(r).includes('WeChatAppEx.exe')),
+      'emitted TUN config must include WeChatAppEx.exe external companion for Weixin.exe path rule',
+    );
+
+    // FakeIP unknown-process rescue rule must exist
+    const rescueRule = cfg.route.rules.find(
+      (r) =>
+        r.type === 'logical' &&
+        r.mode === 'and' &&
+        r.outbound === `out-${vless.id}` &&
+        JSON.stringify(r.rules).includes(FAKEIP_INET4_RANGE) &&
+        JSON.stringify(r.rules).includes('"invert":true') &&
+        JSON.stringify(r.rules).includes('google.com'),
+    );
+    assert.ok(rescueRule, 'FakeIP mode must include an unknown-process overseas rescue rule');
+    assertCheckOk(runSingboxCheck(cfg, 'tun-companions-rescue'), 'TUN companions + FakeIP rescue config');
+
+    // Live traffic monitor flags unknown-process FakeIP connections
+    assert.equal(isFakeipAddress('198.18.0.42'), true);
+    assert.equal(isFakeipAddress('198.19.255.1'), true);
+    assert.equal(isFakeipAddress('fc00::1'), true);
+    assert.equal(isFakeipAddress('8.8.8.8'), false);
+
+    const { snapshot } = aggregateTrafficSnapshot(
+      null,
+      {
+        uploadTotal: 100,
+        downloadTotal: 200,
+        connections: [
+          {
+            id: 'c-unknown',
+            upload: 100,
+            download: 200,
+            start: new Date().toISOString(),
+            chains: ['out-vless', 'auto-SG'],
+            metadata: {
+              network: 'tcp',
+              destinationIP: '198.18.0.55',
+              destinationPort: 443,
+              host: 'geminiweb-pa.clients6.google.com',
+              process: '',
+              processPath: '',
+            },
+          },
+        ],
+      },
+      createInitialTrafficRateState(),
+      Date.now(),
+      [geminiPathRule],
+      [vless],
+    );
+    assert.equal(snapshot.connections[0]?.unknownProcessFakeip, true);
+    assert.deepEqual(snapshot.connections[0]?.chains, ['out-vless', 'auto-SG']);
+  });
+
+  test('P1-5: emits route_exclude_address and detects rival proxy clients & overlay virtual adapters', async () => {
+    const { detectAllRivalProxyClientsFromTasklistCsv, detectVirtualAdapters } = await import(
+      '../src/main/core/singboxManager'
+    );
+    const [vless] = parseClean(vlessRealityUri());
+    const cfg = buildTunConfig(
+      [vless],
+      [],
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, ipv4OnlyDns: true },
+      'win32',
+    );
+    const tunInbound = cfg.inbounds.find((i) => i.tag === TUN_INBOUND_TAG) as Record<string, unknown>;
+    const excludes = tunInbound.route_exclude_address as string[];
+    assert.ok(Array.isArray(excludes));
+    assert.ok(excludes.includes('100.64.0.0/10'), 'Tailscale CGNAT must be excluded from TUN');
+    assert.ok(excludes.includes('169.254.0.0/16'), 'APIPA link-local must be excluded from TUN');
+    assert.ok(excludes.includes('fd7a:115c:a1e0::/48'), 'Tailscale IPv6 ULA must be excluded from TUN');
+    assert.equal(excludes.includes(FAKEIP_INET4_RANGE), false, 'FakeIP range must never be excluded');
+    assert.deepEqual(excludes, TUN_ROUTE_EXCLUDE_ADDRESS);
+    assertCheckOk(runSingboxCheck(cfg, 'tun-route-exclude'), 'TUN route_exclude_address config');
+
+    const csv = [
+      '"svchost.exe","1024","Services","0","12,000 K"',
+      '"v2rayN.exe","2048","Console","1","45,000 K"',
+      '"mihomo.exe","3072","Console","1","38,000 K"',
+      '"sing-box.exe","4096","Console","1","28,000 K"',
+    ].join('\r\n');
+    assert.deepEqual(detectAllRivalProxyClientsFromTasklistCsv(csv), ['v2rayn.exe', 'mihomo.exe']);
+
+    const adapters = detectVirtualAdapters({
+      PrismXTUN: [{ address: '172.19.0.1', netmask: '255.255.255.252', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '172.19.0.1/30' }],
+      Tailscale: [{ address: '100.88.12.34', netmask: '255.192.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '100.88.12.34/10' }],
+      'ZeroTier One [abc]': [{ address: '10.147.20.5', netmask: '255.255.255.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '10.147.20.5/24' }],
+      'Wi-Fi': [{ address: '192.168.1.50', netmask: '255.255.255.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '192.168.1.50/24' }],
+    });
+    assert.equal(adapters.length, 2);
+    assert.equal(adapters[0].kind, 'tailscale');
+    assert.equal(adapters[1].kind, 'zerotier');
+  });
+
+  test('Backward compatibility: legacy minimal TunSettings builds valid TUN config and loads cleanly', async () => {
+    const { StateStore } = await import('../src/main/storage/store');
+    const [vless] = parseClean(vlessRealityUri());
+    const legacySettings = {
+      enabled: true,
+      defaultOutbound: 'direct',
+      strictRoute: false,
+    } as TunSettings;
+    const cfg = buildTunConfig([vless], [], legacySettings, 'win32');
+    assert.equal(cfg.route.final, 'direct');
+    assertCheckOk(runSingboxCheck(cfg, 'tun-legacy-compat'), 'TUN legacy TunSettings compat');
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-legacy-tun-'));
+    try {
+      fs.writeFileSync(
+        path.join(dir, 'state.json'),
+        JSON.stringify({ tunSettings: legacySettings }),
+        'utf8',
+      );
+      const store = new StateStore(dir);
+      store.load();
+      const loaded = store.getTunSettings();
+      assert.equal(loaded.dnsMode, 'fakeip');
+      assert.equal(loaded.localDnsForCn, true);
+      assert.equal(loaded.adoptProxyPorts, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 
 import {
   extractCountryCode,
+  getCountryInfoByCode,
   groupNodesByCountry,
   makeCountryTargetId,
 } from '../../shared/countryGroups';
@@ -16,7 +17,10 @@ import type {
   ProxyNode,
   SystemProxyStatus,
   TrafficSnapshot,
+  TunCountryGroupStatus,
+  TunDiagnostics,
   TunStack,
+  VirtualAdapterInfo,
 } from '../../shared/types';
 import { api, BLOCK_NODE_ID, DIRECT_NODE_ID } from '../lib/api';
 import { copyText } from '../lib/clipboard';
@@ -336,13 +340,26 @@ const LiveTrafficPanel = memo(function LiveTrafficPanel({
                       </span>
                     </td>
                     <td style={{ maxWidth: 180 }}>
-                      <span
-                        className="mono"
-                        style={{ fontSize: 11.5 }}
-                        title={conn.processPath || conn.processName}
-                      >
-                        {conn.processName ? truncate(conn.processName, 26) : '—'}
-                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span
+                          className="mono"
+                          style={{ fontSize: 11.5 }}
+                          title={conn.processPath || conn.processName}
+                        >
+                          {conn.processName ? truncate(conn.processName, 26) : '—'}
+                        </span>
+                        {conn.unknownProcessFakeip ? (
+                          <span
+                            className="chip chip-tiny chip-warn"
+                            title={t(
+                              'Windows 瞬时未查到进程，已按防漏策略处理',
+                              'Windows could not resolve the process at that instant; handled by the anti-leak policy.',
+                            )}
+                          >
+                            {t('未知进程 · FakeIP', 'Unknown process · FakeIP')}
+                          </span>
+                        ) : null}
+                      </div>
                     </td>
                     <td style={{ maxWidth: 240 }}>
                       <span title={conn.destination || conn.host}>{truncate(conn.host || '—', 38)}</span>
@@ -466,6 +483,11 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
   const osLabel = hostPlatform === 'darwin' ? 'macOS' : hostPlatform === 'linux' ? 'Linux' : 'Windows';
 
   const [tunBusy, setTunBusy] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<TunDiagnostics | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [stackFixBusy, setStackFixBusy] = useState(false);
+  const [groupSelectBusy, setGroupSelectBusy] = useState<string | null>(null);
+  const [groupRetestBusy, setGroupRetestBusy] = useState<string | null>(null);
   const countryGroups = useMemo(() => groupNodesByCountry(nodes), [nodes]);
 
   // Pre-index nodes and country groups once so rendering a row never re-runs the
@@ -522,6 +544,18 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     }
   }, []);
 
+  const refreshDiagnostics = useCallback(async (showSpinner = false) => {
+    if (showSpinner) setDiagBusy(true);
+    try {
+      setDiagnostics(await api.getTunDiagnostics());
+    } catch {
+      // Diagnostics are best-effort: an older main process or a restarting core
+      // must never break the routing page.
+    } finally {
+      if (showSpinner) setDiagBusy(false);
+    }
+  }, []);
+
   const loadScannedApps = useCallback(async (forceRefresh = false) => {
     setAppsLoading(true);
     setAppsError(null);
@@ -538,11 +572,12 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
   useEffect(() => {
     void loadScannedApps(false);
     void refreshSystemProxy();
+    void refreshDiagnostics();
     return api.onTestProgress((progress) => {
       setTestProgress(progress);
       setTestingAll(progress.running);
     });
-  }, [loadScannedApps, refreshSystemProxy]);
+  }, [loadScannedApps, refreshSystemProxy, refreshDiagnostics]);
 
   // Poll system proxy status while TUN is running so conflicts (e.g. third-party VPNs) surface.
   // 30s is frequent enough for a conflict warning and avoids hammering the OS proxy query.
@@ -554,14 +589,25 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     return () => window.clearInterval(timer);
   }, [coreStatus.tunRunning, refreshSystemProxy]);
 
+  // Environment self-check: poll every 15s while TUN is on, so rival proxies,
+  // virtual adapters, untested nodes and auto-group selection stay current.
+  useEffect(() => {
+    if (!coreStatus.tunRunning) return;
+    const timer = window.setInterval(() => {
+      void refreshDiagnostics();
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [coreStatus.tunRunning, refreshDiagnostics]);
+
   // Refresh immediately when the window regains focus, regardless of TUN state.
   useEffect(() => {
     const onFocus = () => {
       void refreshSystemProxy();
+      void refreshDiagnostics();
     };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, [refreshSystemProxy]);
+  }, [refreshSystemProxy, refreshDiagnostics]);
 
   /** Pre-index rules by path and by process name; first match wins, matching the old `find` order. */
   const { pathRules, nameRules } = useMemo(() => {
@@ -660,6 +706,142 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
       ui.notify(t(`TUN 操作失败：${errorMessage(err)}`, `TUN operation failed: ${errorMessage(err)}`), 'error');
     } finally {
       setTunBusy(false);
+      // Start/stop/reload changes the diagnostics surface; refresh right away.
+      void refreshDiagnostics();
+    }
+  };
+
+  const handleRestoreRecommendedTun = async () => {
+    if (stackFixBusy) return;
+    setStackFixBusy(true);
+    try {
+      await api.updateTunSettings({
+        stack: 'gvisor',
+        stackUserChosen: true,
+        mtu: 9000,
+        dnsMode: 'fakeip',
+      });
+      await onRefresh();
+      void refreshDiagnostics();
+      ui.notify(
+        t(
+          '已恢复推荐配置：gVisor + MTU 9000 + FakeIP',
+          'Restored recommended settings: gVisor + MTU 9000 + FakeIP',
+        ),
+        'success',
+      );
+    } catch (err) {
+      ui.notify(
+        t(`恢复推荐配置失败：${errorMessage(err)}`, `Failed to restore recommended settings: ${errorMessage(err)}`),
+        'error',
+      );
+    } finally {
+      setStackFixBusy(false);
+    }
+  };
+
+  const groupTargetLabel = (group: TunCountryGroupStatus, tag: string): string => {
+    if (!tag) return t('未知节点', 'Unknown node');
+    if (tag === group.urltestTag) {
+      return t(`自动优选 (${group.urltestTag})`, `Auto (${group.urltestTag})`);
+    }
+    const member = group.members.find((item) => item.tag === tag);
+    return member ? `${member.name} · ${member.protocol}` : tag;
+  };
+
+  const groupMemberDelayLabel = (member: TunCountryGroupStatus['members'][number]): string => {
+    if (typeof member.delayMs === 'number' && member.delayMs > 0) {
+      return t(`实时 ${formatLatency(member.delayMs, lang)}`, `live ${formatLatency(member.delayMs, lang)}`);
+    }
+    if (typeof member.testedLatencyMs === 'number' && member.testedLatencyMs > 0) {
+      return t(
+        `上次 ${formatLatency(member.testedLatencyMs, lang)}`,
+        `last ${formatLatency(member.testedLatencyMs, lang)}`,
+      );
+    }
+    return t('未测速', 'Untested');
+  };
+
+  const toggleGroupBusy = Boolean(groupSelectBusy || groupRetestBusy);
+
+  const handleSelectGroupNode = async (group: TunCountryGroupStatus, nextTag: string) => {
+    if (toggleGroupBusy) return;
+    setGroupSelectBusy(group.groupTag);
+    try {
+      const result = await api.selectTunGroupNode(group.groupTag, nextTag, {
+        dropStaleConnections: true,
+      });
+      await refreshDiagnostics();
+      if (!result.ok) {
+        ui.notify(
+          t(`切换 ${group.groupTag} 失败，请稍后重试`, `Failed to switch ${group.groupTag}; try again`),
+          'error',
+        );
+        return;
+      }
+      const info = getCountryInfoByCode(group.code.toUpperCase());
+      ui.notify(
+        t(
+          `已将 ${info.flag} ${countryName(info.code, info.name)} (${group.groupTag}) 切换到「${groupTargetLabel(
+            group,
+            nextTag,
+          )}」，并断开 ${result.closedConnections} 条旧连接`,
+          `Switched ${info.flag} ${countryName(info.code, info.name)} (${group.groupTag}) to "${groupTargetLabel(
+            group,
+            nextTag,
+          )}" and closed ${result.closedConnections} stale connection(s)`,
+        ),
+        'success',
+      );
+    } catch (err) {
+      ui.notify(
+        t(`切换自动组节点失败：${errorMessage(err)}`, `Failed to switch auto-group node: ${errorMessage(err)}`),
+        'error',
+      );
+    } finally {
+      setGroupSelectBusy(null);
+    }
+  };
+
+  const handleRetestGroup = async (group: TunCountryGroupStatus) => {
+    if (toggleGroupBusy) return;
+    setGroupRetestBusy(group.groupTag);
+    try {
+      const result = await api.retestTunGroupAndDropStale(group.groupTag);
+      await refreshDiagnostics();
+      if (!result.ok) {
+        ui.notify(
+          t(`重测 ${group.groupTag} 失败，请稍后重试`, `Failed to retest ${group.groupTag}; try again`),
+          'error',
+        );
+        return;
+      }
+      const activeMember = group.members.find((member) => member.tag === result.activeNodeTag);
+      const activeName = activeMember?.name ?? result.activeNodeTag ?? t('未知节点', 'Unknown node');
+      const info = getCountryInfoByCode(group.code.toUpperCase());
+      ui.notify(
+        t(
+          `已重测 ${info.flag} ${countryName(info.code, info.name)} (${group.groupTag})：当前活跃节点 ${activeName}（${formatLatency(
+            result.activeDelayMs,
+            lang,
+          )}），已清理 ${result.closedConnections} 条旧慢代理连接（直连与其他正常连接不受影响）。`,
+          `Retested ${info.flag} ${countryName(info.code, info.name)} (${group.groupTag}): active node ${activeName} (${formatLatency(
+            result.activeDelayMs,
+            lang,
+          )}), dropped ${result.closedConnections} stale proxied connection(s) (direct and healthy connections untouched).`,
+        ),
+        'success',
+      );
+    } catch (err) {
+      ui.notify(
+        t(
+          `重测并清理旧慢连接失败：${errorMessage(err)}`,
+          `Failed to retest and drop stale connections: ${errorMessage(err)}`,
+        ),
+        'error',
+      );
+    } finally {
+      setGroupRetestBusy(null);
     }
   };
 
@@ -689,6 +871,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
       ui.notify(t(`测速失败：${errorMessage(err)}`, `Speed test failed: ${errorMessage(err)}`), 'error');
     } finally {
       setTestingAll(false);
+      void refreshDiagnostics();
     }
   };
 
@@ -1236,6 +1419,24 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     setPreviewOpen(true);
   };
 
+  // Win11 防呆: mixed/system stacks and small MTUs cause LAST_ACK stalls on
+  // long-lived connections (e.g. WeChat Moments image CDNs). Warn, never block.
+  const showWinStackWarn =
+    hostPlatform === 'win32' &&
+    ((tunSettings.stack ?? 'gvisor') !== 'gvisor' || (tunSettings.mtu ?? 1500) < 4500);
+
+  const normalizedUntestedRatio = diagnostics
+    ? Math.min(1, Math.max(0, diagnostics.untestedRatio > 1 ? diagnostics.untestedRatio / 100 : diagnostics.untestedRatio))
+    : 0;
+  const untestedPct = Math.round(normalizedUntestedRatio * 100);
+  const showUntestedWarn = Boolean(
+    diagnostics && diagnostics.totalNodesCount > 0 && normalizedUntestedRatio > 0.3,
+  );
+  const showDiagnostics = Boolean(diagnostics) || coreStatus.tunRunning;
+  const liveCountryGroups = coreStatus.tunRunning ? diagnostics?.countryGroups ?? [] : [];
+  const formatVirtualAdapter = (adapter: VirtualAdapterInfo): string =>
+    `${adapter.name}${adapter.ipv4 ? ` (${adapter.ipv4})` : ''}`;
+
   return (
     <div className="view">
       <header className="view-header">
@@ -1271,10 +1472,15 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={tunBusy}
+                disabled={tunBusy || Boolean(coreStatus.tunReloading)}
                 onClick={() => void handleTunAction('reload')}
               >
-                <ReloadIcon size={14} /> {t('重新应用规则', 'Reapply Rules')}
+                {tunBusy || coreStatus.tunReloading ? (
+                  <span className="spinner spinner-xs" />
+                ) : (
+                  <ReloadIcon size={14} />
+                )}
+                {t('重新应用规则', 'Reapply Rules')}
               </button>
               <button
                 type="button"
@@ -1322,14 +1528,22 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                       )}
               </p>
             </div>
-            <span className={`chip ${coreStatus.tunRunning ? 'chip-ok' : ''}`}>
-              <ShieldIcon size={12} />
-              {coreStatus.tunRunning
-                ? coreStatus.tunElevated
-                  ? t('已开启 · 提权守护中', 'On · elevated')
-                  : t('已开启', 'On')
-                : t('未开启', 'Off')}
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+              <span className={`chip ${coreStatus.tunRunning ? 'chip-ok' : ''}`}>
+                <ShieldIcon size={12} />
+                {coreStatus.tunRunning
+                  ? coreStatus.tunElevated
+                    ? t('已开启 · 提权守护中', 'On · elevated')
+                    : t('已开启', 'On')
+                  : t('未开启', 'Off')}
+              </span>
+              {coreStatus.tunReloading ? (
+                <span className="chip chip-accent">
+                  <span className="spinner spinner-xs" />
+                  {t('正在重载 TUN 规则…', 'Reloading TUN rules…')}
+                </span>
+              ) : null}
+            </div>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 18, flexWrap: 'wrap' }}>
@@ -1480,9 +1694,9 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   void api.updateTunSettings({ mtu: Number(e.target.value) }).then(onRefresh)
                 }
               >
-                <option value="1500">{t('1500（推荐 · 标准以太网）', '1500 (recommended · standard Ethernet)')}</option>
-                <option value="1420">{t('1420（PPPoE / 手机热点）', '1420 (PPPoE / phone hotspot)')}</option>
-                <option value="9000">{t('9000（旧默认 · 大包，实测更慢）', '9000 (old default · jumbo, measured slower)')}</option>
+                <option value="1500">{t('1500（标准以太网）', '1500 (standard Ethernet)')}</option>
+                <option value="1420">{t('1420（PPPoE / 手机热点）', '1420 (PPPoE / hotspot)')}</option>
+                <option value="9000">{t('9000（Win11 推荐 · 配合 gVisor）', '9000 (Win11 recommended · with gVisor)')}</option>
               </select>
             </label>
 
@@ -1567,6 +1781,52 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               </span>
             </label>
           </div>
+
+          <div className="dns-mode-hint">
+            <span>
+              <strong>FakeIP</strong>
+              {t(
+                '：适合代理软件较多或防 DNS 污染场景；首开 <1ms，国内常用域名已自动走本地真实 IP。',
+                ': best with many proxy apps or DNS-poisoning-prone networks; first open <1ms, and common CN domains already resolve to local real IPs.',
+              )}
+            </span>
+            <span>
+              <strong>Real-IP</strong>
+              {t(
+                '：禁用 FakeIP，国内直连与未知系统查询优先走本地 DNS，仅代理进程与常见海外域名走远程 DoH，适合对 FakeIP 敏感的软件。',
+                ': disables FakeIP; direct CN traffic and unknown system lookups prefer local DNS, only proxied processes and common overseas domains use remote DoH. Best for apps sensitive to FakeIP.',
+              )}
+            </span>
+          </div>
+
+          {showWinStackWarn ? (
+            <div
+              className="inline-alert warn"
+              style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}
+            >
+              <span style={{ display: 'flex', alignItems: 'flex-start', gap: 8, flex: '1 1 420px' }}>
+                <AlertIcon size={14} />
+                <span>
+                  {t(
+                    'Windows 11 下使用 mixed/system 协议栈或低 MTU（<4500）可能导致微信朋友圈图床/长连接出现 TCP LAST_ACK 卡死或发粘。gVisor + MTU 9000 + FakeIP 是 Win11 推荐配置。',
+                    'On Windows 11, the mixed/system stack or a low MTU (<4500) can leave WeChat Moments image CDNs / long-lived connections stuck in TCP LAST_ACK or feeling sticky. gVisor + MTU 9000 + FakeIP is the recommended Win11 setup.',
+                  )}
+                </span>
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={stackFixBusy}
+                onClick={() => void handleRestoreRecommendedTun()}
+              >
+                {stackFixBusy ? <span className="spinner spinner-xs" /> : <ZapIcon size={13} />}
+                {t(
+                  '一键恢复推荐配置（gVisor + MTU 9000 + FakeIP）',
+                  'Restore Recommended (gVisor + MTU 9000 + FakeIP)',
+                )}
+              </button>
+            </div>
+          ) : null}
 
           {sysProxy?.enabled ? (
             <div className="inline-alert warn" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
@@ -1699,6 +1959,211 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
             <div className="inline-alert error">
               <AlertIcon size={14} /> {t('TUN 错误：', 'TUN error: ')}
               {coreStatus.tunError}
+            </div>
+          ) : null}
+
+          {showDiagnostics ? (
+            <div className="tun-diagnostics">
+              <div className="tun-diagnostics-head">
+                <div>
+                  <strong>{t('网络环境自检', 'Network Environment Check')}</strong>
+                  <span className="tun-diagnostics-sub">
+                    {diagnostics
+                      ? t(
+                          `最近更新 ${formatRelative(diagnostics.checkedAt, lang)} · 每 15 秒自动刷新`,
+                          `Updated ${formatRelative(diagnostics.checkedAt, lang)} · auto-refreshes every 15s`,
+                        )
+                      : t('正在读取网络环境…', 'Reading network environment…')}
+                  </span>
+                </div>
+                <div className="header-actions">
+                  {diagnostics?.tunReloading || coreStatus.tunReloading ? (
+                    <span className="chip chip-tiny chip-accent">
+                      <span className="spinner spinner-xs" />
+                      {t('规则重载中', 'Reloading rules')}
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={diagBusy}
+                    onClick={() => void refreshDiagnostics(true)}
+                  >
+                    {diagBusy ? <span className="spinner spinner-xs" /> : <ReloadIcon size={12} />}
+                    {t('刷新自检', 'Refresh')}
+                  </button>
+                </div>
+              </div>
+
+              {diagnostics ? (
+                <div className="tun-diagnostics-rows">
+                  <div className="tun-diagnostics-row">
+                    <span className="tun-diagnostics-label">{t('并行代理软件', 'Rival proxy clients')}</span>
+                    {diagnostics.rivalProxyClients.length > 0 ? (
+                      <span
+                        className="chip chip-tiny chip-warn"
+                        style={{ whiteSpace: 'normal' }}
+                        title={diagnostics.rivalProxyClients.join(' / ')}
+                      >
+                        <AlertIcon size={11} />
+                        {t(
+                          `检测到 ${diagnostics.rivalProxyClients.join(' / ')} 同时运行，可能争抢路由或端口`,
+                          `Detected ${diagnostics.rivalProxyClients.join(' / ')} running; they may fight for routes or ports`,
+                        )}
+                      </span>
+                    ) : (
+                      <span className="chip chip-tiny chip-ok">
+                        <CheckIcon size={11} /> {t('未检测到并行代理软件', 'No rival proxy clients')}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="tun-diagnostics-row">
+                    <span className="tun-diagnostics-label">{t('虚拟网卡共存', 'Virtual adapters')}</span>
+                    {diagnostics.virtualAdapters.length > 0 ? (
+                      <span
+                        className="chip chip-tiny"
+                        style={{ whiteSpace: 'normal' }}
+                        title={diagnostics.virtualAdapters.map(formatVirtualAdapter).join(' / ')}
+                      >
+                        <ShieldIcon size={11} />
+                        {t(
+                          `检测到 ${diagnostics.virtualAdapters
+                            .map(formatVirtualAdapter)
+                            .join(' / ')} 虚拟网卡，已通过 route_exclude_address 自动排除冲突网段`,
+                          `Detected ${diagnostics.virtualAdapters
+                            .map(formatVirtualAdapter)
+                            .join(' / ')}; conflicting subnets are automatically excluded via route_exclude_address`,
+                        )}
+                      </span>
+                    ) : (
+                      <span className="chip chip-tiny">{t('未检测到第三方虚拟网卡', 'No third-party virtual adapters')}</span>
+                    )}
+                  </div>
+
+                  <div className="tun-diagnostics-row">
+                    <span className="tun-diagnostics-label">{t('节点测速健康度', 'Node test health')}</span>
+                    <span className={`chip chip-tiny ${showUntestedWarn ? 'chip-warn' : 'chip-ok'}`}>
+                      {t(
+                        `未测速节点 ${diagnostics.untestedNodesCount} / ${diagnostics.totalNodesCount} (${untestedPct}%)`,
+                        `Untested nodes ${diagnostics.untestedNodesCount} / ${diagnostics.totalNodesCount} (${untestedPct}%)`,
+                      )}
+                    </span>
+                    {showUntestedWarn ? (
+                      <>
+                        <span className="chip chip-tiny chip-warn">
+                          <AlertIcon size={11} />
+                          {t('未测速占比偏高，自动优选的节点可能不准', 'High untested ratio; auto-picked nodes may be inaccurate')}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          disabled={testingAll || nodes.length === 0}
+                          onClick={() => void handleTestAllNodes()}
+                        >
+                          {testingAll ? <span className="spinner spinner-xs" /> : <ZapIcon size={12} />}
+                          {t('立即测速', 'Test Now')}
+                        </button>
+                      </>
+                    ) : null}
+                  </div>
+                </div>
+              ) : (
+                <div className="empty-state" style={{ padding: '10px 8px' }}>
+                  <span className="spinner" /> {t('正在读取网络环境自检数据…', 'Reading network diagnostics…')}
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          {liveCountryGroups.length > 0 ? (
+            <div className="tun-diagnostics tun-country-groups">
+              <div className="tun-diagnostics-head">
+                <div>
+                  <strong>{t('国家自动组实时选路', 'Country Auto Groups · Live Selection')}</strong>
+                  <span className="tun-diagnostics-sub">
+                    {t(
+                      '来自 Clash API 的实测状态；手动切换或重测会断开该组的旧连接',
+                      'Live state from the Clash API; switching or retesting drops stale connections in that group',
+                    )}
+                  </span>
+                </div>
+              </div>
+              <div className="tun-country-group-list">
+                {liveCountryGroups.map((group) => {
+                  const info = getCountryInfoByCode(group.code.toUpperCase());
+                  const selectedValue =
+                    group.selectedTag && group.members.some((member) => member.tag === group.selectedTag)
+                      ? group.selectedTag
+                      : group.urltestTag;
+                  const selectBusy = groupSelectBusy === group.groupTag;
+                  const retestBusy = groupRetestBusy === group.groupTag;
+                  const activeTone = latencyTone(group.activeDelayMs);
+                  const activeToneClass =
+                    activeTone === 'slow' ? 'chip-warn' : activeTone === 'unknown' ? '' : 'chip-ok';
+                  return (
+                    <div className="tun-country-group-card" key={group.groupTag}>
+                      <div className="tun-country-group-head">
+                        <span className="tun-country-group-title">
+                          {info.flag} {countryName(group.code, info.name)}
+                          <span className="mono" style={{ fontSize: 11, color: 'var(--text-dim)' }}>
+                            {' '}
+                            ({group.groupTag})
+                          </span>
+                        </span>
+                        <div className="header-actions">
+                          <span className={`chip chip-tiny ${group.mode === 'auto' ? 'chip-ok' : 'chip-warn'}`}>
+                            {group.mode === 'auto' ? t('自动优选', 'Auto') : t('手动指定', 'Manual')}
+                          </span>
+                          <span className={`chip chip-tiny ${activeToneClass}`}>
+                            {t('实时延迟 ', 'Live ')}
+                            {formatLatency(group.activeDelayMs, lang)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="tun-country-group-active">
+                        <span style={{ color: 'var(--text-dim)' }}>{t('当前活跃节点：', 'Active node:')}</span>
+                        <strong>{group.activeNodeName ?? t('暂无活跃节点', 'No active node')}</strong>
+                      </div>
+
+                      <div className="tun-country-group-controls">
+                        <select
+                          className="select"
+                          value={selectedValue}
+                          disabled={toggleGroupBusy}
+                          title={t('切换该国家自动组的实际出口（会清理旧连接）', 'Switch this country auto group (drops stale connections)')}
+                          onChange={(e) => {
+                            if (e.target.value === selectedValue) return;
+                            void handleSelectGroupNode(group, e.target.value);
+                          }}
+                        >
+                          <option value={group.urltestTag}>
+                            {t(`自动优选 (${group.urltestTag})`, `Auto (${group.urltestTag})`)}
+                          </option>
+                          {group.members.map((member) => (
+                            <option key={member.tag} value={member.tag}>
+                              {`${member.name} · ${member.protocol.toUpperCase()} · ${groupMemberDelayLabel(member)}${
+                                member.selected ? t(' · 当前', ' · current') : ''
+                              }`}
+                            </option>
+                          ))}
+                        </select>
+                        {selectBusy ? <span className="spinner spinner-xs" /> : null}
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={toggleGroupBusy}
+                          onClick={() => void handleRetestGroup(group)}
+                        >
+                          {retestBusy ? <span className="spinner spinner-xs" /> : <ZapIcon size={13} />}
+                          {t('重测并清理旧慢连接', 'Retest & Drop Stale')}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           ) : null}
         </section>

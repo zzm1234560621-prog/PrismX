@@ -65,6 +65,18 @@ const KILL_SECOND_ESCALATION_MS = 2600;
  */
 const KILL_HARD_TIMEOUT_MS = 8000;
 
+/**
+ * tun-core.log growth guard.
+ *
+ * The helper appends to this file for its whole lifetime, so a chatty or
+ * wedged sing-box could otherwise fill the disk. The size is sampled every
+ * LOG_CHECK_INTERVAL_BYTES of appended output; once the file passes
+ * MAX_LOG_BYTES it is rewritten to its last KEEP_TAIL_BYTES.
+ */
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+const KEEP_TAIL_BYTES = 1 * 1024 * 1024;
+const LOG_CHECK_INTERVAL_BYTES = 64 * 1024;
+
 /* -------------------------------------------------------------------------- */
 /* bootstrap                                                                  */
 /* -------------------------------------------------------------------------- */
@@ -153,6 +165,10 @@ let currentPort = null;
 let watchdogTimer = null;
 let server = null;
 let logStream = null;
+/** Bytes appended since the last size check; drives rotateLogIfNeeded(false). */
+let bytesSinceSizeCheck = 0;
+/** Re-entrancy guard: rotation must never recurse through logging. */
+let rotatingLog = false;
 const suspendedForwarding = [];
 let savedMacDns = null;
 let cleanedUpTunState = false;
@@ -166,11 +182,149 @@ function timestamp() {
   return new Date().toISOString();
 }
 
+/** Reports a log problem on stderr without touching the log being rotated. */
+function reportLogProblem(message) {
+  try {
+    process.stderr.write(`tun-helper: ${message}\n`);
+  } catch {
+    // nothing sensible to do if stderr is gone too
+  }
+}
+
+/**
+ * Opens (or reopens) the append-only log stream and attaches its error
+ * handler. A broken log is never fatal: the handler only detaches the stream,
+ * so the next logLine falls back to stderr.
+ */
+function openLogStream() {
+  if (!logPath) return null;
+
+  let stream;
+  try {
+    stream = fs.createWriteStream(logPath, { flags: 'a', mode: 0o644 });
+  } catch (err) {
+    reportLogProblem(`cannot open log file "${logPath}": ${err.message}`);
+    logStream = null;
+    return null;
+  }
+
+  logStream = stream;
+  ensureReadableMode(logPath);
+  stream.on('error', (err) => {
+    try {
+      process.stderr.write(`tun-helper: log write failed: ${err.message}\n`);
+    } catch {
+      // ignore
+    }
+    // Only detach this stream: an error from a rotated-out stream must not
+    // null out the replacement that is already writing.
+    if (logStream === stream) logStream = null;
+  });
+  return stream;
+}
+
+/**
+ * Reads the last KEEP_TAIL_BYTES of the log, then drops everything up to and
+ * including the first newline so the truncated file does not start mid-line.
+ */
+function readLogTailAligned(filePath) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    const start = Math.max(0, size - KEEP_TAIL_BYTES);
+    const length = size - start;
+    const buffer = Buffer.alloc(length);
+    let offset = 0;
+    while (offset < length) {
+      const read = fs.readSync(fd, buffer, offset, length - offset, start + offset);
+      if (read <= 0) break;
+      offset += read;
+    }
+    const tail = buffer.subarray(0, offset);
+    if (start === 0) return tail;
+    const newline = tail.indexOf(0x0a);
+    if (newline < 0) return tail;
+    return tail.subarray(newline + 1);
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // best effort
+    }
+  }
+}
+
+/** Detaches and discards the current stream before the file is rewritten. */
+function closeLogStreamForRotation() {
+  const stream = logStream;
+  logStream = null;
+  if (!stream) return;
+  try {
+    stream.destroy();
+  } catch {
+    // best effort; the truncation below decides whether the stream reopens
+  }
+}
+
+/**
+ * Truncates tun-core.log to its last KEEP_TAIL_BYTES once it passes
+ * MAX_LOG_BYTES. Called before the first open and at the start of every reload
+ * (force = true) and from logLine every LOG_CHECK_INTERVAL_BYTES written.
+ *
+ * Rotation is strictly best-effort: a locked/removed file (EBUSY, EPERM,
+ * ENOENT, ...) must never take the helper or sing-box down. Whatever happens,
+ * an append stream is reopened when that is possible.
+ */
+function rotateLogIfNeeded(force = false) {
+  if (!logPath || rotatingLog) return;
+  // logLine only calls this after the checkpoint; keep the guard here too so a
+  // forced call is the only way to stat outside that cadence.
+  if (!force && bytesSinceSizeCheck < LOG_CHECK_INTERVAL_BYTES) return;
+
+  rotatingLog = true;
+  bytesSinceSizeCheck = 0;
+  try {
+    let size;
+    try {
+      size = fs.statSync(logPath).size;
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw err;
+      // The file vanished underneath us: just make sure a stream exists so
+      // subsequent lines recreate it.
+      if (!logStream) openLogStream();
+      return;
+    }
+
+    if (size <= MAX_LOG_BYTES) return;
+
+    closeLogStreamForRotation();
+    try {
+      const tail = readLogTailAligned(logPath);
+      const header = `[${timestamp()}] [helper] tun-core.log exceeded 5MB; truncated to last 1MB\n`;
+      fs.writeFileSync(logPath, Buffer.concat([Buffer.from(header, 'utf8'), tail]), { mode: 0o644 });
+      ensureReadableMode(logPath);
+    } finally {
+      // Reopen even if reading/rewriting failed halfway (e.g. EBUSY).
+      if (!logStream) openLogStream();
+    }
+  } catch (err) {
+    reportLogProblem(`cannot rotate log file "${logPath}": ${err.message}`);
+    if (!logStream) openLogStream();
+  } finally {
+    rotatingLog = false;
+  }
+}
+
 function logLine(message) {
   const line = `[${timestamp()}] ${message}\n`;
   if (logStream) {
     try {
       logStream.write(line);
+      bytesSinceSizeCheck += Buffer.byteLength(line, 'utf8');
+      if (bytesSinceSizeCheck >= LOG_CHECK_INTERVAL_BYTES) {
+        // rotateLogIfNeeded resets the counter itself and is re-entrancy safe.
+        rotateLogIfNeeded(false);
+      }
       return;
     } catch {
       // fall through to stderr if the stream is broken
@@ -186,20 +340,13 @@ function logLine(message) {
 if (logPath) {
   try {
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
-    logStream = fs.createWriteStream(logPath, { flags: 'a', mode: 0o644 });
-    ensureReadableMode(logPath);
-    logStream.on('error', (err) => {
-      try {
-        process.stderr.write(`tun-helper: log write failed: ${err.message}\n`);
-      } catch {
-        // ignore
-      }
-      logStream = null;
-    });
   } catch (err) {
-    process.stderr.write(`tun-helper: cannot open log file "${logPath}": ${err.message}\n`);
-    logStream = null;
+    reportLogProblem(`cannot create log directory for "${logPath}": ${err.message}`);
   }
+  // Check before the first open: a log left oversized by a previous helper run
+  // would otherwise stay over the limit until the first 64KB checkpoint.
+  rotateLogIfNeeded(true);
+  if (!logStream) openLogStream();
 }
 
 /** Buffers partial writes from sing-box so the log stays line oriented. */
@@ -1033,6 +1180,10 @@ function sendJson(res, statusCode, payload, done) {
 let trailingReloadRes = null;
 
 async function handleReload(res) {
+  // A reload is a natural checkpoint: one synchronous size check here keeps a
+  // long-lived helper under the cap even if sing-box is mostly quiet.
+  rotateLogIfNeeded(true);
+
   if (reloading) {
     // Only one trailing reload is kept: the newest config is already on disk,
     // so the older queued request has nothing left to contribute.
