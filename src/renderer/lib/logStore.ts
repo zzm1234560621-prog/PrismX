@@ -42,6 +42,7 @@ function createRingLogStore<T>(capacity: number, newestFirst: boolean): RingLogS
   let head = 0;
   let size = 0;
   let snapshot: T[] = [];
+  let dirty = false;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   const listeners = new Set<Listener>();
 
@@ -51,6 +52,7 @@ function createRingLogStore<T>(capacity: number, newestFirst: boolean): RingLogS
       ordered[i] = ring[(head + i) % capacity] as T;
     }
     snapshot = newestFirst ? ordered.reverse() : ordered;
+    dirty = false;
   };
 
   const flush = () => {
@@ -58,11 +60,13 @@ function createRingLogStore<T>(capacity: number, newestFirst: boolean): RingLogS
       clearTimeout(flushTimer);
       flushTimer = null;
     }
-    rebuild();
+    if (listeners.size === 0) return;
+    if (dirty) rebuild();
     for (const listener of listeners) listener();
   };
 
   const scheduleFlush = () => {
+    if (listeners.size === 0) return;
     if (flushTimer !== null) return;
     flushTimer = setTimeout(flush, NOTIFY_INTERVAL_MS);
   };
@@ -75,6 +79,7 @@ function createRingLogStore<T>(capacity: number, newestFirst: boolean): RingLogS
       ring[head] = entry;
       head = (head + 1) % capacity;
     }
+    dirty = true;
     scheduleFlush();
   };
 
@@ -87,6 +92,7 @@ function createRingLogStore<T>(capacity: number, newestFirst: boolean): RingLogS
     for (let i = 0; i < kept.length; i += 1) {
       ring[i] = kept[i];
     }
+    dirty = true;
     scheduleFlush();
   };
 
@@ -95,15 +101,21 @@ function createRingLogStore<T>(capacity: number, newestFirst: boolean): RingLogS
     head = 0;
     size = 0;
     snapshot = [];
+    dirty = false;
     // Clearing is a deliberate user action: refresh instantly instead of
     // leaving stale rows on screen for another batch window.
     flush();
   };
 
   const subscribe = (listener: Listener): (() => void) => {
+    if (dirty) rebuild();
     listeners.add(listener);
     return () => {
       listeners.delete(listener);
+      if (listeners.size === 0 && flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
     };
   };
 
@@ -112,7 +124,10 @@ function createRingLogStore<T>(capacity: number, newestFirst: boolean): RingLogS
     replaceAll,
     clear,
     subscribe,
-    getSnapshot: () => snapshot,
+    getSnapshot: () => {
+      if (dirty) rebuild();
+      return snapshot;
+    },
   };
 }
 

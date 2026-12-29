@@ -43,8 +43,14 @@ function rebuildTunAfterRuleChange(ctx: MainCtx): void {
       ctx.singbox.setTunReloadPending(false);
       return;
     }
+    const runtimeNodes = ctx.getRuntimeNodes();
+    const appRules = ctx.store.getAppRules();
+    const tunSettings = ctx.store.getTunSettings();
     void ctx.singbox
-      .reloadTun(ctx.getRuntimeNodes(), ctx.store.getAppRules(), ctx.store.getTunSettings())
+      .reloadTun(runtimeNodes, appRules, tunSettings)
+      .then(() => {
+        ctx.healthMonitor?.syncTunState(runtimeNodes, appRules, tunSettings.defaultOutbound);
+      })
       .catch((err) => {
         ctx.appendAppLog(
           'warn',

@@ -49,6 +49,7 @@ import {
   truncate,
 } from '../lib/format';
 import { useI18n } from '../lib/i18n';
+import { usePageVisible } from '../lib/usePageVisible';
 import {
   BotIcon,
   CameraIcon,
@@ -208,9 +209,11 @@ const RouteLiveTraffic = memo(function RouteLiveTraffic({
   activeOutboundTag,
 }: RouteLiveTrafficProps) {
   const { t } = useI18n();
+  const pageVisible = usePageVisible();
   const [traffic, setTraffic] = useState<TrafficSnapshot | null>(null);
 
   useEffect(() => {
+    if (!pageVisible) return;
     let cancelled = false;
     const load = async () => {
       try {
@@ -223,12 +226,12 @@ const RouteLiveTraffic = memo(function RouteLiveTraffic({
     void load();
     const timer = window.setInterval(() => {
       void load();
-    }, 1500);
+    }, 2000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeTabId]);
+  }, [activeTabId, pageVisible]);
 
   const activeOutboundStat = activeOutboundTag ? traffic?.byOutbound[activeOutboundTag] : undefined;
   const activeOutboundConnections = useMemo(() => {

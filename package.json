@@ -5,6 +5,7 @@
   "main": "dist/main/index.cjs",
   "scripts": {
     "download:singbox": "node scripts/download-singbox.mjs",
+    "download:rulesets": "node scripts/download-rulesets.mjs",
     "build:main": "node scripts/build-main.mjs",
     "build:renderer": "vite build",
     "build": "npm run build:main && npm run build:renderer",

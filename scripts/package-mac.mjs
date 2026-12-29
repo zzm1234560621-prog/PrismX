@@ -300,6 +300,11 @@ try {
   fs.copyFileSync(path.join(root, 'scripts', 'tun-helper.cjs'), path.join(scriptsOutDir, 'tun-helper.cjs'));
   fs.copyFileSync(path.join(root, 'dist', 'mcp', 'server.cjs'), path.join(scriptsOutDir, 'mcp-server.cjs'));
 
+  const rulesetsSrc = path.join(root, 'rulesets');
+  if (fs.existsSync(rulesetsSrc)) {
+    fs.cpSync(rulesetsSrc, path.join(resourcesDir, 'rulesets'), { recursive: true, verbatimSymlinks: true });
+  }
+
   // License texts must travel with every redistributed build: MIT for PrismX
   // itself, GPL-3.0 for the bundled sing-box core. They land under
   // `Contents/Resources/licenses` so they never overwrite the bundle-root

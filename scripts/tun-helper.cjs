@@ -143,6 +143,14 @@ statusFile = typeof bootstrap.statusFile === 'string' && bootstrap.statusFile ? 
 const macTunDns = typeof bootstrap.macTunDns === 'string' && bootstrap.macTunDns ? bootstrap.macTunDns.trim() : null;
 const macDnsBackupPath = typeof bootstrap.macDnsBackupPath === 'string' && bootstrap.macDnsBackupPath ? bootstrap.macDnsBackupPath : null;
 const parentPid = Number(bootstrap.parentPid);
+const singboxEnv = {};
+if (bootstrap.singboxEnv && typeof bootstrap.singboxEnv === 'object' && !Array.isArray(bootstrap.singboxEnv)) {
+  for (const [key, val] of Object.entries(bootstrap.singboxEnv)) {
+    if ((key === 'GOGC' || key === 'GOMEMLIMIT') && typeof val === 'string' && val.trim()) {
+      singboxEnv[key] = val.trim();
+    }
+  }
+}
 
 if (!token) {
   die('bootstrap.token is required');
@@ -1008,6 +1016,7 @@ function spawnSingbox() {
     proc = spawn(singboxPath, ['run', '-c', configPath], {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ...singboxEnv },
     });
   } catch (err) {
     lastError = `failed to spawn sing-box: ${err.message}`;
@@ -1202,6 +1211,14 @@ async function handleReload(res) {
   logLine('[helper] reload requested');
   clearPostStartDnsFlush();
   try {
+    // Run the forwarding check BEFORE stopping the current sing-box process.
+    // Once the 30s probe cache expires, `suspendWindowsForwarding(false)` runs
+    // a synchronous `powershell.exe` query that can take 4-8 seconds; doing it
+    // while the previous core is still alive keeps reload network downtime
+    // under ~300ms instead of creating a multi-second blackout where Windows
+    // falls back to physical-adapter DNS and caches poisoned answers.
+    suspendWindowsForwarding(false);
+
     const previous = child;
     // Detach first: the old process's exit handler must not clobber the new
     // child record once it fires.
@@ -1221,10 +1238,6 @@ async function handleReload(res) {
       }
     }
 
-    // Reuse the 30s forwarding probe cache on reload so toggling settings does
-    // not stall sing-box respawn behind a 2-4s synchronous powershell.exe call;
-    // scheduleForwardingRechecks() still runs fresh forced probes at 8/25/60s.
-    suspendWindowsForwarding(false);
     const record = spawnSingbox();
     scheduleForwardingRechecks();
     if (record) {

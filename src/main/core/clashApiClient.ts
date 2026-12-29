@@ -429,7 +429,9 @@ export function aggregateTrafficSnapshot(
     const downSpeedBps = coreDtSec > 0 ? Math.max(0, download - prevDown) / coreDtSec : 0;
 
     const processPath = stringOr(metadata.processPath);
-    const processName = stringOr(metadata.process);
+    const processName =
+      stringOr(metadata.process) ||
+      (processPath ? processPath.replace(/\\/g, '/').split('/').pop() ?? '' : '');
     let matchedRule: AppRouteRule | null = null;
     if (source === 'tun') {
       const cacheKey = `${processPath}\0${processName}`;
@@ -450,7 +452,7 @@ export function aggregateTrafficSnapshot(
       source === 'tun' &&
       !processName &&
       !processPath &&
-      isFakeipAddress(destinationIp);
+      (isFakeipAddress(destinationIp) || (!destinationIp && Boolean(stringOr(metadata.host))));
 
     const outboundStats = byOutbound[outbound] ?? createOutboundStats();
     outboundStats.upSpeedBps += upSpeedBps;
@@ -655,6 +657,81 @@ function requestClashApi(
   });
 }
 
+export interface BlindWindowSweepInspection {
+  /** True once at least one non-loopback (TUN) connection carries a resolved process path/name. */
+  processLookupReady: boolean;
+  /** Active connection IDs opened during the startup blind window with empty process metadata. */
+  emptyProcessConnectionIds: string[];
+}
+
+function isLoopbackSourceIp(ip: string): boolean {
+  const clean = ip.trim().toLowerCase();
+  return clean === '127.0.0.1' || clean === '::1' || clean.startsWith('127.');
+}
+
+function isMixedLoopbackConnection(metadata: RawClashConnectionMetadata): boolean {
+  const src = stringOr(metadata.sourceIP);
+  if (src && isLoopbackSourceIp(src)) return true;
+  const inbound = stringOr(metadata.inbound);
+  if (inbound && inbound.startsWith('in-adopt-')) return true;
+  const connType = stringOr(metadata.type).toLowerCase();
+  if (connType && (connType.startsWith('mixed') || connType.startsWith('http') || connType.startsWith('socks'))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Inspects live TUN `/connections` right after sing-box starts or reloads to
+ * detect recovery from sing-box's Windows startup `isLocalSource` cache race
+ * (where connections opened before `InterfaceFinder` refreshes with `172.19.0.1`
+ * skip process lookup and stick to `route.final`).
+ */
+export function inspectTunBlindWindowConnections(
+  connections: readonly RawClashConnection[] | null | undefined,
+  options?: { startedAtMs?: number; maxWindowMs?: number }
+): BlindWindowSweepInspection {
+  if (!Array.isArray(connections) || connections.length === 0) {
+    return { processLookupReady: false, emptyProcessConnectionIds: [] };
+  }
+
+  const startedAtMs = options?.startedAtMs;
+  const maxWindowMs = options?.maxWindowMs ?? 35_000;
+  let processLookupReady = false;
+  const emptyProcessConnectionIds: string[] = [];
+
+  for (const conn of connections) {
+    if (!conn || typeof conn !== 'object') continue;
+    const metadata = conn.metadata ?? {};
+    if (isMixedLoopbackConnection(metadata)) continue;
+
+    const processPath = stringOr(metadata.processPath);
+    const processName = stringOr(metadata.process);
+    if (processPath || processName) {
+      processLookupReady = true;
+      continue;
+    }
+
+    const id = stringOr(conn.id);
+    if (!id) continue;
+
+    if (typeof startedAtMs === 'number' && Number.isFinite(startedAtMs)) {
+      const startStr = stringOr(conn.start);
+      if (startStr) {
+        const parsedStart = Date.parse(startStr);
+        if (Number.isFinite(parsedStart)) {
+          if (parsedStart < startedAtMs - 5_000 || parsedStart > startedAtMs + maxWindowMs) {
+            continue;
+          }
+        }
+      }
+    }
+    emptyProcessConnectionIds.push(id);
+  }
+
+  return { processLookupReady, emptyProcessConnectionIds };
+}
+
 export class ClashApiClient {
   rateState: TrafficRateState;
 
@@ -790,6 +867,13 @@ export class ClashApiClient {
       staleIds.map((id) => this.closeConnection(endpoint, id).catch(() => {}))
     );
     return staleIds.length;
+  }
+
+  /** Reads raw `/connections` entries for targeted lifecycle checks (e.g. startup blind-window sweep). */
+  async fetchRawConnections(endpoint: ClashApiEndpoint | null): Promise<RawClashConnection[] | null> {
+    const payload = await this.fetchConnections(endpoint);
+    if (!payload || !Array.isArray(payload.connections)) return null;
+    return payload.connections;
   }
 
   private async fetchConnections(

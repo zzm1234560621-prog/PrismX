@@ -29,6 +29,8 @@ import {
 
 export const LOCAL_DNS_TAG = 'local-dns';
 export const FAKEIP_DNS_TAG = 'fakeip-dns';
+export const CN_GEOIP_RULE_SET_TAG = 'geoip-cn';
+export const CN_GEOSITE_RULE_SET_TAG = 'geosite-cn';
 export const FAKEIP_INET4_RANGE = '198.18.0.0/15';
 export const FAKEIP_INET6_RANGE = 'fc00::/18';
 export const DIRECT_OUTBOUND_TAG = 'direct';
@@ -65,6 +67,47 @@ export const TUN_ROUTE_EXCLUDE_ADDRESS: string[] = [
   'ff00::/8',
 ];
 
+/**
+ * Major Mainland China ISP & cloud IPv6 supernets (APNIC / CNNIC allocations).
+ * Apps with built-in HttpDNS or hardcoded endpoint lists (notably WeChat MMTLS
+ * and image/video upload servers on China Unicom `2408:8756::/32` /
+ * `2408:8706::/32`) dial raw IPv6 literals with no DNS query or TLS SNI.
+ * Matching these supernets prevents raw domestic IPv6 traffic from leaking into
+ * an overseas `route.final` proxy when `bypassCn` is enabled or Windows briefly
+ * misses PID resolution.
+ */
+export const CN_IPV6_CIDRS: string[] = [
+  '2408:8000::/20', // China Unicom (covers 2408:8706::/32, 2408:8756::/32)
+  '2409:8000::/20', // China Mobile
+  '240e::/18',      // China Telecom
+  '240c::/20',      // CERNET
+  '2402:4e00::/32', // Tencent Cloud CN
+  '2400:3200::/32', // Alibaba Cloud CN
+];
+
+/**
+ * Compact supplemental domestic suffix list used alongside the offline binary
+ * `geosite-cn.srs` trie so we do not duplicate 188 overlapping domain suffixes
+ * into every CN rule when `geosite-cn.srs` is loaded. Covers critical WeChat
+ * and newer domestic PCDN/CDN suffixes that must always stay direct.
+ */
+export const CN_SUPPLEMENTAL_DOMAIN_SUFFIXES: string[] = [
+  '.cn',
+  'weixin.qq.com',
+  'wx.qq.com',
+  'qpic.cn',
+  'qlogo.cn',
+  'bilivideo.cn',
+  'mcdn.bilivideo.cn',
+  'szbdyd.com',
+  'ksyuncdn.com',
+  'kunluncan.com',
+  'steamcontent.com',
+  'steamserver.net',
+  'cdnhwc1.com',
+  'cdnhwc2.com',
+];
+
 export const CN_BYPASS_DOMAIN_SUFFIXES: string[] = [
   '.cn',
   // WeChat / Tencent ecosystem (login, payment, static assets, CDN)
@@ -75,10 +118,13 @@ export const CN_BYPASS_DOMAIN_SUFFIXES: string[] = [
   'wechatos.net',
   'tenpay.com',
   'tencent.com',
+  'tencent-cloud.com',
   'tencent-cloud.net',
+  'tencentcs.com',
   'tencentyun.com',
   'myqcloud.com',
   'qcloud.com',
+  'qcloud.la',
   'qcloudcdn.com',
   'qcloudimg.com',
   'qpic.cn',
@@ -88,12 +134,20 @@ export const CN_BYPASS_DOMAIN_SUFFIXES: string[] = [
   'idqqimg.com',
   'weixinbridge.com',
   'servicewechat.com',
+  'wxcloudrun.com',
   // `WeChatAppEx.exe` (mini-program/embedded browser) reports to
   // `report-online.sh.wxgateway.com`; without this suffix it falls through to
   // the catch-all FakeIP rule and the report dials a synthetic 198.18.x.x.
   'wxgateway.com',
+  'cdntips.com',
   'cdntips.net',
   'cdn-go.cn',
+  // WeChat Channels (视频号) & Tencent Live/VOD CDN domains
+  'tlivecdn.com',
+  'smtcdns.com',
+  'smtcdns.net',
+  'ovscdns.com',
+  'ovscdns.net',
   'myapp.com',
   'sogou.com',
   // ByteDance / Douyin / Toutiao video CDN
@@ -478,11 +532,25 @@ export interface RouteRuleConfig {
   [key: string]: unknown;
 }
 
+export interface RouteRuleSetConfig {
+  type: 'local' | 'remote' | 'inline';
+  tag: string;
+  format?: 'binary' | 'source';
+  path?: string;
+  [key: string]: unknown;
+}
+
+export interface CnRuleSetPaths {
+  geoipCnPath?: string;
+  geositeCnPath?: string;
+}
+
 export interface RouteConfig {
   auto_detect_interface?: boolean;
   default_domain_resolver?: string;
   final: string;
   rules: RouteRuleConfig[];
+  rule_set?: RouteRuleSetConfig[];
   [key: string]: unknown;
 }
 
@@ -681,13 +749,41 @@ function matchSpecificity(rule: AppRouteRule): number {
   return rule.matchType === 'process_path' ? 0 : 1;
 }
 
+const WECHAT_SHARED_COMPANIONS: readonly string[] = [
+  'WeChatAppEx.exe',
+  'wechatappex.exe',
+  'WeixinExt.exe',
+  'weixinext.exe',
+  'WeixinUpdate.exe',
+  'weixinupdate.exe',
+  'WeChatUtility.exe',
+  'WeChatPlayer.exe',
+  'WeChatOCR.exe',
+  'finderlive.exe',
+  'finderliveobs.exe',
+  'WxgameDaemon.exe',
+  'WeixinShare.exe',
+  'shareSender.exe',
+];
+
+const MUMU_SHARED_COMPANIONS: readonly string[] = [
+  'MuMuVMMHeadless.exe',
+  'MuMuNxDevice.exe',
+  'NemuHeadless.exe',
+  'NemuShell.exe',
+];
+
 const COMPANION_PROCESS_NAMES: Record<string, string[]> = {
   'antigravity.exe': ['language_server.exe', 'language_server_windows_x64.exe'],
   'antigravity': ['language_server', 'language_server_macos_arm64', 'language_server_linux_x64'],
-  'weixin.exe': ['WeChatAppEx.exe', 'wechatappex.exe', 'WeChatUtility.exe', 'WeChatPlayer.exe', 'WeChatOCR.exe', 'WeChat.exe'],
-  'wechat.exe': ['WeChatAppEx.exe', 'wechatappex.exe', 'WeChatUtility.exe', 'WeChatPlayer.exe', 'WeChatOCR.exe', 'Weixin.exe'],
+  'weixin.exe': [...WECHAT_SHARED_COMPANIONS, 'WeChat.exe'],
+  'wechat.exe': [...WECHAT_SHARED_COMPANIONS, 'Weixin.exe'],
   'qq.exe': ['QQExternal.exe', 'QQPlayer.exe', 'QQScreenShot.exe'],
-  'bilibili.exe': ['bili-helper.exe', 'bilibili-updater.exe'],
+  'bilibili.exe': ['哔哩哔哩.exe', 'bili-helper.exe', 'bilibili-updater.exe'],
+  '哔哩哔哩.exe': ['bilibili.exe', 'bili-helper.exe', 'bilibili-updater.exe'],
+  'mumunxmain.exe': [...MUMU_SHARED_COMPANIONS],
+  'mumuplayer.exe': [...MUMU_SHARED_COMPANIONS],
+  'nemudisplay.exe': [...MUMU_SHARED_COMPANIONS],
   'gemini.exe': ['chrome_proxy.exe'],
   'chrome.exe': ['chrome_proxy.exe', 'elevation_service.exe'],
   'msedge.exe': ['msedge_proxy.exe', 'elevation_service.exe'],
@@ -714,17 +810,23 @@ const COMPANION_PROCESS_NAMES: Record<string, string[]> = {
 
 /**
  * External helper processes that live OUTSIDE an app's own install directory /
- * `.app` bundle (e.g. WeChat's `WeChatAppEx.exe` under `%APPDATA%\Tencent\...`,
- * Antigravity's language server, Steam's web helper, macOS XPC services).
+ * `.app` bundle (e.g. WeChat's `WeChatAppEx.exe` / XPlugin binaries under
+ * `%APPDATA%\Tencent\xwechat\...`, MuMu's `MuMuVMMHeadless.exe` hypervisor in
+ * `C:\Program Files\MuMuVMMVbox\...`, Antigravity's language server, Steam's
+ * web helper, macOS XPC services).
  * Only app-specific, unambiguous helper names belong here so unrelated apps are
  * never hijacked.
  */
 const EXTERNAL_COMPANION_PROCESS_NAMES: Record<string, string[]> = {
   'antigravity.exe': ['language_server.exe', 'language_server_windows_x64.exe'],
-  'weixin.exe': ['WeChatAppEx.exe', 'wechatappex.exe', 'WeChatUtility.exe', 'WeChatPlayer.exe'],
-  'wechat.exe': ['WeChatAppEx.exe', 'wechatappex.exe', 'WeChatUtility.exe', 'WeChatPlayer.exe'],
-  'qq.exe': ['QQExternal.exe'],
-  'bilibili.exe': ['bili-helper.exe'],
+  'weixin.exe': [...WECHAT_SHARED_COMPANIONS, 'WeChat.exe'],
+  'wechat.exe': [...WECHAT_SHARED_COMPANIONS, 'Weixin.exe'],
+  'qq.exe': ['QQExternal.exe', 'QQPlayer.exe', 'QQScreenShot.exe'],
+  'bilibili.exe': ['哔哩哔哩.exe', 'bili-helper.exe', 'bilibili-updater.exe'],
+  '哔哩哔哩.exe': ['bilibili.exe', 'bili-helper.exe', 'bilibili-updater.exe'],
+  'mumunxmain.exe': [...MUMU_SHARED_COMPANIONS],
+  'mumuplayer.exe': [...MUMU_SHARED_COMPANIONS],
+  'nemudisplay.exe': [...MUMU_SHARED_COMPANIONS],
   'gemini.exe': ['chrome_proxy.exe'],
   'chrome.exe': ['chrome_proxy.exe'],
   'msedge.exe': ['msedge_proxy.exe'],
@@ -748,6 +850,42 @@ const EXTERNAL_COMPANION_PROCESS_NAMES: Record<string, string[]> = {
   'app store': ['appstored', 'storeaccountd', 'nsurlsessiond', 'com.apple.WebKit.Networking'],
 };
 
+/**
+ * Cross-directory path regexes for apps whose dynamically downloaded plugins or
+ * companion hypervisors execute outside their main install directory (e.g.
+ * WeChat 4.x `%APPDATA%\Tencent\xwechat\XPlugin\...`, QQNT plugins under
+ * `%APPDATA%\Tencent\QQ\...`, MuMu sibling `nx_device` and `MuMuVMMVbox`).
+ * Emitted at tier 2 so explicit higher-priority rules always take precedence.
+ */
+const COMPANION_PATH_REGEXES: Record<string, string[]> = {
+  'weixin.exe': ['(?i)\\\\Tencent\\\\(?:xwechat|WeChat)\\\\'],
+  'wechat.exe': ['(?i)\\\\Tencent\\\\(?:xwechat|WeChat)\\\\'],
+  'qq.exe': ['(?i)\\\\Tencent\\\\QQ\\\\'],
+  'mumunxmain.exe': ['(?i)\\\\Netease\\\\MuMu\\\\', '(?i)\\\\MuMuVMMVbox\\\\'],
+  'mumuplayer.exe': ['(?i)\\\\Netease\\\\MuMu\\\\', '(?i)\\\\MuMuVMMVbox\\\\'],
+  'nemudisplay.exe': ['(?i)\\\\Netease\\\\MuMu\\\\', '(?i)\\\\MuMuVMMVbox\\\\'],
+};
+
+const compiledCompanionRegexCache = new Map<string, RegExp>();
+
+function matchesSingboxPathRegex(processPath: string, singboxPattern: string): boolean {
+  if (!processPath || !singboxPattern) return false;
+  let compiled = compiledCompanionRegexCache.get(singboxPattern);
+  if (!compiled) {
+    const caseInsensitive = singboxPattern.startsWith('(?i)');
+    const body = caseInsensitive ? singboxPattern.slice(4) : singboxPattern;
+    compiled = new RegExp(body, caseInsensitive ? 'i' : undefined);
+    compiledCompanionRegexCache.set(singboxPattern, compiled);
+  }
+  return compiled.test(processPath.replace(/\//g, '\\'));
+}
+
+export function companionPathRegexes(matchValue: string): string[] {
+  const base = processBasename((matchValue ?? '').trim()).toLowerCase();
+  if (!base) return [];
+  return COMPANION_PATH_REGEXES[base] ?? [];
+}
+
 const GENERIC_SHARED_DIRS_RE =
   /^[a-z]:\\(?:|windows|windows\\system32|windows\\syswow64|windows\\system32\\windowspowershell\\v1\.0|program files|program files \(x86\)|programdata|programdata\\chocolatey\\bin|temp|tmp|users\\[^\\]+|users\\[^\\]+\\(?:desktop|downloads|documents|scoop\\shims|\.cargo\\bin|appdata|appdata\\local|appdata\\local\\programs|appdata\\local\\temp|appdata\\roaming))$/i;
 
@@ -761,6 +899,7 @@ interface EmittedRuleMatch {
   rawPath?: string;
   dirPrefix?: DedicatedAppDirPrefix;
   basenames?: string[];
+  companionRegexes?: string[];
 }
 
 export interface DedicatedAppDirPrefix {
@@ -953,12 +1092,19 @@ export function matchRuleToProcess(
 
   if (rule.matchType === 'process_name') {
     const candidate = processBasename(name).toLowerCase();
-    if (!candidate) return null;
-    const values = new Set<string>([raw.toLowerCase()]);
-    for (const companion of companionProcessNames(raw)) {
-      values.add(companion.toLowerCase());
+    if (candidate) {
+      const values = new Set<string>([raw.toLowerCase()]);
+      for (const companion of companionProcessNames(raw)) {
+        values.add(companion.toLowerCase());
+      }
+      if (values.has(candidate)) return { tier: 2, prefixLen: 0 };
     }
-    if (values.has(candidate)) return { tier: 2, prefixLen: 0 };
+    if (path) {
+      const pathRegexes = companionPathRegexes(raw);
+      if (pathRegexes.some((pattern) => matchesSingboxPathRegex(path, pattern))) {
+        return { tier: 2, prefixLen: 0 };
+      }
+    }
     return null;
   }
 
@@ -982,11 +1128,18 @@ export function matchRuleToProcess(
     }
   }
 
-  // Tier 2: external OS daemon helpers mapped by executable basename (e.g. Safari -> WebKit Networking XPC).
+  // Tier 2: external OS daemon helpers mapped by executable basename (e.g. Safari -> WebKit Networking XPC)
+  // or cross-directory companion plugin/hypervisor paths (e.g. WeChat XPlugin, MuMuVMMVbox).
   const externalCompanions = EXTERNAL_COMPANION_PROCESS_NAMES[processBasename(raw).toLowerCase()];
   if (externalCompanions && externalCompanions.length > 0) {
     const candidate = processBasename(name).toLowerCase();
     if (candidate && externalCompanions.some((c) => c.toLowerCase() === candidate)) {
+      return { tier: 2, prefixLen: 0 };
+    }
+  }
+  if (path) {
+    const pathRegexes = companionPathRegexes(raw);
+    if (pathRegexes.some((pattern) => matchesSingboxPathRegex(path, pattern))) {
       return { tier: 2, prefixLen: 0 };
     }
   }
@@ -1008,7 +1161,20 @@ function buildRuleMatches(rule: AppRouteRule): EmittedRuleMatch[] {
       }
     }
     const basenames = [...new Set(values.map((v) => processBasename(v).toLowerCase()).filter(Boolean))];
-    return [{ tier: 2, prefixLen: 0, match: { process_name: values }, basenames }];
+    const matches: EmittedRuleMatch[] = [
+      { tier: 2, prefixLen: 0, match: { process_name: values }, basenames },
+    ];
+    const pathRegexes = companionPathRegexes(raw);
+    if (pathRegexes.length > 0) {
+      matches.push({
+        tier: 2,
+        prefixLen: 0,
+        match: { process_path_regex: pathRegexes },
+        companionRegexes: pathRegexes,
+        basenames: [],
+      });
+    }
+    return matches;
   }
 
   // Windows paths are case-insensitive for the OS, but sing-box compares the
@@ -1055,6 +1221,16 @@ function buildRuleMatches(rule: AppRouteRule): EmittedRuleMatch[] {
       prefixLen: 0,
       match: { process_name: externalCompanions },
       basenames: compBasenames,
+    });
+  }
+  const pathRegexes = companionPathRegexes(raw);
+  if (pathRegexes.length > 0) {
+    matches.push({
+      tier: 2,
+      prefixLen: 0,
+      match: { process_path_regex: pathRegexes },
+      companionRegexes: pathRegexes,
+      basenames: [],
     });
   }
   return matches;
@@ -1259,12 +1435,12 @@ export function buildBrowserConfig(
         tag: groupTag,
         outbounds: topNodes.map((n) => `out-${n.id}`),
         url: 'http://cp.cloudflare.com/generate_204',
-        // `1m` is the floor sing-box allows, and the difference is user-visible:
-        // at `3m` a tab whose country group lost its selected member sat on the
-        // dead node for up to three minutes before the group re-selected.
+        // Keep `1m` active failover while browsing, but drop `idle_timeout` to
+        // `5m` (down from `30m`) so unused country groups stop probing quickly
+        // when the user is only using TUN or browsing direct.
         interval: '1m',
         tolerance: URLTEST_TOLERANCE_MS,
-        idle_timeout: '30m',
+        idle_timeout: '5m',
         // Deliberately NOT `interrupt_exist_connections`. Dropping every socket
         // whenever the group re-selects makes a jittery node look like "the
         // browser is laggy": pages stall mid-load and reload, every minute. A
@@ -1282,7 +1458,7 @@ export function buildBrowserConfig(
 
   return {
     ...buildExperimentalConfig(options),
-    log: buildLogConfig(),
+    log: buildLogConfig('warn'),
     dns: {
       servers: [{ tag: LOCAL_DNS_TAG, type: 'local' }],
       strategy: 'ipv4_only',
@@ -1411,6 +1587,13 @@ export function buildTunConfig(
      * (see `rejectIpv6Direct` below). Left undefined when unknown.
      */
     hostIpv6Available?: boolean;
+    /**
+     * Optional paths to local binary sing-box `.srs` rule-sets (`geoip-cn.srs`
+     * and `geosite-cn.srs`). When supplied, they augment the built-in CN domain
+     * and IPv6 lists with full Mainland China IPv4/IPv6 CIDR and domain coverage
+     * with zero runtime network downloads.
+     */
+    cnRuleSetPaths?: CnRuleSetPaths;
   }
 ): SingboxConfig {
   const safeNodes = (Array.isArray(nodes) ? nodes : []).filter(
@@ -1619,10 +1802,12 @@ export function buildTunConfig(
     rawPath?: string;
     dirPrefix?: DedicatedAppDirPrefix;
     basenames: string[];
+    companionRegexes?: string[];
     targetId: string;
     outboundTag?: string;
     dnsTag?: string;
     allowQuicUdp443?: boolean;
+    bypassCn?: boolean;
     fullyHandledPreSniff?: boolean;
     ipv6RejectedPreSniff?: boolean;
   }
@@ -1634,6 +1819,7 @@ export function buildTunConfig(
     const outboundTag = isSpecial ? undefined : resolvedOutboundTagMap.get(targetId);
     const dnsTag = isSpecial ? undefined : resolvedDnsTagMap.get(targetId);
     const allowQuicUdp443 = isSpecial ? true : Boolean(targetAllowsQuicMap.get(targetId));
+    const ruleBypassCn = !isSpecial && Boolean(rule.bypassCn);
     for (const item of buildRuleMatches(rule)) {
       expandedRules.push({
         tier: item.tier,
@@ -1643,10 +1829,12 @@ export function buildTunConfig(
         rawPath: item.rawPath,
         dirPrefix: item.dirPrefix,
         basenames: item.basenames ?? [],
+        companionRegexes: item.companionRegexes,
         targetId,
         outboundTag,
         dnsTag,
         allowQuicUdp443,
+        bypassCn: ruleBypassCn,
       });
     }
   }
@@ -1655,6 +1843,30 @@ export function buildTunConfig(
     if (a.tier === 1 && a.prefixLen !== b.prefixLen) return b.prefixLen - a.prefixLen;
     return a.seq - b.seq;
   });
+
+  const geositeCnPath = options?.cnRuleSetPaths?.geositeCnPath?.trim() ?? '';
+  const geoipCnPath = options?.cnRuleSetPaths?.geoipCnPath?.trim() ?? '';
+  let usedGeositeCn = false;
+  let usedGeoipCn = false;
+  const hasPerRuleBypassCn = expandedRules.some((item) => Boolean(item.outboundTag && item.bypassCn));
+  const useGeositeCnTag = (): string | null => {
+    if (!geositeCnPath) return null;
+    usedGeositeCn = true;
+    return CN_GEOSITE_RULE_SET_TAG;
+  };
+  const useGeoipCnTag = (): string | null => {
+    if (!geoipCnPath) return null;
+    usedGeoipCn = true;
+    return CN_GEOIP_RULE_SET_TAG;
+  };
+  const useAvailableCnRuleSets = (): string[] => {
+    const sets: string[] = [];
+    const geosite = useGeositeCnTag();
+    const geoip = useGeoipCnTag();
+    if (geosite) sets.push(geosite);
+    if (geoip) sets.push(geoip);
+    return sets;
+  };
 
   // --- dns -------------------------------------------------------------------
   const rawDirectDns = options?.directDnsServer?.trim() ?? '';
@@ -1706,23 +1918,31 @@ export function buildTunConfig(
     dnsRules.push({ query_type: ['HTTPS', 'SVCB'], action: 'predefined', rcode: 'NOERROR' });
   }
   if (referenced.length > 0) {
-    // Keep LAN / local suffixes on local DNS before FakeIP rules apply.
+    // Keep LAN / local suffixes and Windows NCSI connectivity probes on local DNS
+    // before FakeIP rules apply (prevents IPv6-only `ipv6.msftconnecttest.com` from
+    // getting a synthetic A FakeIP and spamming empty-result lookup errors).
     dnsRules.push({
-      domain_suffix: ['.local', '.lan', '.home.arpa', '.internal', '.localhost', '.ts.net'],
+      domain_suffix: [
+        '.local',
+        '.lan',
+        '.home.arpa',
+        '.internal',
+        '.localhost',
+        '.ts.net',
+        'msftconnecttest.com',
+        'msftncsi.com',
+      ],
       server: LOCAL_DNS_TAG,
     });
-    if (bypassCn) {
-      dnsRules.push({
-        domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
-        server: LOCAL_DNS_TAG,
-      });
-    }
   }
   const fakeipQueryTypes = ipv4OnlyDns ? ['A'] : ['A', 'AAAA'];
+  // 1. Direct apps and strict proxy apps (default `bypassCn: false`) take
+  //    precedence over global CN local-DNS rules so an app explicitly pinned to
+  //    an overseas node resolves Chinese domains on that overseas node too.
   for (const item of expandedRules) {
     if (item.targetId === DIRECT_OUTBOUND_TAG) {
       dnsRules.push({ ...item.match, server: LOCAL_DNS_TAG });
-    } else if (item.dnsTag) {
+    } else if (item.dnsTag && !item.bypassCn) {
       if (useFakeip) {
         // Return <1ms synthetic FakeIP for A/AAAA so the remote proxy node resolves the
         // domain locally without paying a per-domain DoH round-trip first.
@@ -1732,14 +1952,39 @@ export function buildTunConfig(
       dnsRules.push({ ...item.match, server: item.dnsTag });
     }
   }
+  // 2. Mainland China local-DNS rules (also covers Windows `svchost.exe`
+  //    queries on behalf of direct domestic apps like WeChat & mini-programs,
+  //    and proxy rules that explicitly opted into per-rule `bypassCn`).
+  //    When offline `geosite-cn.srs` is loaded, emit only the compact
+  //    supplemental list instead of duplicating all 188 fallback suffixes.
+  const effectiveCnDomainSuffixes = Boolean(geositeCnPath)
+    ? CN_SUPPLEMENTAL_DOMAIN_SUFFIXES
+    : CN_BYPASS_DOMAIN_SUFFIXES;
+  if (referenced.length > 0 && (bypassCn || localDnsForCn || hasPerRuleBypassCn)) {
+    dnsRules.push({
+      domain_suffix: effectiveCnDomainSuffixes,
+      server: LOCAL_DNS_TAG,
+    });
+    const geositeTag = useGeositeCnTag();
+    if (geositeTag) {
+      dnsRules.push({
+        rule_set: [geositeTag],
+        server: LOCAL_DNS_TAG,
+      });
+    }
+  }
+  // 3. Per-rule `bypassCn: true` proxy apps resolve CN domains locally (step 2
+  //    above) and everything else through FakeIP / their designated proxy DoH.
+  for (const item of expandedRules) {
+    if (item.dnsTag && item.bypassCn) {
+      if (useFakeip) {
+        dnsRules.push({ ...item.match, query_type: fakeipQueryTypes, server: FAKEIP_DNS_TAG });
+      }
+      dnsRules.push({ ...item.match, server: item.dnsTag });
+    }
+  }
   if (referenced.length > 0) {
     if (useFakeip) {
-      if (!bypassCn && localDnsForCn && defaultOutboundTag === DIRECT_OUTBOUND_TAG) {
-        dnsRules.push({
-          domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
-          server: LOCAL_DNS_TAG,
-        });
-      }
       // Catch system DNS resolvers (e.g. Windows svchost.exe) with FakeIP so poisoned
       // ISP answers never reach proxy outbounds (`sing-box` maps FakeIPs back to domains).
       dnsRules.push({
@@ -1747,14 +1992,7 @@ export function buildTunConfig(
         server: FAKEIP_DNS_TAG,
       });
     } else {
-      // Real-IP mode: FakeIP is never emitted. Keep domestic domains on the local
-      // resolver so they always get genuine CN IPs.
-      if (!bypassCn && localDnsForCn) {
-        dnsRules.push({
-          domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
-          server: LOCAL_DNS_TAG,
-        });
-      }
+      // Real-IP mode: FakeIP is never emitted.
       const fallbackRemoteDnsTag =
         defaultDnsTag !== LOCAL_DNS_TAG
           ? defaultDnsTag
@@ -1833,9 +2071,18 @@ export function buildTunConfig(
             : prev.dirPrefix.prefix;
           if (prevPrefix.startsWith(prefix)) return true;
         }
-      } else if (item.tier === 2 && item.basenames.length > 0) {
-        if (prev.basenames.some((name) => item.basenames.includes(name))) {
+      } else if (item.tier === 2) {
+        if (item.basenames.length > 0 && prev.basenames.some((name) => item.basenames.includes(name))) {
           return true;
+        }
+        if (item.companionRegexes && item.companionRegexes.length > 0) {
+          const prevTargetPath = prev.rawPath ?? prev.dirPrefix?.prefix ?? '';
+          if (
+            prevTargetPath &&
+            item.companionRegexes.some((pattern) => matchesSingboxPathRegex(prevTargetPath, pattern))
+          ) {
+            return true;
+          }
         }
       }
     }
@@ -1860,35 +2107,40 @@ export function buildTunConfig(
     { process_name: ['sing-box.exe', 'sing-box'], outbound: DIRECT_OUTBOUND_TAG },
   ];
 
-  // 3. Pre-sniff 0ms fast-path for explicit `direct` (non-FakeIP, when `!bypassCn`)
-  // and `block` process rules that are not shadowed by a higher-priority proxy rule.
-  if (!bypassCn) {
-    for (let i = 0; i < expandedRules.length; i += 1) {
-      const item = expandedRules[i];
-      if (item.targetId === 'block') {
-        if (!isShadowedByEarlierDifferentTarget(i)) {
-          routeRules.push({ ...item.match, action: 'reject' });
-          item.fullyHandledPreSniff = true;
+  // 3. Pre-sniff 0ms fast-path for explicit `direct` (non-FakeIP) and `block`
+  // process rules that are not shadowed by a higher-priority rule targeting a
+  // different outbound.
+  //
+  // This applies even when `bypassCn` is enabled: an explicit `direct` app
+  // already routes every domain directly, so forcing its binary protocols
+  // (WeChat MMTLS / image upload, QQ, games) through the 100ms sniff rule gains
+  // nothing and stalls short-lived TCP/UDP sockets. Proxied apps and
+  // global-proxy defaults still fall through to `sniff` and Step 5 (`bypassCn`).
+  for (let i = 0; i < expandedRules.length; i += 1) {
+    const item = expandedRules[i];
+    if (item.targetId === 'block') {
+      if (!isShadowedByEarlierDifferentTarget(i)) {
+        routeRules.push({ ...item.match, action: 'reject' });
+        item.fullyHandledPreSniff = true;
+      }
+    } else if (item.targetId === DIRECT_OUTBOUND_TAG) {
+      if (!isShadowedByEarlierDifferentTarget(i)) {
+        if (rejectIpv6Direct) {
+          routeRules.push({ ...item.match, ip_version: 6, action: 'reject' });
+          item.ipv6RejectedPreSniff = true;
         }
-      } else if (item.targetId === DIRECT_OUTBOUND_TAG) {
-        if (!isShadowedByEarlierDifferentTarget(i)) {
-          if (rejectIpv6Direct) {
-            routeRules.push({ ...item.match, ip_version: 6, action: 'reject' });
-            item.ipv6RejectedPreSniff = true;
-          }
-          if (useFakeip) {
-            // Real-IP connections take the 0ms fast-path; FakeIP connections fall
-            // through to the scoped sniff rule below so the domain is restored.
-            routeRules.push({
-              type: 'logical',
-              mode: 'and',
-              rules: [item.match, { ip_cidr: fakeipCidrs, invert: true }],
-              outbound: DIRECT_OUTBOUND_TAG,
-            });
-          } else {
-            routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
-            item.fullyHandledPreSniff = true;
-          }
+        if (useFakeip) {
+          // Real-IP connections take the 0ms fast-path; FakeIP connections fall
+          // through to the scoped sniff rule below so the domain is restored.
+          routeRules.push({
+            type: 'logical',
+            mode: 'and',
+            rules: [item.match, { ip_cidr: fakeipCidrs, invert: true }],
+            outbound: DIRECT_OUTBOUND_TAG,
+          });
+        } else {
+          routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
+          item.fullyHandledPreSniff = true;
         }
       }
     }
@@ -1904,6 +2156,10 @@ export function buildTunConfig(
     const sniffTriggers: RouteRuleConfig[] = [];
     if (useFakeip) {
       sniffTriggers.push({ ip_cidr: fakeipCidrs });
+      // Also sniff unknown-process connections (empty process_path) so TLS SNI
+      // can be inspected by the unknown-process overseas rescue rule below
+      // without adding any sniff delay to known direct apps (WeChat/QQ/Bilibili).
+      sniffTriggers.push({ process_path_regex: ['.+'], invert: true });
     }
     if (adoptInboundTags.length > 0) {
       sniffTriggers.push({ inbound: adoptInboundTags });
@@ -1928,21 +2184,12 @@ export function buildTunConfig(
     routeRules.push({ action: 'sniff', timeout: '100ms' });
   }
 
-  // 5. Post-sniff CN domain bypass (if enabled) and remaining tier-ordered rules.
-  if (bypassCn && referenced.length > 0) {
-    if (rejectIpv6Direct) {
-      routeRules.push({
-        domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
-        ip_version: 6,
-        action: 'reject',
-      });
-    }
-    routeRules.push({
-      domain_suffix: CN_BYPASS_DOMAIN_SUFFIXES,
-      outbound: DIRECT_OUTBOUND_TAG,
-    });
-  }
-
+  // 5. Post-sniff explicit per-app rules (tier-ordered, BEFORE global bypassCn).
+  //
+  // Explicit user rules always win over global `bypassCn` by default: when a
+  // user pins an app (e.g. Edge -> JP) to an overseas outbound, Chinese domains
+  // from that app also go overseas unless the user explicitly enabled per-rule
+  // `rule.bypassCn = true` ("国内直连").
   for (const item of expandedRules) {
     if (item.fullyHandledPreSniff) continue;
     if (item.targetId === 'block') {
@@ -1953,6 +2200,53 @@ export function buildTunConfig(
       }
       routeRules.push({ ...item.match, outbound: DIRECT_OUTBOUND_TAG });
     } else if (item.outboundTag) {
+      if (item.bypassCn) {
+        const cnRuleSets = useAvailableCnRuleSets();
+        if (rejectIpv6Direct) {
+          routeRules.push({
+            type: 'logical',
+            mode: 'and',
+            rules: [item.match, { domain_suffix: effectiveCnDomainSuffixes }, { ip_version: 6 }],
+            action: 'reject',
+          });
+          if (cnRuleSets.length > 0) {
+            routeRules.push({
+              type: 'logical',
+              mode: 'and',
+              rules: [item.match, { rule_set: cnRuleSets }, { ip_version: 6 }],
+              action: 'reject',
+            });
+          }
+          routeRules.push({
+            type: 'logical',
+            mode: 'and',
+            rules: [item.match, { ip_cidr: CN_IPV6_CIDRS }],
+            action: 'reject',
+          });
+        }
+        routeRules.push({
+          type: 'logical',
+          mode: 'and',
+          rules: [item.match, { domain_suffix: effectiveCnDomainSuffixes }],
+          outbound: DIRECT_OUTBOUND_TAG,
+        });
+        if (cnRuleSets.length > 0) {
+          routeRules.push({
+            type: 'logical',
+            mode: 'and',
+            rules: [item.match, { rule_set: cnRuleSets }],
+            outbound: DIRECT_OUTBOUND_TAG,
+          });
+        }
+        if (!rejectIpv6Direct) {
+          routeRules.push({
+            type: 'logical',
+            mode: 'and',
+            rules: [item.match, { ip_cidr: CN_IPV6_CIDRS }],
+            outbound: DIRECT_OUTBOUND_TAG,
+          });
+        }
+      }
       if (blockQuicOnProxy && !item.allowQuicUdp443) {
         routeRules.push({ ...item.match, network: 'udp', port: [443], action: 'reject' });
       }
@@ -1960,11 +2254,55 @@ export function buildTunConfig(
     }
   }
 
-  // 6. FakeIP unknown-process rescue: on Windows, transient process-table lookup
-  // failures leave `process_path` empty (`unknown`). If such a connection is
-  // dialing a FakeIP for a known overseas domain (e.g. `clients6.google.com`
-  // from Gemini.exe), route it via the active proxy outbound instead of letting
-  // it fall through to `direct` and hang for 40 seconds.
+  // 5b. Global Mainland China bypass (when enabled) for unmatched / default
+  // traffic and unknown-process connections (includes offline `geosite-cn` &
+  // `geoip-cn` rule-sets when available, covering raw CN IPv4 endpoints such as
+  // WeChat HttpDNS / MMTLS servers).
+  if (bypassCn && referenced.length > 0) {
+    const cnRuleSets = useAvailableCnRuleSets();
+    if (rejectIpv6Direct) {
+      routeRules.push({
+        domain_suffix: effectiveCnDomainSuffixes,
+        ip_version: 6,
+        action: 'reject',
+      });
+      if (cnRuleSets.length > 0) {
+        routeRules.push({
+          rule_set: cnRuleSets,
+          ip_version: 6,
+          action: 'reject',
+        });
+      }
+      routeRules.push({
+        ip_cidr: CN_IPV6_CIDRS,
+        action: 'reject',
+      });
+    } else {
+      routeRules.push({
+        ip_cidr: CN_IPV6_CIDRS,
+        outbound: DIRECT_OUTBOUND_TAG,
+      });
+    }
+    routeRules.push({
+      domain_suffix: effectiveCnDomainSuffixes,
+      outbound: DIRECT_OUTBOUND_TAG,
+    });
+    if (cnRuleSets.length > 0) {
+      routeRules.push({
+        rule_set: cnRuleSets,
+        outbound: DIRECT_OUTBOUND_TAG,
+      });
+    }
+  }
+
+  // 6. Unknown-process overseas rescue: on Windows, transient process-table
+  // lookup failures leave `process_path` empty (`unknown`). In sing-box v1.14,
+  // FakeIP reverse-lookup rewrites `Destination` from `198.18.x.x` to the FQDN
+  // and clears `Destination.Addr` before `route.rules`, so matching `ip_cidr`
+  // against FakeIP would miss every FakeIP connection. Match empty
+  // `process_path` + known overseas domain suffix directly so leaked Google /
+  // AI / GitHub connections route via the active proxy outbound instead of
+  // falling through to `direct` and hanging for 40 seconds.
   if (useFakeip && defaultOutboundTag === DIRECT_OUTBOUND_TAG && defaultOutbound !== 'block') {
     const fallbackProxyRule = expandedRules.find((item) => Boolean(item.outboundTag));
     if (fallbackProxyRule?.outboundTag) {
@@ -1973,7 +2311,6 @@ export function buildTunConfig(
           type: 'logical',
           mode: 'and',
           rules: [
-            { ip_cidr: fakeipCidrs },
             { process_path_regex: ['.+'], invert: true },
             { domain_suffix: OVERSEAS_PROXY_DNS_DOMAIN_SUFFIXES },
             { network: 'udp', port: [443] },
@@ -1985,11 +2322,92 @@ export function buildTunConfig(
         type: 'logical',
         mode: 'and',
         rules: [
-          { ip_cidr: fakeipCidrs },
           { process_path_regex: ['.+'], invert: true },
           { domain_suffix: OVERSEAS_PROXY_DNS_DOMAIN_SUFFIXES },
         ],
         outbound: fallbackProxyRule.outboundTag,
+      });
+    }
+  }
+
+  // 6b. Symmetric protection in global-proxy default mode (`defaultOutbound` is
+  // a proxy and `bypassCn` is off):
+  //  - When `localDnsForCn` is enabled or the user configured explicit `direct`
+  //    app rules (e.g. WeChat), rescue unknown-process domestic domains back to
+  //    `direct` instead of leaking them into the overseas proxy when Windows
+  //    transiently fails PID resolution.
+  //  - Guard raw Mainland China IPv6 literals (e.g. WeChat's hardcoded China
+  //    Unicom upload servers `2408:8756::/32`) so they never leak to
+  //    `route.final` proxy: reject immediately when `rejectIpv6Direct` is
+  //    active (forcing <1ms IPv4 fallback), or route unknown-process CN IPv6
+  //    directly when host IPv6 is enabled.
+  const hasDirectAppRule = expandedRules.some((item) => item.targetId === DIRECT_OUTBOUND_TAG);
+  if (
+    !bypassCn &&
+    defaultOutboundTag !== DIRECT_OUTBOUND_TAG &&
+    defaultOutbound !== 'block' &&
+    referenced.length > 0 &&
+    (localDnsForCn || hasDirectAppRule)
+  ) {
+    const cnRuleSets = useAvailableCnRuleSets();
+    if (rejectIpv6Direct) {
+      routeRules.push({
+        type: 'logical',
+        mode: 'and',
+        rules: [
+          { process_path_regex: ['.+'], invert: true },
+          { domain_suffix: effectiveCnDomainSuffixes },
+          { ip_version: 6 },
+        ],
+        action: 'reject',
+      });
+      if (cnRuleSets.length > 0) {
+        routeRules.push({
+          type: 'logical',
+          mode: 'and',
+          rules: [
+            { process_path_regex: ['.+'], invert: true },
+            { rule_set: cnRuleSets },
+            { ip_version: 6 },
+          ],
+          action: 'reject',
+        });
+      }
+    }
+    routeRules.push({
+      type: 'logical',
+      mode: 'and',
+      rules: [
+        { process_path_regex: ['.+'], invert: true },
+        { domain_suffix: effectiveCnDomainSuffixes },
+      ],
+      outbound: DIRECT_OUTBOUND_TAG,
+    });
+    if (cnRuleSets.length > 0) {
+      routeRules.push({
+        type: 'logical',
+        mode: 'and',
+        rules: [
+          { process_path_regex: ['.+'], invert: true },
+          { rule_set: cnRuleSets },
+        ],
+        outbound: DIRECT_OUTBOUND_TAG,
+      });
+    }
+    if (rejectIpv6Direct) {
+      routeRules.push({
+        ip_cidr: CN_IPV6_CIDRS,
+        action: 'reject',
+      });
+    } else {
+      routeRules.push({
+        type: 'logical',
+        mode: 'and',
+        rules: [
+          { process_path_regex: ['.+'], invert: true },
+          { ip_cidr: CN_IPV6_CIDRS },
+        ],
+        outbound: DIRECT_OUTBOUND_TAG,
       });
     }
   }
@@ -2009,6 +2427,24 @@ export function buildTunConfig(
     // connection would silently fall through to `direct` (route.final). Emit an
     // explicit catch-all reject as the last rule instead.
     routeRules.push({ action: 'reject' });
+  }
+
+  const routeRuleSets: RouteRuleSetConfig[] = [];
+  if (usedGeositeCn && geositeCnPath) {
+    routeRuleSets.push({
+      type: 'local',
+      tag: CN_GEOSITE_RULE_SET_TAG,
+      format: 'binary',
+      path: geositeCnPath,
+    });
+  }
+  if (usedGeoipCn && geoipCnPath) {
+    routeRuleSets.push({
+      type: 'local',
+      tag: CN_GEOIP_RULE_SET_TAG,
+      format: 'binary',
+      path: geoipCnPath,
+    });
   }
 
   return {
@@ -2031,6 +2467,7 @@ export function buildTunConfig(
       default_domain_resolver: LOCAL_DNS_TAG,
       final: defaultOutboundTag,
       rules: routeRules,
+      ...(routeRuleSets.length > 0 ? { rule_set: routeRuleSets } : {}),
     },
   };
 }

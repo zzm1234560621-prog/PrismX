@@ -261,6 +261,11 @@ export default function App() {
     }
   }, [theme]);
 
+  useEffect(() => {
+    const isLite = snapshot?.performanceInfo?.effectiveMode === 'lite';
+    document.documentElement.dataset.liteMode = isLite ? 'true' : 'false';
+  }, [snapshot?.performanceInfo?.effectiveMode]);
+
   const notify = useCallback((message: string, tone: ToastTone = 'info') => {
     toastSeq.current += 1;
     const id = toastSeq.current;
@@ -1297,7 +1302,7 @@ export default function App() {
                     role="tab"
                     aria-selected={isCur}
                     tabIndex={0}
-                    className={`edge-tab${isCur ? ' is-active' : ''}${isDragging ? ' is-dragging' : ''}${isDetaching ? ' is-detaching' : ''}${tab.nodeId !== DIRECT_NODE_ID ? ' is-proxied' : ' is-direct'}`}
+                    className={`edge-tab${isCur ? ' is-active' : ''}${tab.sleeping ? ' is-sleeping' : ''}${isDragging ? ' is-dragging' : ''}${isDetaching ? ' is-detaching' : ''}${tab.nodeId !== DIRECT_NODE_ID ? ' is-proxied' : ' is-direct'}`}
                     onPointerDown={(e) => onTabPointerDown(e, tab, tabIdx, badgeLabel)}
                     onClick={() => {
                       if (dragMovedRef.current) return;
@@ -1313,7 +1318,7 @@ export default function App() {
                         void closeTab(tab.id);
                       }
                     }}
-                    title={tab.incognito ? `[${t('隐私模式', 'Private')}] ${defaultTabTitle}` : defaultTabTitle}
+                    title={`${tab.sleeping ? `[${t('已休眠省内存 · 点击唤醒', 'Sleeping · Click to wake')}] ` : ''}${tab.incognito ? `[${t('隐私模式', 'Private')}] ` : ''}${defaultTabTitle}`}
                   >
                     <div className="edge-tab-inner">
                       <div className="edge-tab-content">

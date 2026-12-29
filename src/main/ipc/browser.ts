@@ -700,6 +700,16 @@ export function registerBrowserIpc(ctx: MainCtx): void {
     }
   );
 
+  ipcMain.handle('tabs:sleepInactive', () => {
+    let slept = 0;
+    for (const ctx of mainCtx.windows.values()) {
+      if (!ctx.win.isDestroyed()) {
+        slept += ctx.tabManager.sleepInactiveTabs({ minIdleMs: 0, allowActive: false });
+      }
+    }
+    return { slept };
+  });
+
   ipcMain.handle('browser:updateSettings', async (_event, patch: Partial<BrowserSettings>) => {
     const prevAutoLaunch = Boolean(mainCtx.store.getBrowserSettings().autoLaunch);
     const next = mainCtx.store.setBrowserSettings(patch);
@@ -734,6 +744,15 @@ export function registerBrowserIpc(ctx: MainCtx): void {
           ? `已开启顶级伪装模式（OS 策略: ${next.stealthOsProfile ?? 'auto'}）`
           : '已关闭顶级伪装模式'
       );
+    }
+    if (
+      patch.performanceMode !== undefined ||
+      patch.tabSleepMinutes !== undefined ||
+      patch.hardwareAcceleration !== undefined
+    ) {
+      for (const ctx of mainCtx.windows.values()) {
+        ctx.tabManager.applyPerformanceProfile();
+      }
     }
     // Broadcast updated settings immediately so renderer UI updates with zero lag.
     mainCtx.broadcastState();

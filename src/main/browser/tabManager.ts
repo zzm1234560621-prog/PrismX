@@ -29,6 +29,7 @@ import {
 } from '../../shared/fingerprintProfile';
 import { allocateUniqueFilePath, sanitizeDownloadFilename } from '../../shared/downloadFilename';
 import { buildLoadErrorPageUrl, isErrorPageUrl } from '../../shared/errorPage';
+import type { RuntimePerformanceProfile } from '../../shared/performanceProfile';
 import { buildSearchUrl } from '../../shared/searchEngines';
 import { matchShortcutInput, type ShortcutAction } from '../../shared/shortcuts';
 
@@ -36,8 +37,9 @@ export const HOME_URL = 'about:home';
 export const HOME_TITLE = '新标签页';
 
 const DIRECT_NODE_ID = 'direct';
-const MAX_ATTACHED_WEB_TABS = 6;
+const DEFAULT_MAX_ATTACHED_WEB_TABS = 2;
 const PORT_GEO_TTL_MS = 5 * 60 * 1000;
+const TAB_SLEEP_SWEEP_INTERVAL_MS = 60_000;
 
 /** Headers replaced wholesale when an effective fingerprint is active. */
 const STRIPPED_STEALTH_HEADERS: ReadonlySet<string> = new Set([
@@ -116,10 +118,13 @@ export interface TabsChangedPayload {
 
 export interface CreateTabOptions {
   url?: string;
+  title?: string;
   nodeId?: string;
   incognito?: boolean;
   partition?: string;
   background?: boolean;
+  /** Create as a sleeping tab without spawning a WebContentsView until activated. */
+  lazy?: boolean;
   fingerprintProtection?: boolean;
   zoomFactor?: number;
   inheritFromTabId?: string;
@@ -157,6 +162,9 @@ export interface TabManagerCallbacks {
   onProxyFallbackWarning?: (requestedTargetId: string) => void;
   onShortcut?: (action: ShortcutAction) => void;
   getBrowserSettings?: () => BrowserSettings;
+  getPerformanceProfile?: () => RuntimePerformanceProfile;
+  /** Called lazily before binding a non-direct proxy node to a tab session. */
+  ensureProxyCoreReady?: () => Promise<void>;
   enableSpareTab?: boolean;
   /** Forwarded to the renderer as a permission prompt; default is deny when absent. */
   onPermissionRequest?: (handle: PermissionRequestHandle) => void;
@@ -179,9 +187,10 @@ export interface DetachedTab {
 
 interface ManagedTab {
   readonly state: BrowserTabState;
-  readonly view: WebContentsView;
-  readonly ses: Session;
+  view: WebContentsView | null;
+  ses: Session | null;
   appliedPort: number | null;
+  lastActiveAt: number;
   consoleLogs: TabConsoleEntry[];
   disposeListeners: () => void;
   fingerprintScriptId?: string;
@@ -312,6 +321,9 @@ export class TabManager {
     null;
   private spareWarmupTimer: NodeJS.Timeout | null = null;
   private emitTabsTimer: NodeJS.Timeout | null = null;
+  private tabSleepTimer: NodeJS.Timeout | null = null;
+  private traySleepTimer: NodeJS.Timeout | null = null;
+  private windowHidden = false;
 
   constructor(
     win: BrowserWindow,
@@ -323,9 +335,284 @@ export class TabManager {
     this.callbacks =
       typeof callbacksOrFn === 'function' ? { onTabsChanged: callbacksOrFn } : callbacksOrFn;
     this.win.on('resize', this.onWindowResizeBound);
-    if (this.callbacks.enableSpareTab) {
+    if (this.shouldEnableSpareTab()) {
       this.scheduleSpareWarmup(350);
     }
+    this.startTabSleepTimer();
+  }
+
+  private shouldEnableSpareTab(): boolean {
+    if (this.windowHidden) return false;
+    const profile = this.callbacks.getPerformanceProfile?.();
+    if (profile) return Boolean(this.callbacks.enableSpareTab && profile.enableSpareTab);
+    return Boolean(this.callbacks.enableSpareTab);
+  }
+
+  private maxAttachedWebTabs(): number {
+    const profile = this.callbacks.getPerformanceProfile?.();
+    if (profile && Number.isFinite(profile.maxAttachedWebTabs) && profile.maxAttachedWebTabs >= 1) {
+      return profile.maxAttachedWebTabs;
+    }
+    return DEFAULT_MAX_ATTACHED_WEB_TABS;
+  }
+
+  private startTabSleepTimer(): void {
+    if (this.tabSleepTimer) return;
+    this.tabSleepTimer = setInterval(() => {
+      const profile = this.callbacks.getPerformanceProfile?.();
+      const sleepMs = profile?.tabSleepMs ?? 0;
+      if (sleepMs > 0) {
+        this.sleepInactiveTabs({ minIdleMs: sleepMs, allowActive: false });
+      }
+    }, TAB_SLEEP_SWEEP_INTERVAL_MS);
+    this.tabSleepTimer.unref?.();
+  }
+
+  /** Applies updated performance settings live (destroys spare view / trims attached surfaces). */
+  applyPerformanceProfile(): void {
+    if (!this.shouldEnableSpareTab()) {
+      this.disposeSpareView();
+    }
+    this.syncViewAttachment();
+  }
+
+  /** Called when the parent window is hidden to tray or minimized. */
+  onWindowHidden(): void {
+    this.windowHidden = true;
+    this.disposeSpareView();
+    this.setBrowserVisible(false);
+    if (this.traySleepTimer) {
+      clearTimeout(this.traySleepTimer);
+      this.traySleepTimer = null;
+    }
+    const profile = this.callbacks.getPerformanceProfile?.();
+    const delayMs = profile?.traySleepDelayMs ?? 120_000;
+    if (delayMs > 0) {
+      this.traySleepTimer = setTimeout(() => {
+        this.traySleepTimer = null;
+        if (!this.windowHidden || this.win.isDestroyed()) return;
+        this.sleepInactiveTabs({ minIdleMs: 0, allowActive: true });
+      }, delayMs);
+      this.traySleepTimer.unref?.();
+    }
+  }
+
+  /** Called when the parent window is shown or restored from tray/taskbar. */
+  onWindowShown(activeViewIsBrowser: boolean): void {
+    this.windowHidden = false;
+    if (this.traySleepTimer) {
+      clearTimeout(this.traySleepTimer);
+      this.traySleepTimer = null;
+    }
+    if (activeViewIsBrowser) {
+      const active = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
+      if (active && active.state.sleeping && active.state.url !== HOME_URL) {
+        this.ensureTabView(active, { loadUrl: true });
+      }
+      this.setBrowserVisible(true);
+    }
+  }
+
+  private disposeSpareView(): void {
+    if (this.spareWarmupTimer) {
+      clearTimeout(this.spareWarmupTimer);
+      this.spareWarmupTimer = null;
+    }
+    if (this.spareView) {
+      try {
+        if (!this.spareView.view.webContents.isDestroyed()) {
+          this.spareView.view.webContents.close();
+        }
+      } catch { /* spare view torn down concurrently */ }
+      this.spareView = null;
+    }
+  }
+
+  private hasActiveDownloadForSession(ses: Session | null): boolean {
+    if (!ses || this.activeDownloads.size === 0) return false;
+    for (const entry of this.activeDownloads.values()) {
+      try {
+        if (entry.item.getState() === 'progressing') return true;
+      } catch { /* download item may already be disposed */ }
+    }
+    return false;
+  }
+
+  /** True when any tab is actively playing audio or downloading a file. */
+  hasActiveMediaOrDownloads(): { hasAudibleTab: boolean; hasActiveDownload: boolean } {
+    let hasAudibleTab = false;
+    for (const tab of this.tabs.values()) {
+      if (tab.state.audible) {
+        hasAudibleTab = true;
+        break;
+      }
+    }
+    let hasActiveDownload = false;
+    for (const entry of this.activeDownloads.values()) {
+      try {
+        if (entry.item.getState() === 'progressing') {
+          hasActiveDownload = true;
+          break;
+        }
+      } catch { /* disposed */ }
+    }
+    return { hasAudibleTab, hasActiveDownload };
+  }
+
+  /** True when at least one awake (non-sleeping) tab is bound to a non-direct proxy node. */
+  hasAwakeProxyTabs(): boolean {
+    for (const tab of this.tabs.values()) {
+      if (tab.state.sleeping) continue;
+      if (tab.state.nodeId && tab.state.nodeId !== DIRECT_NODE_ID) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Discards a tab's Chromium WebContentsView to release its renderer process
+   * and GPU compositor surfaces while preserving its tab-strip state, URL,
+   * exit node, and cookie partition.
+   */
+  sleepTab(tabId: string, options?: { allowActive?: boolean }): boolean {
+    const tab = this.tabs.get(tabId);
+    if (!tab || !tab.view) return false;
+    if (tab.state.url === HOME_URL) return false;
+    if (!options?.allowActive && (tabId === this.activeTabId || tabId === this.splitTabId)) {
+      return false;
+    }
+    if (tab.state.audible || tab.state.isLoading) return false;
+    if (this.hasActiveDownloadForSession(tab.ses)) return false;
+
+    const view = tab.view;
+    tab.disposeListeners();
+    tab.disposeListeners = () => {};
+    this.unregisterManagedTab(tab);
+    this.countryRetries.delete(tabId);
+    this.attachedTabIds.delete(tabId);
+    try {
+      view.setVisible(false);
+    } catch { /* view may already be gone */ }
+    this.detachView(view);
+    try {
+      if (!view.webContents.isDestroyed()) {
+        view.webContents.close();
+      }
+    } catch { /* best-effort teardown */ }
+
+    tab.view = null;
+    tab.lastAppliedBounds = undefined;
+    tab.fingerprintScriptId = undefined;
+    tab.fingerprintScriptRegistered = false;
+    tab.appliedLocale = undefined;
+    tab.appliedTimezone = undefined;
+    tab.state.sleeping = true;
+    tab.state.isLoading = false;
+    this.emitTabs();
+    return true;
+  }
+
+  /** Sleeps all eligible tabs idle for at least `minIdleMs` milliseconds. */
+  sleepInactiveTabs(options?: { minIdleMs?: number; allowActive?: boolean }): number {
+    const minIdleMs = Math.max(0, options?.minIdleMs ?? 0);
+    const allowActive = Boolean(options?.allowActive);
+    const now = Date.now();
+    let slept = 0;
+    for (const [id, tab] of this.tabs.entries()) {
+      if (!tab.view || tab.state.url === HOME_URL) continue;
+      if (!allowActive && (id === this.activeTabId || id === this.splitTabId)) continue;
+      if (minIdleMs > 0 && now - tab.lastActiveAt < minIdleMs) continue;
+      if (this.sleepTab(id, { allowActive })) {
+        slept += 1;
+      }
+    }
+    return slept;
+  }
+
+  /** Synchronously materializes a WebContentsView for a lazy or sleeping tab. */
+  private ensureTabView(tab: ManagedTab, options?: { loadUrl?: boolean }): WebContentsView {
+    if (tab.view && !tab.view.webContents.isDestroyed()) {
+      return tab.view;
+    }
+    const ses = tab.ses ?? session.fromPartition(tab.state.partition);
+    tab.ses = ses;
+    this.bindDownloadsForSession(ses);
+    this.bindLocaleHeadersForSession(ses);
+    this.bindPermissionsForSession(ses, tab.state.partition);
+    void Promise.resolve(this.callbacks.onSessionCreated?.(ses)).catch((err) => {
+      console.warn('[TabManager] background extension sync failed:', err);
+    });
+
+    if (tab.state.nodeId !== DIRECT_NODE_ID && tab.appliedPort === null) {
+      const proxyTask = (async () => {
+        try {
+          tab.appliedPort = await this.applyProxyToSession(ses, tab.state.nodeId);
+        } catch (err) {
+          console.warn('[TabManager] failed to apply proxy while waking tab:', err);
+        }
+        tab.state.proxyFallback = tab.state.nodeId !== DIRECT_NODE_ID && tab.appliedPort === null;
+      })();
+      tab.pendingProxyPromise = proxyTask;
+      void proxyTask.finally(() => {
+        if (tab.pendingProxyPromise === proxyTask) {
+          tab.pendingProxyPromise = undefined;
+        }
+      });
+    }
+
+    const view = new WebContentsView({
+      webPreferences: {
+        partition: tab.state.partition,
+        contextIsolation: true,
+        sandbox: true,
+        nodeIntegration: false,
+        plugins: true,
+        backgroundThrottling: true,
+        ...(this.stealthPreloadPath ? { preload: this.stealthPreloadPath } : {}),
+      },
+    });
+    try {
+      view.setBackgroundColor(this.backgroundColor);
+    } catch { /* cosmetic */ }
+    view.webContents.setWebRTCIPHandlingPolicy(this.webrtcPolicy());
+    if (tab.state.muted) {
+      try {
+        view.webContents.setAudioMuted(true);
+      } catch { /* ignore */ }
+    }
+    const zoomFactor = tab.state.zoomFactor ?? 1;
+    if (zoomFactor !== 1) {
+      try {
+        view.webContents.setZoomFactor(zoomFactor);
+      } catch { /* cosmetic */ }
+      view.webContents.once('dom-ready', () => {
+        if (!view.webContents.isDestroyed()) {
+          try {
+            view.webContents.setZoomFactor(tab.state.zoomFactor ?? zoomFactor);
+          } catch { /* cosmetic */ }
+        }
+      });
+    }
+
+    tab.view = view;
+    tab.state.sleeping = false;
+    tab.lastActiveAt = Date.now();
+    this.registerManagedTab(tab);
+    tab.disposeListeners = this.wireTabEvents(tab);
+
+    const initialBounds = this.viewportBounds ?? { x: 0, y: 80, width: 1280, height: 800 };
+    this.applyViewBounds(tab, initialBounds, true);
+
+    if (options?.loadUrl && tab.state.url !== HOME_URL) {
+      tab.state.isLoading = true;
+      this.emitTabs();
+      void (async () => {
+        await this.applyLocaleEmulation(tab, { blockOnPortGeo: false });
+        await this.loadInTab(tab, tab.state.url);
+      })();
+    }
+    return view;
   }
 
   /**
@@ -374,7 +661,7 @@ export class TabManager {
     const color = theme === 'dark' ? '#14171c' : '#ffffff';
     this.backgroundColor = color;
     for (const tab of this.tabs.values()) {
-      if (!tab.view.webContents.isDestroyed()) {
+      if (tab.view && !tab.view.webContents.isDestroyed()) {
         try {
           tab.view.setBackgroundColor(color);
         } catch { /* tab can be destroyed between the guard and this call; color is cosmetic */ }
@@ -388,13 +675,13 @@ export class TabManager {
   }
 
   private scheduleSpareWarmup(delayMs = 450): void {
-    if (!this.callbacks.enableSpareTab || this.win.isDestroyed() || this.spareView) return;
+    if (!this.shouldEnableSpareTab() || this.win.isDestroyed() || this.spareView) return;
     if (this.spareWarmupTimer) {
       clearTimeout(this.spareWarmupTimer);
     }
     this.spareWarmupTimer = setTimeout(() => {
       this.spareWarmupTimer = null;
-      if (!this.callbacks.enableSpareTab || this.win.isDestroyed() || this.spareView) return;
+      if (!this.shouldEnableSpareTab() || this.win.isDestroyed() || this.spareView) return;
       try {
         const id = makeTabId();
         const partition = `persist:tab-${id}`;
@@ -405,6 +692,7 @@ export class TabManager {
             contextIsolation: true,
             sandbox: true,
             nodeIntegration: false,
+            backgroundThrottling: true,
             // Enables Chromium's built-in PDF viewer instead of downloading PDFs.
             plugins: true,
             ...(this.stealthPreloadPath ? { preload: this.stealthPreloadPath } : {}),
@@ -427,6 +715,9 @@ export class TabManager {
   }
 
   async applyProxyToSession(ses: Session, nodeId: string): Promise<number | null> {
+    if (nodeId && nodeId !== DIRECT_NODE_ID && this.callbacks.ensureProxyCoreReady) {
+      await this.callbacks.ensureProxyCoreReady();
+    }
     const nodes = this.getNodes();
     const countryCode = extractCountryCode(nodeId);
     if (countryCode) {
@@ -493,13 +784,71 @@ export class TabManager {
       (incognito ? `incognito-${id}` : `persist:tab-${id}`);
     const nodeId = options.nodeId?.trim() || sourceTab?.state.nodeId || DIRECT_NODE_ID;
     const url = normalizeUrl(options.url ?? '', this.callbacks.getBrowserSettings?.());
-    const ses = spare?.ses ?? session.fromPartition(partition);
     const browserSettings = this.callbacks.getBrowserSettings?.();
     const fingerprintProtection =
       options.fingerprintProtection ??
       (sourceTab
         ? Boolean(sourceTab.state.fingerprintProtection)
         : Boolean(browserSettings?.ultimateStealthMode || browserSettings?.fingerprintProtectionByDefault));
+
+    const rawZoom = options.zoomFactor ?? sourceTab?.state.zoomFactor;
+    const zoomFactor =
+      typeof rawZoom === 'number' && Number.isFinite(rawZoom)
+        ? Math.min(3, Math.max(0.25, Math.round(rawZoom * 100) / 100))
+        : 1;
+
+    // Lazy background restore: keep zero Chromium WebContentsView / StoragePartition
+    // until the user actually clicks the tab.
+    if (options.lazy && url !== HOME_URL) {
+      const lazyId = makeTabId();
+      const lazyPartition =
+        explicitPartition ||
+        inheritedPartition ||
+        (incognito ? `incognito-${lazyId}` : `persist:tab-${lazyId}`);
+      const lazyState: BrowserTabState = {
+        id: lazyId,
+        title: options.title?.trim() || url,
+        url,
+        isLoading: false,
+        canGoBack: false,
+        canGoForward: false,
+        nodeId,
+        partition: lazyPartition,
+        incognito,
+        zoomFactor,
+        fingerprintProtection,
+        sleeping: true,
+        ...(options.profileId ? { profileId: options.profileId } : {}),
+        createdAt: Date.now(),
+      };
+      const lazyTab: ManagedTab = {
+        state: lazyState,
+        view: null,
+        ses: null,
+        appliedPort: null,
+        lastActiveAt: Date.now(),
+        consoleLogs: [],
+        disposeListeners: () => {},
+        ...(options.fingerprint ? { fingerprintOverrides: options.fingerprint } : {}),
+      };
+      const insertAfterId = options.insertAfterTabId || options.inheritFromTabId;
+      if (insertAfterId && this.tabs.has(insertAfterId)) {
+        const ordered = [...this.tabs.entries()];
+        const afterIdx = ordered.findIndex(([entryId]) => entryId === insertAfterId);
+        ordered.splice(afterIdx + 1, 0, [lazyId, lazyTab]);
+        this.tabs.clear();
+        for (const [k, v] of ordered) this.tabs.set(k, v);
+      } else {
+        this.tabs.set(lazyId, lazyTab);
+      }
+      if (!options.background || !this.activeTabId) {
+        this.activeTabId = lazyId;
+      }
+      this.emitTabs();
+      return { ...lazyState };
+    }
+
+    const ses = spare?.ses ?? session.fromPartition(partition);
 
     this.bindDownloadsForSession(ses);
     this.bindLocaleHeadersForSession(ses);
@@ -518,31 +867,33 @@ export class TabManager {
     }
     const proxyFallback = nodeId !== DIRECT_NODE_ID && appliedPort === null;
 
-    const view =
-      spare?.view ??
-      new WebContentsView({
-        webPreferences: {
-          partition,
-          contextIsolation: true,
-          sandbox: true,
-          nodeIntegration: false,
-          plugins: true,
-          ...(this.stealthPreloadPath ? { preload: this.stealthPreloadPath } : {}),
-        },
-      });
-    try {
-      view.setBackgroundColor(this.backgroundColor);
-    } catch { /* view can already be detached during rapid teardown */ }
-
-    const rawZoom = options.zoomFactor ?? sourceTab?.state.zoomFactor;
-    const zoomFactor =
-      typeof rawZoom === 'number' && Number.isFinite(rawZoom)
-        ? Math.min(3, Math.max(0.25, Math.round(rawZoom * 100) / 100))
-        : 1;
+    // `about:home` is rendered by React inside the main window chrome and never
+    // displays a WebContentsView — avoid spawning an idle ~80 MB Chromium
+    // renderer process until the tab navigates to a real URL.
+    const deferHomeView = url === HOME_URL && !spare;
+    const view = deferHomeView
+      ? null
+      : (spare?.view ??
+        new WebContentsView({
+          webPreferences: {
+            partition,
+            contextIsolation: true,
+            sandbox: true,
+            nodeIntegration: false,
+            plugins: true,
+            backgroundThrottling: true,
+            ...(this.stealthPreloadPath ? { preload: this.stealthPreloadPath } : {}),
+          },
+        }));
+    if (view) {
+      try {
+        view.setBackgroundColor(this.backgroundColor);
+      } catch { /* view can already be detached during rapid teardown */ }
+    }
 
     const state: BrowserTabState = {
       id,
-      title: url === HOME_URL ? (incognito ? '无痕新标签页' : HOME_TITLE) : url,
+      title: url === HOME_URL ? (incognito ? '无痕新标签页' : HOME_TITLE) : (options.title?.trim() || url),
       url,
       isLoading: url !== HOME_URL,
       canGoBack: false,
@@ -562,6 +913,7 @@ export class TabManager {
       view,
       ses,
       appliedPort,
+      lastActiveAt: Date.now(),
       consoleLogs: [],
       disposeListeners: () => {},
       ...(options.fingerprint ? { fingerprintOverrides: options.fingerprint } : {}),
@@ -579,26 +931,28 @@ export class TabManager {
       this.tabs.set(id, tab);
     }
     this.registerManagedTab(tab);
-    tab.disposeListeners = this.wireTabEvents(tab);
+    if (view) {
+      tab.disposeListeners = this.wireTabEvents(tab);
 
-    view.webContents.setWebRTCIPHandlingPolicy(this.webrtcPolicy());
-    if (zoomFactor !== 1) {
-      try {
-        view.webContents.setZoomFactor(zoomFactor);
-      } catch { /* zoom is cosmetic; the tab falls back to the default zoom */ }
-      view.webContents.once('dom-ready', () => {
-        if (!view.webContents.isDestroyed()) {
-          try {
-            view.webContents.setZoomFactor(tab.state.zoomFactor ?? zoomFactor);
-          } catch { /* restored zoom is cosmetic; re-applied on the next attach */ }
-        }
-      });
+      view.webContents.setWebRTCIPHandlingPolicy(this.webrtcPolicy());
+      if (zoomFactor !== 1) {
+        try {
+          view.webContents.setZoomFactor(zoomFactor);
+        } catch { /* zoom is cosmetic; the tab falls back to the default zoom */ }
+        view.webContents.once('dom-ready', () => {
+          if (!view.webContents.isDestroyed()) {
+            try {
+              view.webContents.setZoomFactor(tab.state.zoomFactor ?? zoomFactor);
+            } catch { /* restored zoom is cosmetic; re-applied on the next attach */ }
+          }
+        });
+      }
+
+      // Give every WebContentsView logical viewport bounds immediately so background
+      // or parallel multi-IP tabs never stay at 0x0 before their first attachment.
+      const initialBounds = this.viewportBounds ?? { x: 0, y: 80, width: 1280, height: 800 };
+      this.applyViewBounds(tab, initialBounds, true);
     }
-
-    // Give every WebContentsView logical viewport bounds immediately so background
-    // or parallel multi-IP tabs never stay at 0x0 before their first attachment.
-    const initialBounds = this.viewportBounds ?? { x: 0, y: 80, width: 1280, height: 800 };
-    this.applyViewBounds(tab, initialBounds, true);
 
     if (!options.background || !this.activeTabId) {
       this.activeTabId = id;
@@ -609,12 +963,12 @@ export class TabManager {
     this.syncViewAttachment();
     this.emitTabs();
 
-    if (url !== HOME_URL) {
+    if (url !== HOME_URL && view) {
       void (async () => {
         await this.applyLocaleEmulation(tab, { blockOnPortGeo: false });
         await this.loadInTab(tab, url);
       })();
-    } else {
+    } else if (view) {
       void this.applyLocaleEmulation(tab, { blockOnPortGeo: false });
     }
     this.scheduleSpareWarmup(500);
@@ -660,18 +1014,20 @@ export class TabManager {
       this.callbacks.onFullscreenChanged?.(this.windowFullscreen);
     }
 
-    try {
-      tab.view.setVisible(false);
-    } catch {
-      /* view already torn down */
-    }
-    this.detachView(tab.view);
-    try {
-      if (!tab.view.webContents.isDestroyed()) {
-        tab.view.webContents.close();
+    if (tab.view) {
+      try {
+        tab.view.setVisible(false);
+      } catch {
+        /* view already torn down */
       }
-    } catch (err) {
-      console.warn('[TabManager] failed to close tab contents:', err);
+      this.detachView(tab.view);
+      try {
+        if (!tab.view.webContents.isDestroyed()) {
+          tab.view.webContents.close();
+        }
+      } catch (err) {
+        console.warn('[TabManager] failed to close tab contents:', err);
+      }
     }
 
     if (wasActive) {
@@ -737,13 +1093,21 @@ export class TabManager {
   activateTab(tabId: string): void {
     const tab = this.tabs.get(tabId);
     if (!tab) return;
+    if (this.activeTabId && this.activeTabId !== tabId) {
+      const prev = this.tabs.get(this.activeTabId);
+      if (prev) prev.lastActiveAt = Date.now();
+    }
     this.activeTabId = tabId;
+    tab.lastActiveAt = Date.now();
     if (this.splitTabId === tabId) {
       this.splitTabId = null;
     }
     if (this.htmlFullscreenTabId && this.htmlFullscreenTabId !== tabId) {
       this.htmlFullscreenTabId = null;
       this.callbacks.onFullscreenChanged?.(this.windowFullscreen);
+    }
+    if (tab.state.sleeping && tab.state.url !== HOME_URL) {
+      this.ensureTabView(tab, { loadUrl: true });
     }
     this.syncViewAttachment();
     this.emitTabs();
@@ -752,24 +1116,28 @@ export class TabManager {
   async navigate(tabId: string, urlOrQuery: string): Promise<void> {
     const tab = this.tabs.get(tabId);
     if (!tab) return;
+    tab.lastActiveAt = Date.now();
 
     const target = normalizeUrl(urlOrQuery, this.callbacks.getBrowserSettings?.());
 
     if (target === HOME_URL) {
-      const wc = tab.view.webContents;
-      if (!wc.isDestroyed()) {
-        try {
-          wc.stop();
-        } catch { /* teardown can land between the guard and stop() */ }
-        try {
-          wc.navigationHistory.clear();
-        } catch { /* history clearing is best-effort on a dying webContents */ }
+      if (tab.view) {
+        const wc = tab.view.webContents;
+        if (!wc.isDestroyed()) {
+          try {
+            wc.stop();
+          } catch { /* teardown can land between the guard and stop() */ }
+          try {
+            wc.navigationHistory.clear();
+          } catch { /* history clearing is best-effort on a dying webContents */ }
+        }
       }
       tab.hasLoadError = false;
       tab.state.url = HOME_URL;
       tab.state.title = tab.state.incognito ? '无痕新标签页' : HOME_TITLE;
       tab.state.favicon = undefined;
       tab.state.isLoading = false;
+      tab.state.sleeping = false;
       tab.state.canGoBack = false;
       tab.state.canGoForward = false;
       this.syncViewAttachment();
@@ -777,9 +1145,11 @@ export class TabManager {
       return;
     }
 
+    this.ensureTabView(tab, { loadUrl: false });
     tab.hasLoadError = false;
     tab.state.url = target;
     tab.state.favicon = undefined;
+    tab.state.sleeping = false;
     tab.state.isLoading = true;
     this.syncViewAttachment();
     this.emitTabs();
@@ -841,6 +1211,11 @@ export class TabManager {
   reload(tabId: string, ignoreCache = false): void {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.state.url === HOME_URL) return;
+    if (!tab.view || tab.view.webContents.isDestroyed()) {
+      this.ensureTabView(tab, { loadUrl: true });
+      this.syncViewAttachment();
+      return;
+    }
     const wc = tab.view.webContents;
     if (wc.isDestroyed()) return;
     const currentUrl = wc.getURL();
@@ -862,7 +1237,7 @@ export class TabManager {
 
   stop(tabId: string): void {
     const tab = this.tabs.get(tabId);
-    if (!tab || tab.state.url === HOME_URL) return;
+    if (!tab || tab.state.url === HOME_URL || !tab.view) return;
     const wc = tab.view.webContents;
     if (wc.isDestroyed()) return;
     wc.stop();
@@ -878,15 +1253,22 @@ export class TabManager {
     tab.state.nodeId = nextNodeId;
     this.emitTabs();
 
+    if (!tab.ses) {
+      // Sleeping tab without an initialized session yet: proxy applies when woken.
+      tab.appliedPort = null;
+      return;
+    }
+    const tabSes = tab.ses;
+
     const proxyTask = (async () => {
       try {
-        tab.appliedPort = await this.applyProxyToSession(tab.ses, nextNodeId);
+        tab.appliedPort = await this.applyProxyToSession(tabSes, nextNodeId);
       } catch (err) {
         console.warn('[TabManager] failed to update proxy for tab:', err);
       }
       tab.state.proxyFallback = nextNodeId !== DIRECT_NODE_ID && tab.appliedPort === null;
       for (const candidate of this.tabs.values()) {
-        if (candidate !== tab && candidate.ses === tab.ses) {
+        if (candidate !== tab && candidate.ses === tabSes) {
           candidate.state.nodeId = nextNodeId;
           candidate.state.proxyFallback = tab.state.proxyFallback;
           candidate.appliedPort = tab.appliedPort;
@@ -895,7 +1277,7 @@ export class TabManager {
       this.emitTabs();
       if (tab.state.url !== HOME_URL) {
         try {
-          await tab.ses.closeAllConnections();
+          await tabSes.closeAllConnections();
         } catch (err) {
           console.warn('[TabManager] failed to close tab connections:', err);
         }
@@ -914,7 +1296,7 @@ export class TabManager {
     await this.applyLocaleEmulation(tab, { blockOnPortGeo: false });
     this.warmPortGeoAndReapply(tab.appliedPort);
 
-    if (reloadAfter && tab.state.url !== HOME_URL) {
+    if (reloadAfter && tab.state.url !== HOME_URL && tab.view) {
       this.reload(tab.state.id, true);
     }
   }
@@ -927,14 +1309,14 @@ export class TabManager {
     tab.state.fingerprintProtection = nextEnabled;
     await this.applyLocaleEmulation(tab, { blockOnPortGeo: false });
     for (const candidate of this.tabs.values()) {
-      if (candidate !== tab && candidate.ses === tab.ses) {
+      if (candidate !== tab && tab.ses && candidate.ses === tab.ses) {
         candidate.state.fingerprintProtection = nextEnabled;
         void this.applyLocaleEmulation(candidate, { blockOnPortGeo: false });
       }
     }
     this.emitTabs();
 
-    if (reloadAfter && tab.state.url !== HOME_URL) {
+    if (reloadAfter && tab.state.url !== HOME_URL && tab.view) {
       this.reload(tab.state.id, true);
     }
   }
@@ -942,8 +1324,9 @@ export class TabManager {
   async clearTabData(tabId: string): Promise<void> {
     const tab = this.tabs.get(tabId);
     if (!tab) return;
-    await tab.ses.clearStorageData().catch(() => {});
-    await tab.ses.clearCache().catch(() => {});
+    const ses = tab.ses ?? session.fromPartition(tab.state.partition);
+    await ses.clearStorageData().catch(() => {});
+    await ses.clearCache().catch(() => {});
     tab.state.favicon = undefined;
     this.emitTabs();
   }
@@ -951,21 +1334,22 @@ export class TabManager {
   async clearAllSessionsData(opts: { cache?: boolean; cookies?: boolean }): Promise<void> {
     const tasks: Promise<void>[] = [];
     for (const tab of this.tabs.values()) {
-      if (opts.cache) tasks.push(tab.ses.clearCache().catch(() => {}));
-      if (opts.cookies) tasks.push(tab.ses.clearStorageData().catch(() => {}));
+      const ses = tab.ses ?? session.fromPartition(tab.state.partition);
+      if (opts.cache) tasks.push(ses.clearCache().catch(() => {}));
+      if (opts.cookies) tasks.push(ses.clearStorageData().catch(() => {}));
     }
     await Promise.all(tasks);
   }
 
   openDevTools(tabId: string): void {
     const tab = this.tabs.get(tabId);
-    if (!tab || tab.view.webContents.isDestroyed()) return;
+    if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return;
     tab.view.webContents.openDevTools({ mode: 'detach' });
   }
 
   toggleDevTools(tabId: string): void {
     const tab = this.tabs.get(tabId);
-    if (!tab || tab.view.webContents.isDestroyed()) return;
+    if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return;
     if (tab.view.webContents.isDevToolsOpened()) {
       tab.view.webContents.closeDevTools();
     } else {
@@ -978,7 +1362,7 @@ export class TabManager {
     if (!tab) return 1;
     const clamped = Math.min(2.0, Math.max(0.5, Math.round(zoomFactor * 100) / 100));
     tab.state.zoomFactor = clamped;
-    if (!tab.view.webContents.isDestroyed()) {
+    if (tab.view && !tab.view.webContents.isDestroyed()) {
       tab.view.webContents.setZoomFactor(clamped);
     }
     // Remember the factor for this origin so other tabs (and future tabs) inherit it.
@@ -993,8 +1377,10 @@ export class TabManager {
   /** Mute / unmute a tab's audio output. */
   setTabMuted(tabId: string, muted: boolean): void {
     const tab = this.tabs.get(tabId);
-    if (!tab || tab.view.webContents.isDestroyed()) return;
-    tab.view.webContents.setAudioMuted(Boolean(muted));
+    if (!tab) return;
+    if (tab.view && !tab.view.webContents.isDestroyed()) {
+      tab.view.webContents.setAudioMuted(Boolean(muted));
+    }
     tab.state.muted = Boolean(muted);
     this.emitTabs();
   }
@@ -1013,7 +1399,7 @@ export class TabManager {
 
   findInPage(tabId: string, text: string, options?: { forward?: boolean; findNext?: boolean }): void {
     const tab = this.tabs.get(tabId);
-    if (!tab || tab.state.url === HOME_URL || tab.view.webContents.isDestroyed()) return;
+    if (!tab || tab.state.url === HOME_URL || !tab.view || tab.view.webContents.isDestroyed()) return;
     const query = text.trim();
     if (!query) {
       tab.view.webContents.stopFindInPage('clearSelection');
@@ -1027,19 +1413,19 @@ export class TabManager {
 
   stopFindInPage(tabId: string): void {
     const tab = this.tabs.get(tabId);
-    if (!tab || tab.view.webContents.isDestroyed()) return;
+    if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return;
     tab.view.webContents.stopFindInPage('clearSelection');
   }
 
   printTab(tabId: string): void {
     const tab = this.tabs.get(tabId);
-    if (!tab || tab.state.url === HOME_URL || tab.view.webContents.isDestroyed()) return;
+    if (!tab || tab.state.url === HOME_URL || !tab.view || tab.view.webContents.isDestroyed()) return;
     tab.view.webContents.print({});
   }
 
   async captureScreenshot(tabId: string): Promise<NativeImage | null> {
     const tab = this.tabs.get(tabId);
-    if (!tab || tab.state.url === HOME_URL || tab.view.webContents.isDestroyed()) {
+    if (!tab || tab.state.url === HOME_URL || !tab.view || tab.view.webContents.isDestroyed()) {
       return this.win.webContents.capturePage();
     }
     return await tab.view.webContents.capturePage();
@@ -1050,6 +1436,10 @@ export class TabManager {
       this.splitTabId = null;
     } else {
       this.splitTabId = tabId;
+      const splitTab = this.tabs.get(tabId);
+      if (splitTab && splitTab.state.sleeping && splitTab.state.url !== HOME_URL) {
+        this.ensureTabView(splitTab, { loadUrl: true });
+      }
     }
     this.syncViewAttachment();
     this.emitTabs();
@@ -1110,7 +1500,7 @@ export class TabManager {
     if (!this.browserVisible || this.splitTabId) return;
     const active = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
     if (!active || active.state.url === HOME_URL) return;
-    if (this.win.isDestroyed() || active.view.webContents.isDestroyed()) return;
+    if (this.win.isDestroyed() || !active.view || active.view.webContents.isDestroyed()) return;
     if (isFs) {
       this.applyViewBounds(active, this.getFullWindowBounds());
       return;
@@ -1153,7 +1543,7 @@ export class TabManager {
 
     const delayMs = state.attempts === 1 ? 5_000 : 20_000;
     const timer = setTimeout(() => {
-      if (!this.isLive(tab) || !tab.hasLoadError) return;
+      if (!this.isLive(tab) || !tab.hasLoadError || !tab.view) return;
       if (tab.state.url !== targetUrl) return;
       if (extractCountryCode(tab.state.nodeId) !== code) return;
       const wc = tab.view.webContents;
@@ -1167,6 +1557,7 @@ export class TabManager {
     const tabs = [...this.tabs.values()];
     await Promise.all(
       tabs.map(async (tab) => {
+        if (!tab.ses) return;
         try {
           const nextPort = await this.applyProxyToSession(tab.ses, tab.state.nodeId);
           tab.state.proxyFallback =
@@ -1198,7 +1589,11 @@ export class TabManager {
 
   getTabWebContents(tabId: string): WebContents | null {
     const found = this.tabs.get(tabId);
-    if (!found || found.view.webContents.isDestroyed()) return null;
+    if (!found) return null;
+    if (!found.view || found.view.webContents.isDestroyed()) {
+      const view = this.ensureTabView(found, { loadUrl: found.state.url !== HOME_URL });
+      return view.webContents.isDestroyed() ? null : view.webContents;
+    }
     return found.view.webContents;
   }
 
@@ -1216,21 +1611,22 @@ export class TabManager {
       return await fn();
     }
     const tab = this.tabs.get(tabId);
-    if (!tab || tab.view.webContents.isDestroyed()) {
+    if (!tab || !tab.view || tab.view.webContents.isDestroyed()) {
       return await fn();
     }
 
     const bounds = this.viewportBounds ?? { x: 0, y: 80, width: 1280, height: 800 };
+    const view = tab.view;
     try {
-      this.win.contentView.addChildView(tab.view);
+      this.win.contentView.addChildView(view);
       this.applyViewBounds(tab, bounds, true);
-      tab.view.setVisible(true);
+      view.setVisible(true);
       await new Promise((r) => setTimeout(r, 40));
       return await fn();
     } finally {
       try {
-        tab.view.setVisible(false);
-        this.detachView(tab.view);
+        view.setVisible(false);
+        this.detachView(view);
       } catch { /* cleanup must never mask the awaited result in finally */ }
       this.syncViewAttachment();
     }
@@ -1240,6 +1636,7 @@ export class TabManager {
     const found = this.tabs.get(tabId);
     if (!found) return false;
     if (!found.state.isLoading) return true;
+    if (!found.view) return false;
     const wc = found.view.webContents;
     if (wc.isDestroyed()) return false;
 
@@ -1420,7 +1817,11 @@ export class TabManager {
   }
 
   getAllSessions(): Session[] {
-    return [...this.tabs.values()].map((t) => t.ses);
+    const sessions: Session[] = [];
+    for (const tab of this.tabs.values()) {
+      if (tab.ses) sessions.push(tab.ses);
+    }
+    return sessions;
   }
 
   reorderTabs(fromIndex: number, toIndex: number): void {
@@ -1447,6 +1848,9 @@ export class TabManager {
     const tab = this.tabs.get(tabId);
     if (!tab) return null;
 
+    const view = this.ensureTabView(tab, { loadUrl: tab.state.url !== HOME_URL && Boolean(tab.state.sleeping) });
+    const ses = tab.ses ?? session.fromPartition(tab.state.partition);
+
     const ids = [...this.tabs.keys()];
     const index = ids.indexOf(tabId);
     const wasActive = this.activeTabId === tabId;
@@ -1467,9 +1871,9 @@ export class TabManager {
     }
 
     try {
-      tab.view.setVisible(false);
+      view.setVisible(false);
     } catch { /* tab may be destroyed while hiding; visibility is cosmetic */ }
-    this.detachView(tab.view);
+    this.detachView(view);
 
     if (wasActive) {
       const remaining = ids.filter((candidate) => candidate !== tabId);
@@ -1487,8 +1891,8 @@ export class TabManager {
 
     return {
       state: tab.state,
-      view: tab.view,
-      ses: tab.ses,
+      view,
+      ses,
       appliedPort: tab.appliedPort,
       fingerprintScriptId: tab.fingerprintScriptId,
       fingerprintScriptRegistered: tab.fingerprintScriptRegistered,
@@ -1508,6 +1912,7 @@ export class TabManager {
       view: detached.view,
       ses: detached.ses,
       appliedPort: detached.appliedPort,
+      lastActiveAt: Date.now(),
       consoleLogs: [],
       disposeListeners: () => {},
       fingerprintScriptId: detached.fingerprintScriptId,
@@ -1544,21 +1949,18 @@ export class TabManager {
     try {
       this.win.removeListener('resize', this.onWindowResizeBound);
     } catch { /* window may already be destroyed; its listeners went with it */ }
-    if (this.spareWarmupTimer) {
-      clearTimeout(this.spareWarmupTimer);
-      this.spareWarmupTimer = null;
+    if (this.tabSleepTimer) {
+      clearInterval(this.tabSleepTimer);
+      this.tabSleepTimer = null;
     }
+    if (this.traySleepTimer) {
+      clearTimeout(this.traySleepTimer);
+      this.traySleepTimer = null;
+    }
+    this.disposeSpareView();
     if (this.emitTabsTimer) {
       clearTimeout(this.emitTabsTimer);
       this.emitTabsTimer = null;
-    }
-    if (this.spareView) {
-      try {
-        if (!this.spareView.view.webContents.isDestroyed()) {
-          this.spareView.view.webContents.close();
-        }
-      } catch { /* spare webContents is destroyed concurrently during teardown */ }
-      this.spareView = null;
     }
 
     const tabs = [...this.tabs.values()];
@@ -1572,6 +1974,7 @@ export class TabManager {
 
     for (const tab of tabs) {
       tab.disposeListeners();
+      if (!tab.view) continue;
       try {
         tab.view.setVisible(false);
       } catch { /* tab may already be destroyed during window teardown */ }
@@ -1594,14 +1997,16 @@ export class TabManager {
   }
 
   private registerManagedTab(tab: ManagedTab): void {
-    this.sessionToTab.set(tab.ses, tab);
-    if (!tab.view.webContents.isDestroyed()) {
+    if (tab.ses) {
+      this.sessionToTab.set(tab.ses, tab);
+    }
+    if (tab.view && !tab.view.webContents.isDestroyed()) {
       this.webContentsIdToTab.set(tab.view.webContents.id, tab);
     }
   }
 
   private unregisterManagedTab(tab: ManagedTab): void {
-    if (this.sessionToTab.get(tab.ses) === tab) {
+    if (tab.ses && this.sessionToTab.get(tab.ses) === tab) {
       this.sessionToTab.delete(tab.ses);
       // Sessions can be shared by several tabs (same partition); fall back to a
       // surviving tab so request hooks keep seeing a live tab.
@@ -1612,16 +2017,18 @@ export class TabManager {
         }
       }
     }
-    try {
-      const id = tab.view.webContents.id;
-      if (this.webContentsIdToTab.get(id) === tab) {
-        this.webContentsIdToTab.delete(id);
-      }
-    } catch { /* webContents already gone; the map entry dies with the manager */ }
+    if (tab.view) {
+      try {
+        const id = tab.view.webContents.id;
+        if (this.webContentsIdToTab.get(id) === tab) {
+          this.webContentsIdToTab.delete(id);
+        }
+      } catch { /* webContents already gone; the map entry dies with the manager */ }
+    }
   }
 
   private applyViewBounds(tab: ManagedTab, bounds: ViewportBounds, force = false): void {
-    if (tab.view.webContents.isDestroyed()) return;
+    if (!tab.view || tab.view.webContents.isDestroyed()) return;
     if (!force && sameBounds(tab.lastAppliedBounds, bounds)) return;
     try {
       tab.view.setBounds(bounds);
@@ -1699,19 +2106,19 @@ export class TabManager {
       isFs && this.htmlFullscreenTabId ? this.tabs.get(this.htmlFullscreenTabId) : undefined;
 
     if (this.browserVisible) {
-      if (htmlFsTab && !htmlFsTab.view.webContents.isDestroyed()) {
+      if (htmlFsTab && htmlFsTab.view && !htmlFsTab.view.webContents.isDestroyed()) {
         desired.set(htmlFsTab.state.id, { tab: htmlFsTab, bounds: this.getFullWindowBounds() });
         this.touchTabLru(htmlFsTab.state.id);
       } else if (split && !isFs) {
-        if (active && active.state.url !== HOME_URL && hasPositiveSize(this.splitLeftBounds)) {
+        if (active && active.view && active.state.url !== HOME_URL && hasPositiveSize(this.splitLeftBounds)) {
           desired.set(active.state.id, { tab: active, bounds: this.splitLeftBounds });
           this.touchTabLru(active.state.id);
         }
-        if (split.state.url !== HOME_URL && hasPositiveSize(this.splitRightBounds)) {
+        if (split.view && split.state.url !== HOME_URL && hasPositiveSize(this.splitRightBounds)) {
           desired.set(split.state.id, { tab: split, bounds: this.splitRightBounds });
           this.touchTabLru(split.state.id);
         }
-      } else if (active && active.state.url !== HOME_URL) {
+      } else if (active && active.view && active.state.url !== HOME_URL) {
         const targetBounds = isFs ? this.getFullWindowBounds() : this.viewportBounds;
         if (hasPositiveSize(targetBounds)) {
           desired.set(active.state.id, { tab: active, bounds: targetBounds });
@@ -1720,18 +2127,19 @@ export class TabManager {
       }
     }
 
-    // Keep up to MAX_ATTACHED_WEB_TABS recently used web views attached (hidden via
-    // setVisible(false)) while browser is visible so switching back takes 0ms without
-    // recreating GPU compositor surfaces. When browser is hidden, detach all so overlays
-    // and settings/AI/routing pages are never occluded.
+    // Keep only a small number of recently used web views attached (1 in lite,
+    // 2 in balanced) while browser is visible so background tabs do not hold
+    // extra GPU compositor surfaces. When browser is hidden, detach all.
+    const maxAttached = this.maxAttachedWebTabs();
     const keepAttached = new Set<string>(desired.keys());
     if (this.browserVisible) {
       for (const lruId of this.tabLruOrder) {
-        if (keepAttached.size >= MAX_ATTACHED_WEB_TABS) break;
+        if (keepAttached.size >= maxAttached) break;
         if (keepAttached.has(lruId)) continue;
         const candidate = this.tabs.get(lruId);
         if (
           candidate &&
+          candidate.view &&
           candidate.state.url !== HOME_URL &&
           this.attachedTabIds.has(lruId) &&
           !candidate.view.webContents.isDestroyed()
@@ -1744,7 +2152,7 @@ export class TabManager {
     for (const oldId of [...this.attachedTabIds]) {
       if (!desired.has(oldId)) {
         const oldTab = this.tabs.get(oldId);
-        if (keepAttached.has(oldId) && oldTab) {
+        if (keepAttached.has(oldId) && oldTab?.view) {
           try {
             oldTab.view.setVisible(false);
           } catch { /* old tab may already be destroyed during reconciliation */ }
@@ -1756,6 +2164,7 @@ export class TabManager {
     }
 
     for (const [id, { tab, bounds }] of desired.entries()) {
+      if (!tab.view) continue;
       if (!this.attachedTabIds.has(id)) {
         try {
           this.win.contentView.addChildView(tab.view);
@@ -1775,7 +2184,7 @@ export class TabManager {
   }
 
   private hideAndDetach(tab: ManagedTab | undefined): void {
-    if (!tab) return;
+    if (!tab || !tab.view) return;
     try {
       tab.view.setVisible(false);
     } catch { /* tab may already be destroyed while detaching */ }
@@ -1790,6 +2199,7 @@ export class TabManager {
   }
 
   private historyOf(tab: ManagedTab): NavigationHistory | null {
+    if (!tab.view) return null;
     const wc = tab.view.webContents;
     if (wc.isDestroyed()) return null;
     return wc.navigationHistory ?? null;
@@ -1805,6 +2215,7 @@ export class TabManager {
   }
 
   private async loadInTab(tab: ManagedTab, url: string): Promise<void> {
+    if (!tab.view) return;
     const wc = tab.view.webContents;
     if (wc.isDestroyed()) return;
     if (tab.pendingProxyPromise) {
@@ -1828,7 +2239,7 @@ export class TabManager {
   }
 
   private isLive(tab: ManagedTab): boolean {
-    return this.tabs.get(tab.state.id) === tab && !tab.view.webContents.isDestroyed();
+    return this.tabs.get(tab.state.id) === tab && Boolean(tab.view && !tab.view.webContents.isDestroyed());
   }
 
   private emitTabs(): void {
@@ -1909,7 +2320,7 @@ export class TabManager {
   getInjectionScriptForWebContents(webContentsId: number): string | null {
     const tab = this.webContentsIdToTab.get(webContentsId);
     if (!tab) return null;
-    if (tab.view.webContents.isDestroyed() || tab.view.webContents.id !== webContentsId) {
+    if (!tab.view || tab.view.webContents.isDestroyed() || tab.view.webContents.id !== webContentsId) {
       this.webContentsIdToTab.delete(webContentsId);
       return null;
     }
@@ -1997,7 +2408,7 @@ export class TabManager {
     if (!origin) return;
     const zoom = this.callbacks.getBrowserSettings?.().siteZoom?.[origin];
     if (typeof zoom !== 'number' || !Number.isFinite(zoom)) return;
-    if (tab.view.webContents.isDestroyed()) return;
+    if (!tab.view || tab.view.webContents.isDestroyed()) return;
     const clamped = Math.min(2, Math.max(0.5, Math.round(zoom * 100) / 100));
     try {
       tab.view.webContents.setZoomFactor(clamped);
@@ -2172,6 +2583,7 @@ export class TabManager {
     tab: ManagedTab,
     options?: { blockOnPortGeo?: boolean },
   ): Promise<void> {
+    if (!tab.view) return;
     const wc = tab.view.webContents;
     if (wc.isDestroyed() || wc.isDevToolsOpened()) return;
 
@@ -2593,6 +3005,7 @@ export class TabManager {
   }
 
   private wireTabEvents(tab: ManagedTab): () => void {
+    if (!tab.view) return () => {};
     const wc = tab.view.webContents;
     if (wc.isDestroyed()) return () => {};
 

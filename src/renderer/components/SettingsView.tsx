@@ -3,6 +3,7 @@ import type {
   AppStateSnapshot,
   AppUpdateStatus,
   LogEntry,
+  PerformanceMode,
   SearchEngineId,
   StealthOsProfile,
   UiLanguage,
@@ -51,8 +52,9 @@ export default function SettingsView({
   const ui = useUi();
   const { t, lang, setLang } = useI18n();
   const [restarting, setRestarting] = useState(false);
+  const [sleepingTabs, setSleepingTabs] = useState(false);
   const [autoLaunchError, setAutoLaunchError] = useState<string | null>(null);
-  const { coreStatus, nodes, subscriptions, browserSettings } = snapshot;
+  const { coreStatus, nodes, subscriptions, browserSettings, performanceInfo } = snapshot;
   const [customUrlDraft, setCustomUrlDraft] = useState(browserSettings?.customSearchUrl ?? '');
 
   useEffect(() => {
@@ -512,6 +514,185 @@ export default function SettingsView({
                 </option>
                 <option value="real">{t('真实网络（可能暴露本机 IP）', 'Real network (may expose the local IP)')}</option>
               </select>
+            </div>
+          </section>
+
+          <section className="card">
+            <div className="card-head">
+              <div>
+                <h2>{t('性能与低资源模式（老电脑优化）', 'Performance & Low-Resource Mode')}</h2>
+                <p className="card-sub">
+                  {t(
+                    '后台最小化到托盘时自动暂停界面轮询、释放 GPU 图层并休眠闲置标签页；同时限制 sing-box 内核内存上限，做到后台几乎零占用。',
+                    'Pauses UI polling, releases GPU layers, sleeps idle tabs in tray, and caps sing-box core memory so background overhead stays near zero.',
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                disabled={sleepingTabs}
+                onClick={async () => {
+                  setSleepingTabs(true);
+                  try {
+                    const res = await api.sleepInactiveTabs?.();
+                    const count = res?.slept ?? 0;
+                    ui.notify(
+                      count > 0
+                        ? t(`已休眠 ${count} 个后台闲置标签页并释放内存`, `Put ${count} idle background tabs to sleep`)
+                        : t('当前没有可休眠的后台标签页', 'No idle background tabs to sleep right now'),
+                      count > 0 ? 'success' : 'info',
+                    );
+                  } catch (err) {
+                    ui.notify(errorMessage(err), 'error');
+                  } finally {
+                    setSleepingTabs(false);
+                  }
+                }}
+              >
+                <ZapIcon size={13} />
+                {t('立即释放闲置标签页内存', 'Sleep Idle Tabs Now')}
+              </button>
+            </div>
+
+            {performanceInfo ? (
+              <div className="inline-alert" style={{ marginBottom: 12 }}>
+                {t(
+                  `当前运行模式：${performanceInfo.effectiveMode === 'lite' ? '极速轻量模式' : '标准均衡模式'}${performanceInfo.autoDetectedLite ? '（检测到低配主机自动推荐）' : ''} · 本机 ${performanceInfo.totalMemoryGb} GB 内存 / ${performanceInfo.cpuCount} 核 · GPU 硬件加速：${performanceInfo.hardwareAccelerationActive ? '已开启' : '已关闭（省内存）'}`,
+                  `Active profile: ${performanceInfo.effectiveMode === 'lite' ? 'Lite Mode' : 'Balanced Mode'}${performanceInfo.autoDetectedLite ? ' (auto-detected low-spec host)' : ''} · ${performanceInfo.totalMemoryGb} GB RAM / ${performanceInfo.cpuCount} cores · GPU acceleration: ${performanceInfo.hardwareAccelerationActive ? 'On' : 'Off (low RAM)'}`,
+                )}
+              </div>
+            ) : null}
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+              <div>
+                <label className="drawer-toggle" style={{ display: 'block', marginBottom: 6 }}>
+                  <span>{t('性能模式', 'Performance profile')}</span>
+                </label>
+                <select
+                  className="input"
+                  value={browserSettings?.performanceMode ?? 'auto'}
+                  onChange={(e) => {
+                    const value = (
+                      e.target.value === 'lite' || e.target.value === 'balanced' ? e.target.value : 'auto'
+                    ) as PerformanceMode;
+                    void api
+                      .updateBrowserSettings({ performanceMode: value })
+                      .then(onRefresh)
+                      .then(() =>
+                        ui.notify(
+                          value === 'lite'
+                            ? t('已切换到极速轻量模式（关闭动画与毛玻璃；硬件加速与内核内存上限将在下次重启生效）', 'Switched to Lite Mode (restart to apply GPU & memory caps)')
+                            : t('已更新性能模式', 'Performance mode updated'),
+                          'success',
+                        ),
+                      );
+                  }}
+                >
+                  <option value="auto">
+                    {t('自动（推荐：≤8GB 内存或 ≤4 核自动开启轻量）', 'Auto (Lite on ≤8 GB RAM or ≤4 cores)')}
+                  </option>
+                  <option value="balanced">
+                    {t('标准均衡模式', 'Balanced mode')}
+                  </option>
+                  <option value="lite">
+                    {t('极速轻量模式（老电脑 / 低内存强烈推荐）', 'Lite mode (recommended for older PCs)')}
+                  </option>
+                </select>
+              </div>
+
+              <div>
+                <label className="drawer-toggle" style={{ display: 'block', marginBottom: 6 }}>
+                  <span>{t('后台标签页自动休眠', 'Auto-sleep idle background tabs')}</span>
+                </label>
+                <select
+                  className="input"
+                  value={typeof browserSettings?.tabSleepMinutes === 'number' ? String(browserSettings.tabSleepMinutes) : 'auto'}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    const patch =
+                      raw === 'auto'
+                        ? { tabSleepMinutes: undefined }
+                        : { tabSleepMinutes: Number(raw) };
+                    void api.updateBrowserSettings(patch).then(onRefresh);
+                  }}
+                >
+                  <option value="auto">{t('自动（轻量 3 分钟 / 标准 15 分钟）', 'Auto (3m lite / 15m balanced)')}</option>
+                  <option value="3">{t('闲置 3 分钟后休眠', 'Sleep after 3 minutes')}</option>
+                  <option value="5">{t('闲置 5 分钟后休眠', 'Sleep after 5 minutes')}</option>
+                  <option value="15">{t('闲置 15 分钟后休眠', 'Sleep after 15 minutes')}</option>
+                  <option value="30">{t('闲置 30 分钟后休眠', 'Sleep after 30 minutes')}</option>
+                  <option value="0">{t('关闭自动休眠', 'Disabled')}</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="drawer-toggle" style={{ display: 'block', marginBottom: 6 }}>
+                  <span>{t('GPU 硬件加速（重启生效）', 'GPU hardware acceleration (restart)')}</span>
+                </label>
+                <select
+                  className="input"
+                  value={
+                    typeof browserSettings?.hardwareAcceleration === 'boolean'
+                      ? browserSettings.hardwareAcceleration
+                        ? 'on'
+                        : 'off'
+                      : 'auto'
+                  }
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    const patch =
+                      raw === 'auto'
+                        ? { hardwareAcceleration: undefined }
+                        : { hardwareAcceleration: raw === 'on' };
+                    void api
+                      .updateBrowserSettings(patch)
+                      .then(onRefresh)
+                      .then(() =>
+                        ui.notify(
+                          t('硬件加速设置已保存，重启 PrismX 后生效', 'Hardware acceleration updated — restart PrismX to apply'),
+                          'info',
+                        ),
+                      );
+                  }}
+                >
+                  <option value="auto">{t('自动（轻量模式自动关闭，标准模式开启）', 'Auto (off in Lite, on in Balanced)')}</option>
+                  <option value="off">{t('始终关闭（大幅降低 GPU 内存占用，老显卡推荐）', 'Always off (lowest GPU RAM, best for old GPUs)')}</option>
+                  <option value="on">{t('始终开启', 'Always on')}</option>
+                </select>
+              </div>
+            </div>
+
+            <div style={{ marginTop: 12 }}>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  checked={browserSettings?.releaseWindowInTray !== false}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    void api
+                      .updateBrowserSettings({ releaseWindowInTray: enabled })
+                      .then(onRefresh)
+                      .then(() =>
+                        ui.notify(
+                          enabled
+                            ? t(
+                                '已开启托盘深度省内存：隐藏到托盘约 1 分钟后自动释放主界面与 GPU 内存（播放音频/下载/AI 任务时自动保护）',
+                                'Tray deep memory release enabled (releases UI + GPU RAM after grace period)',
+                              )
+                            : t('已关闭托盘释放窗口：隐藏到托盘时保持主界面常驻以实现 0ms 秒开', 'Tray window release disabled (keeps UI resident for instant reopen)'),
+                          'info',
+                        ),
+                      );
+                  }}
+                />
+                <span>
+                  {t(
+                    '关闭到托盘后自动释放界面与 GPU 内存（延迟 30~60 秒执行；播放音频、下载或 AI 任务时自动保护；点击托盘随时恢复原标签页）',
+                    'Release UI & GPU memory after hiding to tray (30–60s grace period; protects audio, downloads & AI; restores tabs on click)',
+                  )}
+                </span>
+              </label>
             </div>
           </section>
 

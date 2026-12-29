@@ -11,6 +11,7 @@ export interface SerializedAppRule {
   enabled: boolean;
   targetNodeId: string;
   targetNodeName?: string;
+  bypassCn?: boolean;
 }
 
 interface SerializedAppRulesFile {
@@ -36,6 +37,7 @@ function serializeRule(rule: AppRouteRule, nodes: ProxyNode[]): SerializedAppRul
     matchValue: rule.matchValue,
     enabled: rule.enabled,
     targetNodeId: rule.targetNodeId,
+    ...(rule.bypassCn ? { bypassCn: true } : {}),
   };
 
   const target = rule.targetNodeId;
@@ -68,6 +70,7 @@ interface ParsedImportItem {
   matchValue: string;
   enabled: boolean;
   targetNodeId: string;
+  bypassCn?: boolean;
 }
 
 function resolveImportedTarget(
@@ -178,6 +181,7 @@ export function parseAndMergeAppRules(
     const label =
       typeof item.label === 'string' && item.label.trim() ? item.label.trim() : matchValue;
     const enabled = typeof item.enabled === 'boolean' ? item.enabled : true;
+    const bypassCn = typeof item.bypassCn === 'boolean' ? item.bypassCn : undefined;
 
     parsedItems.push({
       key: `${matchType}:${matchValue.toLowerCase()}`,
@@ -186,6 +190,7 @@ export function parseAndMergeAppRules(
       matchValue,
       enabled,
       targetNodeId,
+      ...(bypassCn ? { bypassCn: true } : {}),
     });
   });
 
@@ -205,6 +210,7 @@ export function parseAndMergeAppRules(
         matchType: item.matchType,
         matchValue: item.matchValue,
         targetNodeId: item.targetNodeId,
+        ...(item.bypassCn ? { bypassCn: true } : {}),
       });
     }
     return { rules, added: rules.length, updated: 0, skipped, warnings };
@@ -230,6 +236,7 @@ export function parseAndMergeAppRules(
         matchType: item.matchType,
         matchValue: item.matchValue,
         targetNodeId: item.targetNodeId,
+        ...(item.bypassCn ? { bypassCn: true } : {}),
       };
       rules.push(rule);
       indexByKey.set(item.key, rules.length - 1);
@@ -241,12 +248,13 @@ export function parseAndMergeAppRules(
     const changed =
       existing.targetNodeId !== item.targetNodeId ||
       existing.enabled !== item.enabled ||
-      existing.label !== item.label;
+      existing.label !== item.label ||
+      Boolean(existing.bypassCn) !== Boolean(item.bypassCn);
 
     if (changed) {
       // Preserve the existing rule id so UI selections / history references
       // keep pointing at the same rule.
-      rules[existingIndex] = {
+      const nextRule: AppRouteRule = {
         ...existing,
         label: item.label,
         matchType: item.matchType,
@@ -254,6 +262,12 @@ export function parseAndMergeAppRules(
         enabled: item.enabled,
         targetNodeId: item.targetNodeId,
       };
+      if (item.bypassCn) {
+        nextRule.bypassCn = true;
+      } else {
+        delete nextRule.bypassCn;
+      }
+      rules[existingIndex] = nextRule;
       updated += 1;
     } else {
       skipped += 1;

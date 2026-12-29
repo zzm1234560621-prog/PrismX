@@ -10,6 +10,9 @@ import {
   computeBrowserAutoGroupsSignature,
   resolveTunTargetOutboundTag,
   resolveTunTargetSignaturePart,
+  selectUrltestGroupMembers,
+  URLTEST_GROUP_MAX_NODES,
+  validateOutboundNodeForSingbox,
 } from './configBuilder';
 import type { AppRouteRule, ProxyNode } from '../../shared/types';
 
@@ -47,8 +50,8 @@ export interface HealthCheckResult {
 
 const FAILOVER_LATENCY_THRESHOLD_MS = 1500;
 const PROBE_CONCURRENCY = 4;
-/** Minimum interval between non-failover background `auto-XX` member-swap TUN reloads. */
-const DEFAULT_TUN_MEMBER_SWAP_COOLDOWN_MS = 90_000;
+/** Minimum interval between non-critical background `auto-XX` member-refresh TUN reloads. */
+const DEFAULT_TUN_MEMBER_SWAP_COOLDOWN_MS = 10 * 60_000;
 
 /**
  * Persist the promoted winner in the shared country-group state so later
@@ -202,6 +205,24 @@ function selectBackupCandidates(
   return picked;
 }
 
+function computeTunAutoMembersMap(
+  nodeList: ProxyNode[],
+  codes: string[],
+): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  const safe = nodeList.filter((node) => validateOutboundNodeForSingbox(node) === null);
+  for (const code of codes) {
+    const healthy = safe.filter(
+      (node) => !node.testError && detectNodeCountry(node).code === code,
+    );
+    const members = selectUrltestGroupMembers(healthy, URLTEST_GROUP_MAX_NODES);
+    if (members.length >= 2) {
+      map.set(code, members.map((m) => m.id));
+    }
+  }
+  return map;
+}
+
 /**
  * Background monitor that re-probes active country-fastest winners & pinned nodes,
  * automatically fails over to healthy backups if a cached winner goes dead/slow,
@@ -216,9 +237,31 @@ export class CountryHealthMonitor {
   private startupRetryTimer?: NodeJS.Timeout;
   private startupRetryCount = 0;
   private lastBackgroundTunReloadAt = 0;
+  /**
+   * Snapshot of the `auto-XX` member IDs currently loaded in the running TUN
+   * kernel process, so scheduled patrols can detect when an `auto-XX` group is
+   * genuinely starved (`< 2` healthy running members left) without restarting
+   * TUN every time a single node fails inside a healthy multi-node pool.
+   */
+  private readonly lastSyncedTunAutoMembers = new Map<string, string[]>();
 
   constructor(options: CountryHealthMonitorOptions) {
     this.options = options;
+  }
+
+  /**
+   * Synchronizes the monitor's snapshot of currently loaded `auto-XX` TUN group
+   * members whenever TUN starts or reloads outside a scheduled patrol (e.g. user
+   * rule edits, manual start/reload), so later patrols never treat an already-
+   * synced pool as drifted.
+   */
+  syncTunState(nodes: ProxyNode[], appRules: AppRouteRule[], defaultOutbound: string): void {
+    const tunCountries = collectActiveTargets([], appRules, defaultOutbound).countryCodes;
+    const membersMap = computeTunAutoMembersMap(nodes, tunCountries);
+    this.lastSyncedTunAutoMembers.clear();
+    for (const [code, members] of membersMap) {
+      this.lastSyncedTunAutoMembers.set(code, members);
+    }
   }
 
   start(intervalMinutes: number): void {
@@ -252,6 +295,7 @@ export class CountryHealthMonitor {
     }
     this.pendingSpecificCountries.clear();
     this.startupRetryCount = 0;
+    this.lastSyncedTunAutoMembers.clear();
   }
 
   async checkNow(
@@ -326,6 +370,20 @@ export class CountryHealthMonitor {
       targets.defaultOutbound,
     );
     const beforeBrowserAutoSig = computeBrowserAutoGroupsSignature(initialNodes);
+    const beforeTunCountries = collectActiveTargets(
+      [],
+      targets.appRules,
+      targets.defaultOutbound,
+    ).countryCodes;
+    const beforeTunAutoMembers = computeTunAutoMembersMap(initialNodes, beforeTunCountries);
+    if (reason === 'tun-start' || reason === 'startup') {
+      this.lastSyncedTunAutoMembers.clear();
+    }
+    for (const [code, members] of beforeTunAutoMembers) {
+      if (!this.lastSyncedTunAutoMembers.has(code)) {
+        this.lastSyncedTunAutoMembers.set(code, members);
+      }
+    }
 
     const updatedById = new Map<string, ProxyNode>();
     const beforeWinnerByCountry = new Map<string, string | undefined>();
@@ -483,24 +541,111 @@ export class CountryHealthMonitor {
     const afterBrowserAutoSig = computeBrowserAutoGroupsSignature(mergedNodes);
     const browserAutoChanged = afterBrowserAutoSig !== beforeBrowserAutoSig;
 
+    const afterTunCountries = collectActiveTargets(
+      [],
+      latestTargets.appRules,
+      latestTargets.defaultOutbound,
+    ).countryCodes;
+    const afterTunAutoMembers = computeTunAutoMembersMap(mergedNodes, afterTunCountries);
+    const mergedById = new Map(mergedNodes.map((n) => [n.id, n]));
+    const isHealthyForTun = (id: string): boolean => {
+      const node = mergedById.get(id);
+      return Boolean(
+        node &&
+          !node.testError &&
+          (typeof node.latencyMs !== 'number' || node.latencyMs <= FAILOVER_LATENCY_THRESHOLD_MS),
+      );
+    };
+    let tunAutoGroupStarved = false;
+    for (const code of afterTunCountries) {
+      const runningMembers =
+        this.lastSyncedTunAutoMembers.get(code) ?? beforeTunAutoMembers.get(code);
+      if (!runningMembers || runningMembers.length < 2) continue;
+      const stillHealthy = runningMembers.filter(isHealthyForTun).length;
+      if (stillHealthy < 2) {
+        const nextMembers = afterTunAutoMembers.get(code) ?? [];
+        const nextHealthy = nextMembers.filter(isHealthyForTun).length;
+        if (nextHealthy > stillHealthy) {
+          tunAutoGroupStarved = true;
+          break;
+        }
+      }
+    }
+
+    const allProbesFailedWhilePreviouslyHealthy = succeeded === 0 && previouslyHealthy;
     const rawTunChanged = afterTunSig !== beforeTunSig;
-    const criticalTagChanged = afterTunTagSig !== beforeTunTagSig;
+    const rawTagChanged = afterTunTagSig !== beforeTunTagSig;
+
+    // A small country group (e.g. 2-node `auto-MY`) collapsing from `auto-MY`
+    // to `out-<id>` where `<id>` is ALREADY a healthy member of the running
+    // `auto-MY` urltest group does NOT require tearing down the TUN adapter:
+    // sing-box's 1m kernel urltest already routes through `<id>` with zero
+    // socket drops. Only treat a tag change as critical when the new single
+    // target is NOT already inside the running group (or a pinned target moved).
+    let criticalTagChanged = false;
+    if (rawTagChanged) {
+      const targetIds = new Set<string>([latestTargets.defaultOutbound]);
+      for (const rule of latestTargets.appRules) {
+        if (rule && rule.enabled && rule.targetNodeId) {
+          targetIds.add(rule.targetNodeId);
+        }
+      }
+      for (const targetId of targetIds) {
+        const prevTag = resolveTunTargetOutboundTag(initialNodes, targetId);
+        const nextTag = resolveTunTargetOutboundTag(mergedNodes, targetId);
+        if (prevTag === nextTag) continue;
+
+        if (prevTag.startsWith('auto-') && nextTag.startsWith('out-')) {
+          const code = prevTag.slice('auto-'.length);
+          const nextNodeId = nextTag.slice('out-'.length);
+          const runningMembers =
+            this.lastSyncedTunAutoMembers.get(code) ?? beforeTunAutoMembers.get(code) ?? [];
+          if (runningMembers.includes(nextNodeId) && isHealthyForTun(nextNodeId)) {
+            // The surviving node is already inside the running kernel urltest group.
+            continue;
+          }
+        }
+        if (prevTag.startsWith('out-') && nextTag.startsWith('auto-') && reason === 'scheduled') {
+          const prevNodeId = prevTag.slice('out-'.length);
+          if (isHealthyForTun(prevNodeId)) {
+            // Incumbent single node is still healthy; do not drop active sockets
+            // mid-session just because a second node came back online.
+            continue;
+          }
+        }
+        criticalTagChanged = true;
+        break;
+      }
+    }
+
     let tunTargetChanged = false;
-    if (rawTunChanged) {
+    if (!allProbesFailedWhilePreviouslyHealthy && (rawTunChanged || tunAutoGroupStarved)) {
       const now = Date.now();
       const cooldownMs = this.options.tunMemberSwapCooldownMs ?? DEFAULT_TUN_MEMBER_SWAP_COOLDOWN_MS;
-      // Critical tag transitions (group collapse/recovery, pinned node changes)
-      // or meaningful winner switches (already hysteresis-filtered >=20% & >=50ms)
-      // or explicit startup/tun-start/stale-select triggers reload immediately.
-      // Pure background member-tail swaps respect the cooldown to avoid churn.
+      // Never tear down the live Windows/macOS TUN adapter during a routine
+      // `scheduled` patrol merely because a backup exploration probe reshuffled
+      // a tail member or a single member failed inside an `auto-XX` urltest
+      // group that still has healthy running members — `sing-box`'s kernel
+      // urltest probes every 1m and fails over internally with zero socket
+      // drops, whereas restarting TUN kills every direct & proxied connection
+      // on the PC (including WeChat uploads) and re-opens the Windows startup
+      // process-lookup window.
+      // Only allow a `scheduled` patrol to restart TUN on a genuinely critical
+      // transition or when a running `auto-XX` group is starved (`< 2` healthy
+      // members left) and healthier backup nodes exist outside the group.
+      // Explicit triggers (`startup`, `tun-start`, `stale-select`) and manual
+      // `nodes:testAll` still sync `auto-XX` member sets immediately.
       const allowReload =
         criticalTagChanged ||
-        switchedCountries.length > 0 ||
         reason !== 'scheduled' ||
-        now - this.lastBackgroundTunReloadAt >= cooldownMs;
+        (tunAutoGroupStarved && now - this.lastBackgroundTunReloadAt >= cooldownMs);
       if (allowReload) {
         tunTargetChanged = true;
         this.lastBackgroundTunReloadAt = now;
+        this.lastSyncedTunAutoMembers.clear();
+        for (const [code, members] of afterTunAutoMembers) {
+          this.lastSyncedTunAutoMembers.set(code, members);
+        }
       }
     }
 

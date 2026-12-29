@@ -1,11 +1,12 @@
 import { memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import type { FormEvent } from 'react';
+import type { FormEvent, ReactNode } from 'react';
 
 import {
   extractCountryCode,
   getCountryInfoByCode,
   groupNodesByCountry,
   makeCountryTargetId,
+  rankNodesByQuality,
 } from '../../shared/countryGroups';
 import type { CountryGroup } from '../../shared/countryGroups';
 import type {
@@ -24,7 +25,9 @@ import type {
 } from '../../shared/types';
 import { api, BLOCK_NODE_ID, DIRECT_NODE_ID } from '../lib/api';
 import { copyText } from '../lib/clipboard';
+import { usePageVisible } from '../lib/usePageVisible';
 import {
+  PROTOCOL_LABELS,
   errorMessage,
   formatBytes,
   formatLatency,
@@ -123,17 +126,20 @@ interface LiveTrafficPanelProps {
   browserCoreRunning: boolean;
   nodeById: Map<string, ProxyNode>;
   countryGroupsByCode: Map<string, CountryGroup>;
+  pollIntervalMs?: number;
 }
 
-/** Isolated 1.5s traffic poller: only this memoized subtree re-renders on each tick. */
+/** Isolated visibility-aware traffic poller: pauses completely when hidden in tray. */
 const LiveTrafficPanel = memo(function LiveTrafficPanel({
   tunRunning,
   browserCoreRunning,
   nodeById,
   countryGroupsByCode,
+  pollIntervalMs = 2000,
 }: LiveTrafficPanelProps) {
   const ui = useUi();
   const { t, lang, countryName } = useI18n();
+  const pageVisible = usePageVisible();
   const traffic = useLiveTrafficSnapshot();
   const [paused, setPaused] = useState(false);
   const [sourceFilter, setSourceFilter] = useState<'all' | 'tun' | 'browser'>('all');
@@ -148,13 +154,13 @@ const LiveTrafficPanel = memo(function LiveTrafficPanel({
   }, []);
 
   useEffect(() => {
-    if (paused || (!tunRunning && !browserCoreRunning)) return;
+    if (paused || !pageVisible || (!tunRunning && !browserCoreRunning)) return;
     void refreshNow();
     const timer = window.setInterval(() => {
       void refreshNow();
-    }, 1500);
+    }, pollIntervalMs);
     return () => window.clearInterval(timer);
-  }, [paused, tunRunning, browserCoreRunning, refreshNow]);
+  }, [paused, pageVisible, tunRunning, browserCoreRunning, pollIntervalMs, refreshNow]);
 
   const filteredConnections = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -206,8 +212,8 @@ const LiveTrafficPanel = memo(function LiveTrafficPanel({
           <p className="card-sub">
             {traffic
               ? t(
-                  `每 1.5 秒自动刷新 · 最近更新 ${formatRelative(traffic.updatedAt, lang)}`,
-                  `Auto-refreshes every 1.5s · last update ${formatRelative(traffic.updatedAt, lang)}`,
+                  `每 ${(pollIntervalMs / 1000).toFixed(pollIntervalMs % 1000 === 0 ? 0 : 1)} 秒自动刷新 · 最近更新 ${formatRelative(traffic.updatedAt, lang)}`,
+                  `Auto-refreshes every ${(pollIntervalMs / 1000).toFixed(pollIntervalMs % 1000 === 0 ? 0 : 1)}s · last update ${formatRelative(traffic.updatedAt, lang)}`,
                 )
               : tunRunning || browserCoreRunning
                 ? t('正在读取内核流量数据…', 'Reading core traffic data…')
@@ -478,6 +484,8 @@ const RuleTrafficLine = memo(function RuleTrafficLine({
 export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewProps) {
   const ui = useUi();
   const { t, lang, countryName } = useI18n();
+  const pageVisible = usePageVisible();
+  const isLiteMode = snapshot.performanceInfo?.effectiveMode === 'lite';
   const { nodes, appRules, tunSettings, coreStatus } = snapshot;
   const hostPlatform = api.platform ?? 'win32';
   const osLabel = hostPlatform === 'darwin' ? 'macOS' : hostPlatform === 'linux' ? 'Linux' : 'Windows';
@@ -514,6 +522,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
   const [manualLabel, setManualLabel] = useState('');
   const [manualMatch, setManualMatch] = useState<'process_name' | 'process_path'>('process_name');
   const [manualTarget, setManualTarget] = useState<string>(nodes[0]?.id ?? DIRECT_NODE_ID);
+  const [manualBypassCn, setManualBypassCn] = useState(false);
 
   // One shared searchable outbound picker for both the app list and the rules table.
   const [pickerTarget, setPickerTarget] = useState<
@@ -579,25 +588,25 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     });
   }, [loadScannedApps, refreshSystemProxy, refreshDiagnostics]);
 
-  // Poll system proxy status while TUN is running so conflicts (e.g. third-party VPNs) surface.
-  // 30s is frequent enough for a conflict warning and avoids hammering the OS proxy query.
+  // Poll system proxy status while TUN is running and the window is visible.
+  // Pauses completely while hidden in the tray so we never spawn reg.exe idle.
   useEffect(() => {
-    if (!coreStatus.tunRunning) return;
+    if (!coreStatus.tunRunning || !pageVisible) return;
     const timer = window.setInterval(() => {
       void refreshSystemProxy();
-    }, 30000);
+    }, 60000);
     return () => window.clearInterval(timer);
-  }, [coreStatus.tunRunning, refreshSystemProxy]);
+  }, [coreStatus.tunRunning, pageVisible, refreshSystemProxy]);
 
-  // Environment self-check: poll every 15s while TUN is on, so rival proxies,
-  // virtual adapters, untested nodes and auto-group selection stay current.
+  // Environment self-check: poll every 30s (45s in lite mode) only while TUN is on
+  // AND the window is visible — zero `tasklist.exe` spawns while hidden in tray.
   useEffect(() => {
-    if (!coreStatus.tunRunning) return;
+    if (!coreStatus.tunRunning || !pageVisible) return;
     const timer = window.setInterval(() => {
       void refreshDiagnostics();
-    }, 15000);
+    }, isLiteMode ? 45000 : 30000);
     return () => window.clearInterval(timer);
-  }, [coreStatus.tunRunning, refreshDiagnostics]);
+  }, [coreStatus.tunRunning, pageVisible, isLiteMode, refreshDiagnostics]);
 
   // Refresh immediately when the window regains focus, regardless of TUN state.
   useEffect(() => {
@@ -718,15 +727,15 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
       await api.updateTunSettings({
         stack: 'gvisor',
         stackUserChosen: true,
-        mtu: 9000,
+        mtu: 1500,
         dnsMode: 'fakeip',
       });
       await onRefresh();
       void refreshDiagnostics();
       ui.notify(
         t(
-          '已恢复推荐配置：gVisor + MTU 9000 + FakeIP',
-          'Restored recommended settings: gVisor + MTU 9000 + FakeIP',
+          '已恢复推荐配置：gVisor + MTU 1500 + FakeIP',
+          'Restored recommended settings: gVisor + MTU 1500 + FakeIP',
         ),
         'success',
       );
@@ -1022,13 +1031,19 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
       const countryCode = extractCountryCode(targetId);
       if (countryCode) {
         const group = countryGroupsByCode.get(countryCode);
-        return group
-          ? `${group.flag} ${countryName(group.code, group.name)} · ${t('最快', 'Fastest')}`
-          : `${t('国家', 'Country')} ${countryCode}`;
+        if (!group) return `${t('国家', 'Country')} ${countryCode}`;
+        const msSuffix = group.bestLatencyMs ? ` · ${formatLatency(group.bestLatencyMs, lang)}` : '';
+        return `${group.flag} ${countryName(group.code, group.name)} · ${t('最快', 'Fastest')}${msSuffix}`;
       }
-      return nodeById.get(targetId)?.name ?? t('节点已删除', 'Node missing');
+      const node = nodeById.get(targetId);
+      if (!node) return t('节点已删除', 'Node missing');
+      const msSuffix =
+        !node.testError && typeof node.latencyMs === 'number' && node.latencyMs > 0
+          ? ` · ${formatLatency(node.latencyMs, lang)}`
+          : '';
+      return `${node.name}${msSuffix}`;
     },
-    [countryGroupsByCode, nodeById, t, countryName],
+    [countryGroupsByCode, nodeById, t, countryName, lang],
   );
 
   const handleDisableSystemProxy = async (permanent = false) => {
@@ -1298,15 +1313,18 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     e.preventDefault();
     const val = manualValue.trim();
     if (!val) return;
+    const isProxyTarget = manualTarget !== DIRECT_NODE_ID && manualTarget !== BLOCK_NODE_ID;
     await api.addAppRule({
       enabled: true,
       label: manualLabel.trim() || val,
       matchType: manualMatch,
       matchValue: val,
       targetNodeId: manualTarget,
+      ...(isProxyTarget && manualBypassCn ? { bypassCn: true } : {}),
     });
     setManualValue('');
     setManualLabel('');
+    setManualBypassCn(false);
     setManualOpen(false);
     await onRefresh();
     ui.notify(t(`已添加规则：${val}`, `Rule added: ${val}`), 'success');
@@ -1354,16 +1372,36 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     });
   }, [countryGroups, countryName, pickerQuery]);
 
+  const { liveGroupByCode, liveMemberDelayByNodeId } = useMemo(() => {
+    const groupMap = new Map<string, TunCountryGroupStatus>();
+    const memberDelayMap = new Map<string, number>();
+    if (coreStatus.tunRunning && diagnostics?.countryGroups) {
+      for (const group of diagnostics.countryGroups) {
+        groupMap.set(group.code.toUpperCase(), group);
+        for (const member of group.members) {
+          if (typeof member.delayMs === 'number' && member.delayMs > 0) {
+            const nodeId = member.tag.replace(/^out-/, '');
+            memberDelayMap.set(nodeId, member.delayMs);
+          }
+        }
+      }
+    }
+    return { liveGroupByCode: groupMap, liveMemberDelayByNodeId: memberDelayMap };
+  }, [coreStatus.tunRunning, diagnostics]);
+
+  const sortedNodesForPicker = useMemo(() => rankNodesByQuality(nodes), [nodes]);
+
   const pickerNodeMatches = useMemo(() => {
     const q = pickerQuery.trim().toLowerCase();
-    if (!q) return nodes;
-    return nodes.filter(
+    if (!q) return sortedNodesForPicker;
+    return sortedNodesForPicker.filter(
       (node) =>
         node.name.toLowerCase().includes(q) ||
         node.server.toLowerCase().includes(q) ||
+        node.protocol.toLowerCase().includes(q) ||
         (node.exitIp ?? '').toLowerCase().includes(q),
     );
-  }, [nodes, pickerQuery]);
+  }, [sortedNodesForPicker, pickerQuery]);
 
   const openOutboundPicker = (target: { kind: 'app'; app: InstalledAppInfo } | { kind: 'rule'; rule: AppRouteRule }) => {
     setPickerQuery('');
@@ -1380,30 +1418,78 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
       return;
     }
     try {
-      await handleUpdateRule({ ...target.rule, targetNodeId: nextTarget });
+      const nextRule: AppRouteRule = { ...target.rule, targetNodeId: nextTarget };
+      if (nextTarget === DIRECT_NODE_ID || nextTarget === BLOCK_NODE_ID) {
+        delete nextRule.bypassCn;
+      }
+      await handleUpdateRule(nextRule);
     } catch (err) {
       ui.notify(t(`保存分流规则失败：${errorMessage(err)}`, `Failed to save routing rule: ${errorMessage(err)}`), 'error');
     }
   };
 
-  const renderPickerOption = (value: string, label: string, hint?: string) => {
+  const renderLatencyBadge = (latencyMs?: number | null, testError?: string, isLive = false) => {
+    if (typeof latencyMs === 'number' && Number.isFinite(latencyMs) && latencyMs > 0) {
+      const tone = latencyTone(latencyMs);
+      return (
+        <span
+          className={`latency-pill tone-${tone}`}
+          style={{ flexShrink: 0 }}
+          title={
+            isLive
+              ? t('来自 TUN Clash API 的实时延迟', 'Live latency from TUN Clash API')
+              : t('最近一次测速延迟', 'Last measured latency')
+          }
+        >
+          {formatLatency(latencyMs, lang)}
+        </span>
+      );
+    }
+    if (testError) {
+      return (
+        <span className="latency-pill tone-slow" style={{ flexShrink: 0 }} title={testError}>
+          {t('不可用', 'Unavailable')}
+        </span>
+      );
+    }
+    return (
+      <span className="latency-pill tone-unknown" style={{ flexShrink: 0 }}>
+        {t('未测速', 'Untested')}
+      </span>
+    );
+  };
+
+  const renderPickerOption = (value: string, label: string, hint?: string, badge?: ReactNode) => {
     const active = value === pickerCurrentTarget;
     return (
       <button
         key={value}
         type="button"
         className={`drawer-row${active ? ' is-active' : ''}`}
-        style={{ width: '100%', textAlign: 'left', cursor: 'pointer' }}
+        style={{ width: '100%', textAlign: 'left', cursor: 'pointer', gap: 8 }}
         onClick={() => void handlePickOutbound(value)}
       >
-        <span className="drawer-row-main">
+        <span className="drawer-row-main" style={{ gap: 8 }}>
           <span className="drawer-row-name" title={label}>
             {label}
           </span>
           {hint ? (
-            <span style={{ fontSize: 11, color: 'var(--text-dim)', whiteSpace: 'nowrap' }}>{hint}</span>
+            <span
+              style={{
+                fontSize: 11,
+                color: 'var(--text-dim)',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                maxWidth: 260,
+              }}
+              title={hint}
+            >
+              {hint}
+            </span>
           ) : null}
         </span>
+        {badge ?? null}
         {active ? <CheckIcon size={13} /> : null}
       </button>
     );
@@ -1419,11 +1505,12 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
     setPreviewOpen(true);
   };
 
-  // Win11 防呆: mixed/system stacks and small MTUs cause LAST_ACK stalls on
-  // long-lived connections (e.g. WeChat Moments image CDNs). Warn, never block.
+  // Win11 防呆: mixed/system stacks trigger TCP LAST_ACK stalls, while MTU > 1500
+  // (e.g. 9000) under Windows + gVisor causes severe TCP retransmission / throughput
+  // collapse (measured 2 MB/s vs 42 MB/s on real hardware). Warn, never block.
   const showWinStackWarn =
     hostPlatform === 'win32' &&
-    ((tunSettings.stack ?? 'gvisor') !== 'gvisor' || (tunSettings.mtu ?? 1500) < 4500);
+    ((tunSettings.stack ?? 'gvisor') !== 'gvisor' || (tunSettings.mtu ?? 1500) > 1500);
 
   const normalizedUntestedRatio = diagnostics
     ? Math.min(1, Math.max(0, diagnostics.untestedRatio > 1 ? diagnostics.untestedRatio / 100 : diagnostics.untestedRatio))
@@ -1638,8 +1725,8 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               />
               <span>
                 {t(
-                  '代理软件自动绕过中国大陆常见域名（国内站点/CDN 直连提速）',
-                  'Bypass common Mainland China domains on proxied apps (faster local/CDN access)',
+                  '默认流量绕过中国大陆域名与 IP（国内站点/CDN/微信裸 IP 直连；已单独指定海外出口的应用默认全走该出口，可在规则表按需勾选「国内直连」）',
+                  'Bypass Mainland China domains & IPs for default traffic (explicitly proxied apps route all traffic via their outbound by default; opt into per-rule CN bypass below)',
                 )}
               </span>
             </label>
@@ -1694,9 +1781,9 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   void api.updateTunSettings({ mtu: Number(e.target.value) }).then(onRefresh)
                 }
               >
-                <option value="1500">{t('1500（标准以太网）', '1500 (standard Ethernet)')}</option>
+                <option value="1500">{t('1500（Win11 推荐 · 标准以太网）', '1500 (Win11 recommended · standard Ethernet)')}</option>
                 <option value="1420">{t('1420（PPPoE / 手机热点）', '1420 (PPPoE / hotspot)')}</option>
-                <option value="9000">{t('9000（Win11 推荐 · 配合 gVisor）', '9000 (Win11 recommended · with gVisor)')}</option>
+                <option value="9000">{t('9000（大包 · Win11 配合 gVisor 易降速）', '9000 (jumbo · slower on Win11 + gVisor)')}</option>
               </select>
             </label>
 
@@ -1808,8 +1895,8 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 <AlertIcon size={14} />
                 <span>
                   {t(
-                    'Windows 11 下使用 mixed/system 协议栈或低 MTU（<4500）可能导致微信朋友圈图床/长连接出现 TCP LAST_ACK 卡死或发粘。gVisor + MTU 9000 + FakeIP 是 Win11 推荐配置。',
-                    'On Windows 11, the mixed/system stack or a low MTU (<4500) can leave WeChat Moments image CDNs / long-lived connections stuck in TCP LAST_ACK or feeling sticky. gVisor + MTU 9000 + FakeIP is the recommended Win11 setup.',
+                    'Windows 11 下使用 mixed/system 协议栈可能触发 TCP LAST_ACK 卡死，而 gVisor 搭配大于 1500 的 MTU（如 9000）会因超路径分片重传导致直连视频/下载严重降速（实测 42 MB/s 降至 2 MB/s）。推荐 gVisor + MTU 1500 + FakeIP。',
+                    'On Windows 11, mixed/system stacks can cause TCP LAST_ACK stalls, while MTU > 1500 (e.g. 9000) under gVisor causes severe TCP retransmission and throughput drops (42 MB/s -> 2 MB/s). Recommended: gVisor + MTU 1500 + FakeIP.',
                   )}
                 </span>
               </span>
@@ -1821,8 +1908,8 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
               >
                 {stackFixBusy ? <span className="spinner spinner-xs" /> : <ZapIcon size={13} />}
                 {t(
-                  '一键恢复推荐配置（gVisor + MTU 9000 + FakeIP）',
-                  'Restore Recommended (gVisor + MTU 9000 + FakeIP)',
+                  '一键恢复推荐配置（gVisor + MTU 1500 + FakeIP）',
+                  'Restore Recommended (gVisor + MTU 1500 + FakeIP)',
                 )}
               </button>
             </div>
@@ -2374,7 +2461,8 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   <col style={{ width: 86 }} />
                   <col />
                   <col style={{ width: 195 }} />
-                  <col style={{ width: 245 }} />
+                  <col style={{ width: 84 }} />
+                  <col style={{ width: 230 }} />
                   <col style={{ width: 104 }} />
                 </colgroup>
                 <thead>
@@ -2384,6 +2472,15 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                     <th>{t('匹配方式', 'Match Type')}</th>
                     <th>{t('匹配值', 'Match Value')}</th>
                     <th>{t('目标出口', 'Target Outbound')}</th>
+                    <th
+                      style={{ textAlign: 'center', whiteSpace: 'nowrap' }}
+                      title={t(
+                        '默认不勾选：该软件的全部流量（含中国大陆域名与 IP）均严格走所选出口；勾选后：该软件访问国内域名与 IP 时走直连',
+                        'Unchecked by default: all traffic from this app (including CN domains & IPs) uses the selected outbound. Checked: CN domains & IPs go direct.',
+                      )}
+                    >
+                      {t('国内直连', 'CN Direct')}
+                    </th>
                     <th>{t('延迟 / 出口状态', 'Latency / Exit Status')}</th>
                     <th style={{ textAlign: 'right' }}>{t('操作', 'Actions')}</th>
                   </tr>
@@ -2457,6 +2554,33 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                           </span>
                           <ChevronDownIcon size={12} />
                         </button>
+                      </td>
+                      <td style={{ textAlign: 'center' }}>
+                        {isDirectOrBlock ? (
+                          <span style={{ color: 'var(--text-dim)', fontSize: 12 }}>—</span>
+                        ) : (
+                          <input
+                            type="checkbox"
+                            checked={Boolean(rule.bypassCn)}
+                            title={
+                              rule.bypassCn
+                                ? t(
+                                    '已开启国内直连：此应用的中国大陆域名与 IP 走直连，其余走所选出口',
+                                    'CN Direct enabled: Mainland China domains & IPs go direct; other traffic uses the selected outbound',
+                                  )
+                                : t(
+                                    '默认全走所选出口（含中国大陆域名与 IP）；勾选后国内流量改走直连',
+                                    'All traffic (including Mainland China domains & IPs) uses the selected outbound; check to route CN traffic direct',
+                                  )
+                            }
+                            onChange={(e) => {
+                              const nextRule: AppRouteRule = { ...rule };
+                              if (e.target.checked) nextRule.bypassCn = true;
+                              else delete nextRule.bypassCn;
+                              void handleUpdateRule(nextRule);
+                            }}
+                          />
+                        )}
                       </td>
                       <td>
                         {rule.targetNodeId === DIRECT_NODE_ID ? (
@@ -2542,6 +2666,7 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
           browserCoreRunning={coreStatus.browserCoreRunning}
           nodeById={nodeById}
           countryGroupsByCode={countryGroupsByCode}
+          pollIntervalMs={isLiteMode ? 3000 : 2000}
         />
 
         {previewOpen ? (
@@ -2656,6 +2781,21 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                 ) : null}
               </select>
             </label>
+            {manualTarget !== DIRECT_NODE_ID && manualTarget !== BLOCK_NODE_ID ? (
+              <label className="toggle-switch" style={{ marginTop: 2 }}>
+                <input
+                  type="checkbox"
+                  checked={manualBypassCn}
+                  onChange={(e) => setManualBypassCn(e.target.checked)}
+                />
+                <span>
+                  {t(
+                    '中国大陆域名与 IP 走直连（默认不勾选：该应用全部流量均走所选出口）',
+                    'Bypass Mainland China domains & IPs to Direct (unchecked by default: all traffic uses the selected outbound)',
+                  )}
+                </span>
+              </label>
+            ) : null}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
               <button type="button" className="btn" onClick={() => setManualOpen(false)}>
                 {t('取消', 'Cancel')}
@@ -2679,18 +2819,36 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
           }}
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ position: 'relative' }}>
-              <input
-                autoFocus
-                className="input"
-                style={{ width: '100%', paddingLeft: 30 }}
-                value={pickerQuery}
-                onChange={(e) => setPickerQuery(e.target.value)}
-                placeholder={t('搜索国家、节点名称或服务器…', 'Search countries, node names or servers…')}
-              />
-              <span style={{ position: 'absolute', left: 9, top: 8, color: 'var(--text-dim)' }}>
-                <SearchIcon size={14} />
-              </span>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <div style={{ position: 'relative', flex: 1 }}>
+                <input
+                  autoFocus
+                  className="input"
+                  style={{ width: '100%', paddingLeft: 30 }}
+                  value={pickerQuery}
+                  onChange={(e) => setPickerQuery(e.target.value)}
+                  placeholder={t('搜索国家、节点名称、协议或服务器…', 'Search countries, node names, protocol or servers…')}
+                />
+                <span style={{ position: 'absolute', left: 9, top: 8, color: 'var(--text-dim)' }}>
+                  <SearchIcon size={14} />
+                </span>
+              </div>
+              {nodes.length > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ flexShrink: 0, height: 32 }}
+                  onClick={() => void handleTestAllNodes()}
+                >
+                  {testingAll ? <span className="spinner spinner-xs" /> : <ZapIcon size={13} />}
+                  {testingAll
+                    ? t(
+                        `测速中 ${testProgress?.completed ?? 0}/${testProgress?.total ?? nodes.length}`,
+                        `Testing ${testProgress?.completed ?? 0}/${testProgress?.total ?? nodes.length}`,
+                      )
+                    : t('全部测速', 'Test All')}
+                </button>
+              ) : null}
             </div>
 
             <div className="drawer-list" style={{ maxHeight: 420, overflowY: 'auto', paddingRight: 4 }}>
@@ -2719,26 +2877,58 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   <div style={{ fontSize: 11, color: 'var(--text-dim)', margin: '2px 4px' }}>
                     {t('按国家自动最快', 'Fastest by country')}
                   </div>
-                  {pickerCountryMatches.map((group) =>
-                    renderPickerOption(
+                  {pickerCountryMatches.map((group) => {
+                    const liveGroup = liveGroupByCode.get(group.code.toUpperCase());
+                    const liveDelay =
+                      typeof liveGroup?.activeDelayMs === 'number' && liveGroup.activeDelayMs > 0
+                        ? liveGroup.activeDelayMs
+                        : null;
+                    const displayLatency = liveDelay ?? group.bestLatencyMs;
+                    const allFailed =
+                      !displayLatency &&
+                      group.nodes.length > 0 &&
+                      group.nodes.every((node) => Boolean(node.testError));
+                    const bestName = liveGroup?.activeNodeName ?? group.fastestNode?.name;
+                    const countText = t(`${group.nodes.length} 节点`, `${group.nodes.length} nodes`);
+                    const hintText = bestName
+                      ? `${liveGroup?.activeNodeName ? t('当前：', 'Active: ') : t('最快：', 'Fastest: ')}${bestName} · ${countText}`
+                      : countText;
+                    return renderPickerOption(
                       makeCountryTargetId(group.code),
                       `${group.flag} ${countryName(group.code, group.name)}`,
-                      group.fastestNode
-                        ? t(`最快：${group.fastestNode.name}`, `Fastest: ${group.fastestNode.name}`)
-                        : t('暂无可用节点', 'No nodes yet'),
-                    ),
-                  )}
+                      hintText,
+                      renderLatencyBadge(
+                        displayLatency,
+                        allFailed ? t('该国家全部节点超时/不可用', 'All nodes in this country failed') : undefined,
+                        Boolean(liveDelay),
+                      ),
+                    );
+                  })}
                 </>
               ) : null}
 
               {pickerNodeMatches.length > 0 ? (
                 <>
                   <div style={{ fontSize: 11, color: 'var(--text-dim)', margin: '2px 4px' }}>
-                    {t('全部节点', 'All nodes')}
+                    {t('全部节点（按延迟排序）', 'All nodes (sorted by latency)')}
                   </div>
-                  {pickerNodeMatches.map((node) =>
-                    renderPickerOption(node.id, node.name, formatNodeOption(node, true)),
-                  )}
+                  {pickerNodeMatches.map((node) => {
+                    const liveDelay = liveMemberDelayByNodeId.get(node.id);
+                    const displayLatency =
+                      typeof liveDelay === 'number' && liveDelay > 0 ? liveDelay : node.latencyMs;
+                    const protoLabel = PROTOCOL_LABELS[node.protocol] ?? node.protocol.toUpperCase();
+                    const hintText = `${protoLabel} · ${node.exitLocation ? `${node.exitLocation} · ` : ''}${node.server}`;
+                    return renderPickerOption(
+                      node.id,
+                      node.name,
+                      hintText,
+                      renderLatencyBadge(
+                        displayLatency,
+                        liveDelay ? undefined : node.testError,
+                        Boolean(liveDelay),
+                      ),
+                    );
+                  })}
                 </>
               ) : null}
 

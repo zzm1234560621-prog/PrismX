@@ -30,6 +30,10 @@ let clashApiClient: ClashApiClient | null = null;
 let assetRotationTimer: NodeJS.Timeout | null = null;
 let autoRotationInFlight = false;
 let startupHealthTimer: NodeJS.Timeout | null = null;
+let pendingBrowserCoreStart: Promise<void> | null = null;
+let browserCoreIdleTimer: NodeJS.Timeout | null = null;
+let browserCoreQuickIdleTimer: NodeJS.Timeout | null = null;
+let lastBrowserCoreActivityAt = 0;
 
 export async function lookupNodeExitIpDeduped(mainCtx: MainCtx, nodeId: string): Promise<ProxyNode | null> {
   const existingTask = pendingExitLookups.get(nodeId);
@@ -39,8 +43,8 @@ export async function lookupNodeExitIpDeduped(mainCtx: MainCtx, nodeId: string):
     const nodes = getRuntimeNodes(mainCtx);
     const target = nodes.find((n) => n.id === nodeId);
     if (!target) return null;
-    if (!mainCtx.singbox.getStatus().browserCoreRunning && nodes.length > 0) {
-      await mainCtx.singbox.startBrowserCore(nodes).catch(() => {});
+    if (nodes.length > 0) {
+      await ensureBrowserCoreRunning(mainCtx).catch(() => {});
     }
     const updated = await lookupNodeExitIp(target, 3500);
     if (updated.exitIp) {
@@ -353,7 +357,11 @@ function isLikelySubscriptionUrl(line: string): boolean {
 
 async function syncBrowserCoreAndTabs(mainCtx: MainCtx): Promise<void> {
   const nodes = getRuntimeNodes(mainCtx);
-  await startBrowserCoreSafely(mainCtx);
+  const needsBrowserCore =
+    mainCtx.singbox.getStatus().browserCoreRunning || hasAnyAwakeProxyTab(mainCtx);
+  if (needsBrowserCore) {
+    await startBrowserCoreSafely(mainCtx);
+  }
   for (const ctx of mainCtx.windows.values()) {
     await ctx.tabManager.refreshProxiesForNodes();
   }
@@ -689,8 +697,116 @@ export function stopAssetAutoRotation(): void {
   }
 }
 
+function hasAnyAwakeProxyTab(mainCtx: MainCtx): boolean {
+  for (const ctx of mainCtx.windows.values()) {
+    if (!ctx.win.isDestroyed() && ctx.tabManager.hasAwakeProxyTabs()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function stopBrowserCoreIdleMonitor(): void {
+  if (browserCoreIdleTimer) {
+    clearInterval(browserCoreIdleTimer);
+    browserCoreIdleTimer = null;
+  }
+  if (browserCoreQuickIdleTimer) {
+    clearTimeout(browserCoreQuickIdleTimer);
+    browserCoreQuickIdleTimer = null;
+  }
+}
+
+async function evaluateBrowserCoreIdleStop(mainCtx: MainCtx): Promise<void> {
+  if (mainCtx.isShuttingDown || mainCtx.isSmokeTest || Boolean(mainCtx.capturePreviewDir)) return;
+  if (!mainCtx.singbox?.getStatus().browserCoreRunning) return;
+
+  const recentAgentCutoff = Date.now() - 120_000;
+  const hasRecentAgent = Boolean(
+    mainCtx.agentServer
+      ?.getConnectedAgents()
+      .some((agent) => agent.lastSeenAt >= recentAgentCutoff),
+  );
+  if (
+    pendingBrowserCoreStart !== null ||
+    activeTestAbort !== null ||
+    pendingExitLookups.size > 0 ||
+    hasRecentAgent ||
+    hasAnyAwakeProxyTab(mainCtx)
+  ) {
+    lastBrowserCoreActivityAt = Date.now();
+    return;
+  }
+
+  // When zero UI windows remain open (tray-only TUN mode), release browser-core
+  // quickly (~30s) so only the main tray process + tun-core remain in memory.
+  const idleLimitMs =
+    mainCtx.windows.size === 0
+      ? 30_000
+      : mainCtx.getPerformanceProfile().browserCoreIdleStopMs;
+  if (Date.now() - lastBrowserCoreActivityAt < idleLimitMs) return;
+
+  try {
+    await mainCtx.singbox.stopBrowserCore();
+    mainCtx.appendAppLog(
+      'info',
+      '浏览器代理内核闲置已自动休眠释放内存（打开代理标签或测速时将按需秒级唤醒）',
+    );
+    mainCtx.broadcastState();
+  } catch {
+    // Non-fatal: next sweep will retry if still idle.
+  }
+}
+
+function ensureBrowserCoreIdleMonitor(mainCtx: MainCtx): void {
+  if (browserCoreIdleTimer || mainCtx.isSmokeTest || Boolean(mainCtx.capturePreviewDir)) return;
+  browserCoreIdleTimer = setInterval(() => {
+    void evaluateBrowserCoreIdleStop(mainCtx);
+  }, 60_000);
+  browserCoreIdleTimer.unref?.();
+}
+
+export function scheduleBrowserCoreIdleCheck(mainCtx: MainCtx, delayMs = 35_000): void {
+  if (mainCtx.isShuttingDown || mainCtx.isSmokeTest || Boolean(mainCtx.capturePreviewDir)) return;
+  if (!mainCtx.singbox?.getStatus().browserCoreRunning) return;
+  if (browserCoreQuickIdleTimer) {
+    clearTimeout(browserCoreQuickIdleTimer);
+  }
+  browserCoreQuickIdleTimer = setTimeout(() => {
+    browserCoreQuickIdleTimer = null;
+    void evaluateBrowserCoreIdleStop(mainCtx);
+  }, Math.max(5_000, delayMs));
+  browserCoreQuickIdleTimer.unref?.();
+}
+
+/**
+ * Lazily starts `browser-core` only when a browser proxy tab, exit-IP lookup,
+ * or node speed test actually needs it; deduplicates concurrent callers.
+ */
+export async function ensureBrowserCoreRunning(mainCtx: MainCtx): Promise<void> {
+  lastBrowserCoreActivityAt = Date.now();
+  ensureBrowserCoreIdleMonitor(mainCtx);
+  if (mainCtx.singbox.getStatus().browserCoreRunning) return;
+  if (getRuntimeNodes(mainCtx).length === 0) return;
+  if (pendingBrowserCoreStart) {
+    await pendingBrowserCoreStart;
+    lastBrowserCoreActivityAt = Date.now();
+    return;
+  }
+  const task = startBrowserCoreSafely(mainCtx).finally(() => {
+    if (pendingBrowserCoreStart === task) {
+      pendingBrowserCoreStart = null;
+    }
+    lastBrowserCoreActivityAt = Date.now();
+  });
+  pendingBrowserCoreStart = task;
+  await task;
+}
+
 /** Starts the browser core with a free-port pre-flight check. */
 export async function startBrowserCoreSafely(mainCtx: MainCtx): Promise<void> {
+  lastBrowserCoreActivityAt = Date.now();
+  ensureBrowserCoreIdleMonitor(mainCtx);
   const prepared = await mainCtx.singbox.ensureBindableNodePorts(getRuntimeNodes(mainCtx));
   if (prepared.changed > 0) {
     const byId = new Map(prepared.nodes.map((node) => [node.id, node]));
@@ -752,9 +868,12 @@ export async function startTunRouting(mainCtx: MainCtx): Promise<ReturnType<Sing
   const adoptCandidatePorts = await collectAdoptableProxyPorts(mainCtx, sysProxyBefore);
   const settings = mainCtx.store.setTunSettings({ enabled: true });
   try {
-    const status = await mainCtx.singbox.startTun(getRuntimeNodes(mainCtx), mainCtx.store.getAppRules(), settings, {
+    const runtimeNodes = getRuntimeNodes(mainCtx);
+    const appRules = mainCtx.store.getAppRules();
+    const status = await mainCtx.singbox.startTun(runtimeNodes, appRules, settings, {
       adoptCandidatePorts,
     });
+    mainCtx.healthMonitor?.syncTunState(runtimeNodes, appRules, settings.defaultOutbound);
     mainCtx.broadcastState();
     if (mainCtx.healthMonitor) {
       void mainCtx.healthMonitor.checkNow('tun-start').catch(() => {});
@@ -1241,9 +1360,7 @@ export function registerRouterIpc(ctx: MainCtx): void {
         isAssetUsable(asset) ? '该资产当前不可用（节点配置无效）' : '该资产已暂停或过期，无法测试',
       );
     }
-    if (!mainCtx.singbox.getStatus().browserCoreRunning) {
-      await mainCtx.singbox.startBrowserCore(nodes);
-    }
+    await ensureBrowserCoreRunning(mainCtx);
     const updated = await testProxyNode(target);
     const next = applyNodeHealthToAsset(asset, updated);
     mainCtx.store.setProxyAssets(
@@ -1267,13 +1384,12 @@ export function registerRouterIpc(ctx: MainCtx): void {
     const nodes = getRuntimeNodes(mainCtx);
     const assetNodes = nodes.filter((node) => isAssetNodeId(node.id));
     if (assetNodes.length === 0) return { tested: 0, failed: 0 };
-    if (!mainCtx.singbox.getStatus().browserCoreRunning) {
-      await mainCtx.singbox.startBrowserCore(nodes);
-    }
+    await ensureBrowserCoreRunning(mainCtx);
+    const assetConcurrency = mainCtx.getPerformanceProfile().assetTestConcurrency;
     mainCtx.broadcastTestProgress({ running: true, completed: 0, total: assetNodes.length });
     let completed = 0;
     const results = await testProxyNodes(assetNodes, {
-      concurrency: 16,
+      concurrency: assetConcurrency,
       timeoutMs: 4500,
       exitIpTimeoutMs: 3000,
       lookupExitIp: true,
@@ -1481,8 +1597,8 @@ export function registerRouterIpc(ctx: MainCtx): void {
     const target = nodes.find((n) => n.id === nodeId);
     if (!target) return null;
 
-    if (!mainCtx.singbox.getStatus().browserCoreRunning && nodes.length > 0) {
-      await mainCtx.singbox.startBrowserCore(nodes);
+    if (nodes.length > 0) {
+      await ensureBrowserCoreRunning(mainCtx);
     }
 
     const tunSettings = mainCtx.store.getTunSettings();
@@ -1516,8 +1632,8 @@ export function registerRouterIpc(ctx: MainCtx): void {
     const target = nodes.find((n) => n.id === nodeId);
     if (!target) return null;
 
-    if (!mainCtx.singbox.getStatus().browserCoreRunning && nodes.length > 0) {
-      await mainCtx.singbox.startBrowserCore(nodes);
+    if (nodes.length > 0) {
+      await ensureBrowserCoreRunning(mainCtx);
     }
 
     const updated = await measureNodeDownloadSpeed(target);
@@ -1551,9 +1667,8 @@ export function registerRouterIpc(ctx: MainCtx): void {
       activeTestAbort = null;
     }
 
-    if (!mainCtx.singbox.getStatus().browserCoreRunning) {
-      await mainCtx.singbox.startBrowserCore(nodes);
-    }
+    await ensureBrowserCoreRunning(mainCtx);
+    const nodeConcurrency = mainCtx.getPerformanceProfile().nodeTestConcurrency;
 
     const tunSettingsBefore = mainCtx.store.getTunSettings();
     const appRulesBefore = mainCtx.store.getAppRules();
@@ -1570,7 +1685,7 @@ export function registerRouterIpc(ctx: MainCtx): void {
 
     try {
       const results = await testProxyNodes(nodes, {
-        concurrency: 24,
+        concurrency: nodeConcurrency,
         timeoutMs: 4000,
         exitIpTimeoutMs: 2800,
         lookupExitIp: true,
@@ -1871,9 +1986,15 @@ export function registerRouterIpc(ctx: MainCtx): void {
     // reload: flipping "restore on launch" used to restart the core for nothing.
     const configChanged = TUN_CONFIG_KEYS.some((key) => before[key] !== next[key]);
     if (configChanged && mainCtx.singbox.getStatus().tunRunning) {
+      const runtimeNodes = getRuntimeNodes(mainCtx);
+      const appRules = mainCtx.store.getAppRules();
+      const latestTun = mainCtx.store.getTunSettings();
       void mainCtx.singbox
-        .reloadTun(getRuntimeNodes(mainCtx), mainCtx.store.getAppRules(), mainCtx.store.getTunSettings())
-        .then(() => mainCtx.broadcastState())
+        .reloadTun(runtimeNodes, appRules, latestTun)
+        .then(() => {
+          mainCtx.healthMonitor?.syncTunState(runtimeNodes, appRules, latestTun.defaultOutbound);
+          mainCtx.broadcastState();
+        })
         .catch((err) => {
           mainCtx.appendAppLog(
             'warn',
@@ -1891,12 +2012,16 @@ export function registerRouterIpc(ctx: MainCtx): void {
 
   ipcMain.handle('tun:reload', async () => {
     const adoptCandidatePorts = await collectAdoptableProxyPorts(mainCtx);
+    const runtimeNodes = getRuntimeNodes(mainCtx);
+    const appRules = mainCtx.store.getAppRules();
+    const tunSettings = mainCtx.store.getTunSettings();
     const status = await mainCtx.singbox.reloadTun(
-      getRuntimeNodes(mainCtx),
-      mainCtx.store.getAppRules(),
-      mainCtx.store.getTunSettings(),
+      runtimeNodes,
+      appRules,
+      tunSettings,
       { adoptCandidatePorts }
     );
+    mainCtx.healthMonitor?.syncTunState(runtimeNodes, appRules, tunSettings.defaultOutbound);
     mainCtx.broadcastState();
     return status;
   });

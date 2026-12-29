@@ -69,6 +69,14 @@ export interface AppRouteRule {
   matchType: 'process_name' | 'process_path';
   matchValue: string;
   targetNodeId: string; // nodeId | 'direct' | 'block'
+  /**
+   * Optional per-rule Mainland China bypass for proxy targets.
+   * Default (`false` / omitted): ALL traffic of this app (including CN domains
+   * and CN IPs) strictly uses `targetNodeId` even when global `bypassCn` is on.
+   * When `true`: CN domains/IPs for this app go `direct`, while overseas
+   * traffic uses `targetNodeId`.
+   */
+  bypassCn?: boolean;
 }
 
 export interface BrowserTabState {
@@ -90,6 +98,8 @@ export interface BrowserTabState {
   muted?: boolean;
   /** Page is currently producing audio. */
   audible?: boolean;
+  /** Tab renderer is discarded/sleeping to save RAM; clicking wakes & reloads seamlessly. */
+  sleeping?: boolean;
   /** Environment (profile) this tab was opened from, when applicable. */
   profileId?: string;
   createdAt: number;
@@ -604,9 +614,10 @@ export interface TunSettings {
   bypassCn?: boolean;
   /**
    * Resolve common Mainland China / WeChat / QQ domains via `local-dns` (real IP,
-   * never FakeIP) before the catch-all FakeIP rule when `defaultOutbound` is
-   * `direct`, even if `bypassCn` is off. Fixes WeChat Moments/chat image CDNs
-   * that refuse `198.18.0.0/15` FakeIPs. Defaults to true.
+   * never FakeIP) before the catch-all FakeIP rule even if `bypassCn` is off or
+   * `defaultOutbound` is a proxy target. Fixes WeChat Moments/Channels/chat image
+   * CDNs whose Windows `svchost.exe` DNS lookups would otherwise receive
+   * `198.18.0.0/15` FakeIPs. Defaults to true.
    */
   localDnsForCn?: boolean;
   /**
@@ -815,6 +826,16 @@ export type UiLanguage = 'zh-CN' | 'en-US';
 
 export type StealthOsProfile = 'auto' | 'host' | 'linux' | 'win' | 'mac';
 
+export type PerformanceMode = 'auto' | 'balanced' | 'lite';
+
+export interface PerformanceRuntimeInfo {
+  effectiveMode: 'balanced' | 'lite';
+  autoDetectedLite: boolean;
+  totalMemoryGb: number;
+  cpuCount: number;
+  hardwareAccelerationActive: boolean;
+}
+
 export interface BrowserSettings {
   searchEngine: SearchEngineId;
   customSearchUrl?: string;
@@ -835,6 +856,14 @@ export interface BrowserSettings {
   siteZoom?: Record<string, number>;
   /** WebRTC policy applied to every tab session. */
   webrtcMode?: 'proxy-only' | 'real';
+  /** Performance / low-resource mode ('auto' auto-enables lite mode on <=8GB RAM or <=4 CPUs). */
+  performanceMode?: PerformanceMode;
+  /** GPU hardware acceleration (applies on next launch; undefined = auto by performanceMode). */
+  hardwareAcceleration?: boolean;
+  /** Minutes before idle background tabs sleep to free RAM (0 = disabled; undefined = auto). */
+  tabSleepMinutes?: number;
+  /** Destroy the main BrowserWindow after a grace period in tray (frees UI + GPU RAM; protects audio/downloads/AI). */
+  releaseWindowInTray?: boolean;
 }
 
 /** How node/subscription credentials are encrypted at rest on this host. */
@@ -869,6 +898,8 @@ export interface AppStateSnapshot {
   session: SessionSnapshot | null;
   /** Runtime-only: which keyring protects stored secrets on this machine. */
   secretStorage?: SecretStorageInfo;
+  /** Runtime-only: detected host specs & active performance mode. */
+  performanceInfo?: PerformanceRuntimeInfo;
 }
 
 export interface ImportResult {
@@ -987,6 +1018,7 @@ export interface ElectronAPI {
   notifyTabDragMove: (dragging: boolean) => Promise<void>;
   reorderTabs: (fromIndex: number, toIndex: number) => Promise<void>;
   showTabContextMenu: (tabId: string) => Promise<void>;
+  sleepInactiveTabs?: () => Promise<{ slept: number }>;
 
   // Chrome / Zip Extensions
   installExtensionZip: (zipPath?: string) => Promise<InstalledExtension | null>;

@@ -19,6 +19,7 @@ import type {
   ProxyNode,
   SessionSnapshot,
 } from '../../shared/types';
+import type { RuntimePerformanceProfile } from '../../shared/performanceProfile';
 import type { StateStore } from '../storage/store';
 import type { WindowViewId } from '../system/backgroundMode';
 
@@ -27,6 +28,9 @@ export interface WindowContext {
   win: BrowserWindow;
   tabManager: TabManager;
   activeView: WindowViewId;
+  /** Set when state/log broadcasts were skipped while this window was hidden/minimized. */
+  stateDirty?: boolean;
+  logsDirty?: boolean;
 }
 
 export interface CreateBrowserWindowOptions {
@@ -74,6 +78,9 @@ export interface MainCtx {
 
   buildSnapshot(): AppStateSnapshot;
   buildDefaultAgentStatus(): AgentServerStatus;
+  getPerformanceProfile(): RuntimePerformanceProfile;
+  syncWindowVisibility(): void;
+  flushWindowOnVisible(ctx: WindowContext): void;
   safeSend(win: BrowserWindow, channel: string, payload: unknown): void;
   sendToAllWindows(channel: string, payload: unknown): void;
   broadcastState(): void;
@@ -83,6 +90,8 @@ export interface MainCtx {
 
   getRuntimeNodes(): ProxyNode[];
   startBrowserCoreSafely(): Promise<void>;
+  ensureBrowserCoreRunning(): Promise<void>;
+  scheduleBrowserCoreIdleCheck(delayMs?: number): void;
   ensureTargetExitIpInBackground(targetId: string | undefined): void;
   ensureTargetFreshInBackground(targetId: string | undefined | null): void;
 

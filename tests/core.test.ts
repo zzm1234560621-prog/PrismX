@@ -38,7 +38,7 @@ import { getNodeSecurityWarnings } from '../src/shared/nodeSecurity.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { lookupExitInfo, measureNodeDownloadSpeed } from '../src/main/core/nodeTester.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { AUTO_URLTEST_SUFFIX, CN_BYPASS_DOMAIN_SUFFIXES, COUNTRY_AUTO_PORT_START, FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, MAC_DEFAULT_DIRECT_DNS, OVERSEAS_PROXY_DNS_DOMAIN_SUFFIXES, TUN_DNS_ADDRESS, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, TUN_ROUTE_EXCLUDE_ADDRESS, URLTEST_GROUP_MAX_NODES, buildBrowserConfig, buildTunConfig, computeBrowserAutoGroupsSignature, computeCountryAutoPorts, extractDedicatedAppDirPrefix, matchRuleToProcess, selectUrltestGroupMembers, stringifySingboxConfig, validateOutboundNodeForSingbox } from '../src/main/core/configBuilder.ts';
+import { AUTO_URLTEST_SUFFIX, CN_BYPASS_DOMAIN_SUFFIXES, CN_GEOIP_RULE_SET_TAG, CN_GEOSITE_RULE_SET_TAG, CN_IPV6_CIDRS, CN_SUPPLEMENTAL_DOMAIN_SUFFIXES, COUNTRY_AUTO_PORT_START, FAKEIP_DNS_TAG, FAKEIP_INET4_RANGE, FAKEIP_INET6_RANGE, LINUX_TUN_INTERFACE_NAME, LOCAL_DNS_TAG, MAC_DEFAULT_DIRECT_DNS, OVERSEAS_PROXY_DNS_DOMAIN_SUFFIXES, TUN_DNS_ADDRESS, TUN_GATEWAY_ADDRESS, TUN_GATEWAY_ADDRESS_V6, TUN_INBOUND_TAG, TUN_INTERFACE_NAME, TUN_MTU, TUN_ROUTE_EXCLUDE_ADDRESS, URLTEST_GROUP_MAX_NODES, buildBrowserConfig, buildTunConfig, computeBrowserAutoGroupsSignature, computeCountryAutoPorts, extractDedicatedAppDirPrefix, matchRuleToProcess, selectUrltestGroupMembers, stringifySingboxConfig, validateOutboundNodeForSingbox } from '../src/main/core/configBuilder.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { allocateLocalPort, decodeBase64Flexible, isValidRealityPublicKey, parseProxyInput } from '../src/main/parsers/proxyParser.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -50,7 +50,7 @@ import { extractDroppedLinkUrl, resolveDroppedTabTarget } from '../src/shared/li
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildChromeBaselineScript, buildFingerprintInjectionScript, buildStandardChromeClientHints, deriveFingerprintProfile, isSameSiteUrl, sanitizeChromeUserAgent } from '../src/shared/fingerprintProfile.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { aggregateTrafficSnapshot, buildCountryGroupStatuses, createInitialTrafficRateState, isFakeipAddress, matchConnectionToRule } from '../src/main/core/clashApiClient.ts';
+import { aggregateTrafficSnapshot, buildCountryGroupStatuses, createInitialTrafficRateState, inspectTunBlindWindowConnections, isFakeipAddress, matchConnectionToRule } from '../src/main/core/clashApiClient.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { SubscriptionAutoRefresher, computeSubscriptionNodeDiff } from '../src/main/core/subscriptionRefresher.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -85,6 +85,10 @@ import { collectProcessEnvProxies, extractLoopbackProxyPorts } from '../src/main
 import { isProbeableGateway, isTunSubnetAddress, isVirtualInterfaceName, parseLinuxDefaultGateways, parseMacDefaultGateway, parseWindowsDefaultGateways, selectProbeGateways } from '../src/main/system/netProbe.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { decideTunRestoreOnLaunch } from '../src/shared/tunRestore.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { buildSingboxMemoryEnv, isLowSpecHost, resolveRuntimePerformanceProfile, shouldDestroyHiddenWindowInTray } from '../src/shared/performanceProfile.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
+import { logStore } from '../src/renderer/lib/logStore.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import type { AppRouteRule, CoreStatus, ProxyNode, ProxyProtocol, TunSettings } from '../src/shared/types.ts';
 
@@ -903,7 +907,8 @@ describe(
       assert.ok(config.dns.rules);
       assert.equal(config.dns.independent_cache, true);
       // DNS rules prioritize local/LAN suffixes first, then assign instant <1ms FakeIP for
-      // proxied app A/AAAA lookups (keeping per-node DoH for non-A/AAAA queries), and direct local-dns.
+      // proxied app A/AAAA lookups (keeping per-node DoH for non-A/AAAA queries), direct
+      // local-dns, domestic CN local-dns (when `localDnsForCn` is enabled), and catch-all FakeIP.
       assert.deepEqual(
         config.dns.rules.map((rule) => rule.server),
         [
@@ -919,6 +924,7 @@ describe(
           LOCAL_DNS_TAG,
           FAKEIP_DNS_TAG,
           `dns-${unused.id}`,
+          LOCAL_DNS_TAG,
           FAKEIP_DNS_TAG,
         ]
       );
@@ -2174,9 +2180,12 @@ describe('CountryHealthMonitor (auto-refresh & failover)', () => {
   });
 
   test('automatically fails over when cached fastest country node dies and avoids reload when healthy winner stays unchanged', async () => {
+    // Case A: TUN was pinned to a single healthy MY node (`out-my-1`, because
+    // `my-2` previously failed). When `my-1` dies and `my-2` recovers, TUN MUST
+    // reload to fail over to `out-my-2`.
     let nodes: ProxyNode[] = [
       makeNode('my-1', 'Malaysia-01', 100),
-      makeNode('my-2', 'Malaysia-02', 250),
+      { ...makeNode('my-2', 'Malaysia-02', 250), latencyMs: null, testError: '先前超时' },
     ];
     const rules: AppRouteRule[] = [
       { id: 'r-my', enabled: true, label: 'Bili', matchType: 'process_name', matchValue: 'bili.exe', targetNodeId: 'country:MY' },
@@ -2213,12 +2222,9 @@ describe('CountryHealthMonitor (auto-refresh & failover)', () => {
     });
 
     const sigBefore = computeResolvedTunSignature(nodes, rules, 'direct');
-    // Two healthy MY nodes -> the rule rides the kernel `auto-MY` group, and
-    // the signature tracks its sorted member IDs so intra-group latency swaps
-    // stay stable while membership additions/removals trigger a sync.
-    assert.equal(sigBefore, 'default=direct|r-my=auto-MY[my-1,my-2]');
+    assert.equal(sigBefore, 'default=direct|r-my=out-my-1');
 
-    // Run 1: my-1 is dead -> monitor fails over to my-2 and signals TUN change
+    // Run 1: my-1 is dead and my-2 recovers -> monitor fails over to my-2 and signals TUN reload
     const res1 = await monitor.checkNow('scheduled');
     assert.equal(res1.probed, 2);
     assert.equal(res1.tunTargetChanged, true);
@@ -2232,6 +2238,52 @@ describe('CountryHealthMonitor (auto-refresh & failover)', () => {
     assert.equal(res2.tunTargetChanged, false);
     assert.deepEqual(res2.switchedCountries, []);
     assert.equal(reloadSignals, 1);
+
+    // Case B: TUN is already running a 2-node kernel urltest group `auto-MY[my-1, my-2]`.
+    // When `my-1` dies while `my-2` stays healthy inside `auto-MY`, sing-box's
+    // kernel urltest already fails over to `my-2` with zero socket drops, so a
+    // scheduled patrol must switch the browser winner without tearing down TUN.
+    let poolNodes: ProxyNode[] = [
+      makeNode('my-1', 'Malaysia-01', 100),
+      makeNode('my-2', 'Malaysia-02', 250),
+    ];
+    let poolTunReloads = 0;
+    const poolMonitor = new CountryHealthMonitor({
+      getNodes: () => poolNodes,
+      mergeNodes: (updatedById) => {
+        poolNodes = poolNodes.map((n) => updatedById.get(n.id) ?? n);
+        return poolNodes;
+      },
+      getActiveTargets: () => ({
+        tabNodeIds: ['country:MY'],
+        appRules: rules,
+        defaultOutbound: 'direct',
+      }),
+      isBrowserCoreRunning: () => true,
+      isManualTestRunning: () => false,
+      probeNode: async (node) => {
+        if (node.id === 'my-1') {
+          return { ...node, latencyMs: null, testError: '请求超时 (4500ms)', lastTestedAt: Date.now() };
+        }
+        return { ...node, latencyMs: 180, testError: undefined, lastTestedAt: Date.now() };
+      },
+      onNodesUpdated: async ({ tunTargetChanged }) => {
+        if (tunTargetChanged) poolTunReloads += 1;
+      },
+    });
+    poolMonitor.syncTunState(poolNodes, rules, 'direct');
+    assert.equal(
+      computeResolvedTunSignature(poolNodes, rules, 'direct'),
+      'default=direct|r-my=auto-MY[my-1,my-2]',
+    );
+    const poolRes = await poolMonitor.checkNow('scheduled');
+    assert.deepEqual(poolRes.switchedCountries, ['MY']);
+    assert.equal(
+      poolRes.tunTargetChanged,
+      false,
+      '2-node auto-MY collapsing to healthy member my-2 already inside running auto-MY must not restart TUN',
+    );
+    assert.equal(poolTunReloads, 0);
   });
 
   test('keeps the TUN signature stable when the fastest node inside a country changes', () => {
@@ -6612,11 +6664,77 @@ describe('StateStore never silently destroys an unreadable state file', () => {
       (dnsRules[cnLocalIdx].domain_suffix as string[]).includes('weixin.com'),
       'WeChat root domain weixin.com must be resolved via local-dns instead of falling into FakeIP',
     );
+    for (const suffix of ['cdntips.com', 'tlivecdn.com', 'smtcdns.com', 'smtcdns.net', 'ovscdns.com', 'tencent-cloud.com', 'tencentcs.com', 'wxcloudrun.com', 'qcloud.la']) {
+      assert.ok(
+        (dnsRules[cnLocalIdx].domain_suffix as string[]).includes(suffix),
+        `CN local-dns suffix list must include ${suffix} for WeChat Channels / Tencent CDN`,
+      );
+    }
     assert.ok(
       catchAllFakeipIdx > cnLocalIdx,
       'domestic CN/WeChat local-dns rule must come before the catch-all fakeip-dns rule',
     );
     assertCheckOk(runSingboxCheck(cfg, 'tun-cn-local-dns-no-fakeip'), 'TUN config with CN local-dns before FakeIP');
+
+    // Also when `defaultOutbound` is a proxy node (not direct), `localDnsForCn` must
+    // still keep domestic/WeChat `svchost.exe` DNS lookups on `local-dns` before FakeIP,
+    // and WeChat 4.x companions (`WeixinExt.exe` / `WeixinUpdate.exe`) must stay direct.
+    const proxyDefaultCfg = buildTunConfig(
+      [vless],
+      rules,
+      { enabled: true, defaultOutbound: vless.id, strictRoute: true, bypassCn: false, ipv4OnlyDns: true },
+      'win32',
+    );
+    const proxyDnsRules = proxyDefaultCfg.dns.rules ?? [];
+    const proxyCnLocalIdx = proxyDnsRules.findIndex(
+      (r) =>
+        r.server === 'local-dns' &&
+        Array.isArray(r.domain_suffix) &&
+        (r.domain_suffix as string[]).includes('qpic.cn') &&
+        (r.domain_suffix as string[]).includes('tlivecdn.com'),
+    );
+    const proxyCatchAllFakeipIdx = proxyDnsRules.findIndex(
+      (r) =>
+        r.server === 'fakeip-dns' &&
+        !r.process_name &&
+        !r.process_path &&
+        !r.process_path_regex,
+    );
+    assert.ok(
+      proxyCnLocalIdx >= 0,
+      'localDnsForCn must still emit CN/WeChat local-dns rule when defaultOutbound is a proxy',
+    );
+    assert.ok(
+      proxyCatchAllFakeipIdx > proxyCnLocalIdx,
+      'CN local-dns rule must precede catch-all fakeip-dns even under proxy defaultOutbound',
+    );
+    const wechatDirectRule = proxyDefaultCfg.route.rules.find(
+      (r) =>
+        r.outbound === 'direct' &&
+        Array.isArray(r.process_name) &&
+        (r.process_name as string[]).includes('Weixin.exe'),
+    );
+    assert.ok(wechatDirectRule, 'Weixin.exe direct route rule must be emitted');
+    assert.ok(
+      (wechatDirectRule.process_name as string[]).includes('WeixinExt.exe'),
+      'Weixin.exe companions must include WeChat 4.x WeixinExt.exe',
+    );
+    assert.ok(
+      (wechatDirectRule.process_name as string[]).includes('WeixinUpdate.exe'),
+      'Weixin.exe companions must include WeChat 4.x WeixinUpdate.exe',
+    );
+    assert.ok(
+      matchRuleToProcess(
+        rules[1],
+        'C:\\Program Files\\Tencent\\Weixin\\4.1.10.27\\WeixinExt.exe',
+        'WeixinExt.exe',
+      ),
+      'matchRuleToProcess must match WeChat 4.x WeixinExt.exe against Weixin.exe rule',
+    );
+    assertCheckOk(
+      runSingboxCheck(proxyDefaultCfg, 'tun-cn-local-dns-proxy-default'),
+      'TUN config with proxy defaultOutbound + localDnsForCn',
+    );
 
     // Users can explicitly turn off `localDnsForCn` to restore pure FakeIP behavior.
     const disabledCfg = buildTunConfig(
@@ -6624,7 +6742,7 @@ describe('StateStore never silently destroys an unreadable state file', () => {
       rules,
       {
         enabled: true,
-        defaultOutbound: 'direct',
+        defaultOutbound: vless.id,
         strictRoute: false,
         bypassCn: false,
         localDnsForCn: false,
@@ -6914,7 +7032,11 @@ describe('TUN split-tunnel separation, DNS, auto-XX diversity & coexistence hard
     );
     assert.ok(workerProxyIdx > mainSniffIdx && suiteDirPostSniffIdx > workerProxyIdx);
 
-    // With bypassCn enabled, explicit direct rules stay post-sniff.
+    // Even with bypassCn enabled, unshadowed explicit direct rules (WeChat) MUST
+    // still take the pre-sniff 0ms fast-path so binary MMTLS / image-upload
+    // sockets never stall on 100ms sniffing, while shadowed direct dirs stay
+    // post-sniff behind their nested proxy rules and raw CN IPv6 is rejected
+    // under ipv4OnlyDns so it fails fast to IPv4 instead of hitting proxy.
     const bypassCfg = buildTunConfig(
       [vless, hy2],
       rules,
@@ -6923,12 +7045,114 @@ describe('TUN split-tunnel separation, DNS, auto-XX diversity & coexistence hard
     );
     const bypassSniffIdx = bypassCfg.route.rules.findIndex((r, idx) => idx > 0 && r.action === 'sniff');
     const wechatHoistedWithBypass = bypassCfg.route.rules.some(
-      (r, idx) => idx < bypassSniffIdx && JSON.stringify(r).includes('Weixin.exe'),
+      (r, idx) =>
+        idx < bypassSniffIdx &&
+        r.outbound === 'direct' &&
+        r.type === 'logical' &&
+        r.mode === 'and' &&
+        JSON.stringify(r.rules).includes('Weixin.exe'),
     );
-    assert.equal(wechatHoistedWithBypass, false, 'bypassCn: true must not hoist explicit direct rules before sniff');
+    assert.equal(
+      wechatHoistedWithBypass,
+      true,
+      'bypassCn: true must still hoist unshadowed explicit direct rules before sniff',
+    );
+    const suiteDirPreSniffWithBypass = bypassCfg.route.rules.some(
+      (r, idx) =>
+        idx < bypassSniffIdx &&
+        r.outbound === 'direct' &&
+        JSON.stringify(r).includes('process_path_regex') &&
+        JSON.stringify(r).toLowerCase().includes('apps\\\\\\\\suite\\\\\\\\'),
+    );
+    assert.equal(
+      suiteDirPreSniffWithBypass,
+      false,
+      'bypassCn: true must still keep shadowed direct directory rules post-sniff',
+    );
+    const cnIpv6RejectWithBypass = bypassCfg.route.rules.some(
+      (r, idx) =>
+        idx > bypassSniffIdx &&
+        r.action === 'reject' &&
+        Array.isArray(r.ip_cidr) &&
+        CN_IPV6_CIDRS.every((cidr) => (r.ip_cidr as string[]).includes(cidr)),
+    );
+    assert.equal(
+      cnIpv6RejectWithBypass,
+      true,
+      'bypassCn + ipv4OnlyDns must reject raw CN IPv6 literals for <1ms IPv4 fallback',
+    );
+
+    // Global-proxy default + bypassCn: false + ipv4OnlyDns: true + explicit WeChat direct:
+    //  - WeChat takes the pre-sniff 0ms fast-path (and pre-sniff IPv6 reject)
+    //  - Unknown-process domestic domains are rescued to direct before route.final
+    //  - Raw CN IPv6 literals (e.g. WeChat upload 2408:8756::/32) are rejected before route.final
+    const globalProxyNoBypassCfg = buildTunConfig(
+      [vless, hy2],
+      rules,
+      { enabled: true, defaultOutbound: vless.id, strictRoute: false, bypassCn: false, ipv4OnlyDns: true },
+      'win32',
+    );
+    const globalSniffIdx = globalProxyNoBypassCfg.route.rules.findIndex((r, idx) => idx > 0 && r.action === 'sniff');
+    assert.ok(
+      globalProxyNoBypassCfg.route.rules.some(
+        (r, idx) =>
+          idx < globalSniffIdx &&
+          r.outbound === 'direct' &&
+          JSON.stringify(r).includes('Weixin.exe'),
+      ),
+      'global-proxy mode must keep WeChat explicit direct rule on pre-sniff 0ms fast-path',
+    );
+    assert.ok(
+      globalProxyNoBypassCfg.route.rules.some(
+        (r, idx) =>
+          idx > globalSniffIdx &&
+          r.type === 'logical' &&
+          r.mode === 'and' &&
+          r.outbound === 'direct' &&
+          JSON.stringify(r.rules).includes('"invert":true') &&
+          JSON.stringify(r.rules).includes('weixin.qq.com'),
+      ),
+      'global-proxy mode with direct rules/localDnsForCn must rescue unknown-process CN domains to direct',
+    );
+    assert.ok(
+      globalProxyNoBypassCfg.route.rules.some(
+        (r, idx) =>
+          idx > globalSniffIdx &&
+          r.action === 'reject' &&
+          Array.isArray(r.ip_cidr) &&
+          (r.ip_cidr as string[]).includes('2408:8000::/20'),
+      ),
+      'global-proxy mode with ipv4OnlyDns must reject raw CN IPv6 before route.final proxy',
+    );
+
+    // Global-proxy default + bypassCn: true + dual-stack IPv6 host (ipv4OnlyDns: false):
+    // raw CN IPv6 routes directly instead of being rejected, and 0 ip_version:6 reject rules are emitted.
+    const dualStackBypassCfg = buildTunConfig(
+      [vless, hy2],
+      rules,
+      { enabled: true, defaultOutbound: vless.id, strictRoute: false, bypassCn: true, ipv4OnlyDns: false },
+      'win32',
+      { hostIpv6Available: true },
+    );
+    assert.ok(
+      dualStackBypassCfg.route.rules.some(
+        (r) =>
+          r.outbound === 'direct' &&
+          Array.isArray(r.ip_cidr) &&
+          CN_IPV6_CIDRS.every((cidr) => (r.ip_cidr as string[]).includes(cidr)),
+      ),
+      'dual-stack bypassCn must route raw CN IPv6 directly rather than rejecting or proxying it',
+    );
+    assert.equal(
+      dualStackBypassCfg.route.rules.some((r) => r.ip_version === 6 && r.action === 'reject'),
+      false,
+      'dual-stack host with ipv4OnlyDns: false must emit zero ip_version: 6 reject rules',
+    );
 
     assertCheckOk(runSingboxCheck(cfg, 'tun-direct-fastpath'), 'TUN direct pre-sniff fast-path config');
     assertCheckOk(runSingboxCheck(bypassCfg, 'tun-bypass-cn-scoped'), 'TUN bypassCn scoped sniff config');
+    assertCheckOk(runSingboxCheck(globalProxyNoBypassCfg, 'tun-global-cn-ipv6-guard'), 'TUN global-proxy CN IPv6 guard config');
+    assertCheckOk(runSingboxCheck(dualStackBypassCfg, 'tun-dualstack-bypass-cn'), 'TUN dual-stack bypassCn config');
   });
 
   test('P0-2: expands CN CDN/PCDN suffixes and keeps real-ip direct queries local', () => {
@@ -7080,20 +7304,24 @@ describe('TUN split-tunnel separation, DNS, auto-XX diversity & coexistence hard
       'emitted TUN config must include WeChatAppEx.exe external companion for Weixin.exe path rule',
     );
 
-    // FakeIP unknown-process rescue rule must exist
+    // Unknown-process overseas rescue rule must exist and must NOT require
+    // `ip_cidr: 198.18.0.0/15`, because sing-box v1.14 FakeIP reverse-lookup
+    // clears Destination.Addr when rewriting to FQDN before route.rules.
     const rescueRule = cfg.route.rules.find(
       (r) =>
         r.type === 'logical' &&
         r.mode === 'and' &&
         r.outbound === `out-${vless.id}` &&
-        JSON.stringify(r.rules).includes(FAKEIP_INET4_RANGE) &&
+        !JSON.stringify(r.rules).includes(FAKEIP_INET4_RANGE) &&
         JSON.stringify(r.rules).includes('"invert":true') &&
         JSON.stringify(r.rules).includes('google.com'),
     );
-    assert.ok(rescueRule, 'FakeIP mode must include an unknown-process overseas rescue rule');
+    assert.ok(rescueRule, 'FakeIP mode must include an unknown-process overseas rescue rule without dead ip_cidr filter');
     assertCheckOk(runSingboxCheck(cfg, 'tun-companions-rescue'), 'TUN companions + FakeIP rescue config');
 
-    // Live traffic monitor flags unknown-process FakeIP connections
+    // Live traffic monitor flags unknown-process FakeIP connections (both raw
+    // 198.18.x.x destinationIP and sing-box v1.14 FQDN-rewritten empty destIP)
+    // and derives processName from processPath when metadata.process is omitted.
     assert.equal(isFakeipAddress('198.18.0.42'), true);
     assert.equal(isFakeipAddress('198.19.255.1'), true);
     assert.equal(isFakeipAddress('fc00::1'), true);
@@ -7120,6 +7348,36 @@ describe('TUN split-tunnel separation, DNS, auto-XX diversity & coexistence hard
               processPath: '',
             },
           },
+          {
+            id: 'c-unknown-fqdn',
+            upload: 10,
+            download: 20,
+            start: new Date().toISOString(),
+            chains: ['out-vless', 'auto-SG'],
+            metadata: {
+              network: 'tcp',
+              destinationIP: '',
+              destinationPort: 5228,
+              host: 'mtalk.google.com',
+              process: '',
+              processPath: '',
+            },
+          },
+          {
+            id: 'c-path-only',
+            upload: 50,
+            download: 50,
+            start: new Date().toISOString(),
+            chains: ['direct'],
+            metadata: {
+              network: 'tcp',
+              destinationIP: '221.204.56.91',
+              destinationPort: 443,
+              host: 'www.bilibili.com',
+              process: '',
+              processPath: 'C:\\Program Files\\bilibili\\哔哩哔哩.exe',
+            },
+          },
         ],
       },
       createInitialTrafficRateState(),
@@ -7127,8 +7385,205 @@ describe('TUN split-tunnel separation, DNS, auto-XX diversity & coexistence hard
       [geminiPathRule],
       [vless],
     );
-    assert.equal(snapshot.connections[0]?.unknownProcessFakeip, true);
-    assert.deepEqual(snapshot.connections[0]?.chains, ['out-vless', 'auto-SG']);
+    assert.equal(snapshot.connections.find((c) => c.id === 'c-unknown')?.unknownProcessFakeip, true);
+    assert.equal(snapshot.connections.find((c) => c.id === 'c-unknown-fqdn')?.unknownProcessFakeip, true);
+    assert.deepEqual(snapshot.connections.find((c) => c.id === 'c-unknown')?.chains, ['out-vless', 'auto-SG']);
+    assert.equal(snapshot.connections.find((c) => c.id === 'c-path-only')?.processName, '哔哩哔哩.exe');
+    assert.equal(Boolean(snapshot.connections.find((c) => c.id === 'c-path-only')?.unknownProcessFakeip), false);
+  });
+
+  test('CountryHealthMonitor scheduled patrol does not restart TUN on healthy auto-XX tail member shuffle', async () => {
+    let nodes: ProxyNode[] = Array.from({ length: 12 }, (_, idx) => {
+      const [n] = parseClean(vlessRealityUri());
+      return {
+        ...n,
+        id: `sg-${String(idx + 1).padStart(2, '0')}`,
+        name: `Singapore-${String(idx + 1).padStart(2, '0')}`,
+        localPort: 28000 + idx,
+        // Nodes 1-10 are tested (100..280ms); nodes 11-12 start untested/slow
+        latencyMs: idx < 10 ? 100 + idx * 20 : 600,
+        lastTestedAt: idx < 10 ? Date.now() - 10_000 : Date.now() - 600_000,
+      };
+    });
+    const rules: AppRouteRule[] = [
+      {
+        id: 'r-chrome',
+        enabled: true,
+        label: 'Chrome',
+        matchType: 'process_name',
+        matchValue: 'chrome.exe',
+        targetNodeId: 'country:SG',
+      },
+    ];
+    let tunReloads = 0;
+    let browserReloads = 0;
+    const monitor = new CountryHealthMonitor({
+      getNodes: () => nodes,
+      mergeNodes: (updatedById) => {
+        nodes = nodes.map((n) => updatedById.get(n.id) ?? n);
+        return nodes;
+      },
+      getActiveTargets: () => ({ tabNodeIds: [], appRules: rules, defaultOutbound: 'direct' }),
+      isBrowserCoreRunning: () => true,
+      isManualTestRunning: () => false,
+      probeNode: async (node) => {
+        // Incumbent sg-01 stays healthy (105ms), while stalest backup sg-11
+        // suddenly probes fast (90ms) and enters the top-10 member set.
+        if (node.id === 'sg-11') {
+          return { ...node, latencyMs: 90, testError: undefined, lastTestedAt: Date.now() };
+        }
+        return { ...node, latencyMs: (node.latencyMs ?? 120) + 5, testError: undefined, lastTestedAt: Date.now() };
+      },
+      onNodesUpdated: async ({ tunTargetChanged, browserAutoChanged }) => {
+        if (tunTargetChanged) tunReloads += 1;
+        if (browserAutoChanged) browserReloads += 1;
+      },
+      tunMemberSwapCooldownMs: 0,
+    });
+
+    const res = await monitor.checkNow('scheduled');
+    assert.equal(
+      res.tunTargetChanged,
+      false,
+      'scheduled background patrol must NOT restart TUN when incumbent winner is healthy and only tail auto-SG members shuffled',
+    );
+    assert.equal(tunReloads, 0);
+    assert.equal(browserReloads, 1, 'browser-core auto-SG group still syncs silently without touching TUN');
+  });
+
+  test('CountryHealthMonitor scheduled patrol avoids TUN restart when single auto-XX member fails, reloads only when starved, and ignores transient offline blips', async () => {
+    const makeSgPool = (): ProxyNode[] =>
+      Array.from({ length: 12 }, (_, idx) => {
+        const [n] = parseClean(vlessRealityUri());
+        return {
+          ...n,
+          id: `sg-${String(idx + 1).padStart(2, '0')}`,
+          name: `Singapore-${String(idx + 1).padStart(2, '0')}`,
+          localPort: 28100 + idx,
+          latencyMs: idx < 10 ? 100 + idx * 15 : 400 + idx * 10,
+          lastTestedAt: Date.now() - 30_000,
+        };
+      });
+
+    // Case 1: incumbent sg-01 dies inside a 10-node auto-SG group while 9
+    // running members remain healthy -> sing-box's 1m kernel urltest handles
+    // failover in-process with zero TUN restart (so WeChat sockets stay intact).
+    {
+      let nodes = makeSgPool();
+      let tunReloads = 0;
+      let browserReloads = 0;
+      const monitor = new CountryHealthMonitor({
+        getNodes: () => nodes,
+        mergeNodes: (updatedById) => {
+          nodes = nodes.map((n) => updatedById.get(n.id) ?? n);
+          return nodes;
+        },
+        getActiveTargets: () => ({ tabNodeIds: [], appRules: [], defaultOutbound: 'country:SG' }),
+        isBrowserCoreRunning: () => true,
+        isManualTestRunning: () => false,
+        probeNode: async (node) => {
+          if (node.id === 'sg-01') {
+            return { ...node, latencyMs: null, testError: '请求超时 (4500ms)', lastTestedAt: Date.now() };
+          }
+          return { ...node, latencyMs: node.latencyMs ?? 150, testError: undefined, lastTestedAt: Date.now() };
+        },
+        onNodesUpdated: async ({ tunTargetChanged, browserAutoChanged }) => {
+          if (tunTargetChanged) tunReloads += 1;
+          if (browserAutoChanged) browserReloads += 1;
+        },
+        tunMemberSwapCooldownMs: 0,
+      });
+
+      const res = await monitor.checkNow('scheduled');
+      assert.equal(
+        res.tunTargetChanged,
+        false,
+        'scheduled patrol must NOT restart TUN when >= 2 running auto-SG members remain healthy',
+      );
+      assert.equal(tunReloads, 0);
+      assert.equal(browserReloads, 1, 'browser-core auto-SG group still updates without touching TUN');
+    }
+
+    // Case 2: running auto-SG group is genuinely starved (< 2 healthy running
+    // members remain) while healthy backups outside the running group exist ->
+    // scheduled patrol DOES reload TUN to inject fresh healthy nodes.
+    {
+      let nodes = makeSgPool();
+      let tunReloads = 0;
+      const deadRunningIds = new Set(['sg-01', 'sg-02', 'sg-03', 'sg-04', 'sg-05', 'sg-06', 'sg-07', 'sg-08', 'sg-09']);
+      const monitor = new CountryHealthMonitor({
+        getNodes: () => nodes,
+        mergeNodes: (updatedById) => {
+          nodes = nodes.map((n) => updatedById.get(n.id) ?? n);
+          return nodes;
+        },
+        getActiveTargets: () => ({ tabNodeIds: [], appRules: [], defaultOutbound: 'country:SG' }),
+        isBrowserCoreRunning: () => true,
+        isManualTestRunning: () => false,
+        probeNode: async (node) => {
+          if (deadRunningIds.has(node.id)) {
+            return { ...node, latencyMs: null, testError: '请求超时 (4500ms)', lastTestedAt: Date.now() };
+          }
+          return { ...node, latencyMs: 110, testError: undefined, lastTestedAt: Date.now() };
+        },
+        onNodesUpdated: async ({ tunTargetChanged }) => {
+          if (tunTargetChanged) tunReloads += 1;
+        },
+        tunMemberSwapCooldownMs: 0,
+      });
+
+      // Prime lastSyncedTunAutoMembers with sg-01..sg-10, then drain sg-01..sg-09
+      // across patrols until < 2 running members remain healthy.
+      let reloaded = false;
+      for (let i = 0; i < 4; i += 1) {
+        const res = await monitor.checkNow('scheduled');
+        if (res.tunTargetChanged) {
+          reloaded = true;
+          break;
+        }
+      }
+      assert.equal(
+        reloaded,
+        true,
+        'scheduled patrol must reload TUN once running auto-SG group drops below 2 healthy members and backups exist',
+      );
+      assert.equal(tunReloads, 1);
+    }
+
+    // Case 3: transient offline blip during scheduled patrol where EVERY probed
+    // node fails while previously healthy -> must NOT restart TUN.
+    {
+      let nodes = makeSgPool().slice(0, 2); // 2 healthy SG nodes (auto-SG -> collapsing would flip tag!)
+      let tunReloads = 0;
+      const monitor = new CountryHealthMonitor({
+        getNodes: () => nodes,
+        mergeNodes: (updatedById) => {
+          nodes = nodes.map((n) => updatedById.get(n.id) ?? n);
+          return nodes;
+        },
+        getActiveTargets: () => ({ tabNodeIds: [], appRules: [], defaultOutbound: 'country:SG' }),
+        isBrowserCoreRunning: () => true,
+        isManualTestRunning: () => false,
+        probeNode: async (node) => ({
+          ...node,
+          latencyMs: null,
+          testError: '请求超时 (4500ms)',
+          lastTestedAt: Date.now(),
+        }),
+        onNodesUpdated: async ({ tunTargetChanged }) => {
+          if (tunTargetChanged) tunReloads += 1;
+        },
+        tunMemberSwapCooldownMs: 0,
+      });
+
+      const res = await monitor.checkNow('scheduled');
+      assert.equal(
+        res.tunTargetChanged,
+        false,
+        'scheduled patrol must NOT restart TUN during a transient offline blip when all probes fail',
+      );
+      assert.equal(tunReloads, 0);
+    }
   });
 
   test('P1-5: emits route_exclude_address and detects rival proxy clients & overlay virtual adapters', async () => {
@@ -7199,5 +7654,557 @@ describe('TUN split-tunnel separation, DNS, auto-XX diversity & coexistence hard
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('Per-app split completeness: WeChat 4.x / MuMu / Bilibili / QQNT companions and tier-2 app-data regexes', () => {
+    const [vless] = parseClean(vlessRealityUri());
+    const wechatPathRule: AppRouteRule = {
+      id: 'r-wx',
+      enabled: true,
+      label: '微信',
+      matchType: 'process_path',
+      matchValue: 'C:\\Program Files\\Tencent\\Weixin\\Weixin.exe',
+      targetNodeId: 'direct',
+    };
+    const mumuPathRule: AppRouteRule = {
+      id: 'r-mumu',
+      enabled: true,
+      label: 'MuMu模拟器',
+      matchType: 'process_path',
+      matchValue: 'C:\\Program Files\\Netease\\MuMu\\nx_main\\MuMuNxMain.exe',
+      targetNodeId: vless.id,
+    };
+    const biliNameRule: AppRouteRule = {
+      id: 'r-bili',
+      enabled: true,
+      label: '哔哩哔哩',
+      matchType: 'process_name',
+      matchValue: '哔哩哔哩.exe',
+      targetNodeId: 'direct',
+    };
+    const qqPathRule: AppRouteRule = {
+      id: 'r-qq',
+      enabled: true,
+      label: 'QQ',
+      matchType: 'process_path',
+      matchValue: 'C:\\Program Files\\Tencent\\QQNT\\QQ.exe',
+      targetNodeId: 'direct',
+    };
+
+    // WeChat 4.x XPlugin helpers & arbitrary future plugin exe under %APPDATA%\Tencent\xwechat\
+    for (const [procPath, procName] of [
+      ['C:\\Users\\Alice\\AppData\\Roaming\\Tencent\\xwechat\\XPlugin\\Plugins\\RadiumWMPF\\19337\\extracted\\runtime\\WeChatAppEx.exe', 'WeChatAppEx.exe'],
+      ['C:\\Users\\Alice\\AppData\\Roaming\\Tencent\\xwechat\\XPlugin\\Plugins\\WeChatFinderLive\\1\\finderlive.exe', 'finderlive.exe'],
+      ['C:\\Users\\Alice\\AppData\\Roaming\\Tencent\\xwechat\\XPlugin\\Plugins\\WxgameDaemon\\1\\WxgameDaemon.exe', 'WxgameDaemon.exe'],
+      ['C:\\Users\\Alice\\AppData\\Roaming\\Tencent\\xwechat\\XPlugin\\Plugins\\WeChatOCR\\7079\\extracted\\WeChatOCR.exe', 'WeChatOCR.exe'],
+      ['C:\\Users\\Alice\\AppData\\Roaming\\Tencent\\xwechat\\XPlugin\\Plugins\\FuturePlugin\\999\\brandnew_worker.exe', 'brandnew_worker.exe'],
+    ]) {
+      assert.ok(
+        matchRuleToProcess(wechatPathRule, procPath, procName),
+        `WeChat path rule must match ${procPath}`,
+      );
+    }
+
+    // MuMu Hypervisor lives in a separate Program Files directory + sibling nx_device dir
+    assert.ok(
+      matchRuleToProcess(
+        mumuPathRule,
+        'C:\\Program Files\\MuMuVMMVbox\\Hypervisor\\MuMuVMMHeadless.exe',
+        'MuMuVMMHeadless.exe',
+      ),
+      'MuMu path rule must match MuMuVMMHeadless.exe in MuMuVMMVbox',
+    );
+    assert.ok(
+      matchRuleToProcess(
+        mumuPathRule,
+        'C:\\Program Files\\Netease\\MuMu\\nx_device\\12.0\\shell\\MuMuNxDevice.exe',
+        'MuMuNxDevice.exe',
+      ),
+      'MuMu path rule must match sibling nx_device MuMuNxDevice.exe',
+    );
+    assert.ok(
+      matchRuleToProcess(
+        mumuPathRule,
+        'C:\\Program Files\\Netease\\MuMu\\nx_main\\subhelper\\custom_net.exe',
+        'custom_net.exe',
+      ),
+      'MuMu path rule must match processes under Netease\\MuMu',
+    );
+
+    // Bilibili Chinese executable name expands to companion helper & ASCII alias
+    assert.ok(
+      matchRuleToProcess(biliNameRule, 'C:\\Program Files\\bilibili\\bili-helper.exe', 'bili-helper.exe'),
+      '哔哩哔哩.exe rule must match bili-helper.exe',
+    );
+
+    // QQNT matches external QQPlayer.exe and arbitrary plugins under %APPDATA%\Tencent\QQ\
+    assert.ok(
+      matchRuleToProcess(qqPathRule, 'C:\\Users\\Alice\\AppData\\Roaming\\Tencent\\QQ\\Plugin\\QQPlayer.exe', 'QQPlayer.exe'),
+      'QQ path rule must match external QQPlayer.exe',
+    );
+    assert.ok(
+      matchRuleToProcess(qqPathRule, 'C:\\Users\\Alice\\AppData\\Roaming\\Tencent\\QQ\\NT\\future_plugin.exe', 'future_plugin.exe'),
+      'QQ path rule must match arbitrary plugins under Tencent\\QQ',
+    );
+
+    const cfg = buildTunConfig(
+      [vless],
+      [wechatPathRule, mumuPathRule, biliNameRule, qqPathRule],
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, ipv4OnlyDns: true },
+      'win32',
+    );
+    const serialized = JSON.stringify(cfg.route.rules);
+    assert.ok(serialized.includes('finderlive.exe'), 'WeChat config must emit finderlive.exe');
+    assert.ok(serialized.includes('WeChatOCR.exe'), 'WeChat config must emit WeChatOCR.exe');
+    assert.ok(serialized.includes('xwechat'), 'WeChat config must emit xwechat path regex');
+    assert.ok(serialized.includes('MuMuVMMHeadless.exe'), 'MuMu config must emit MuMuVMMHeadless.exe');
+    assert.ok(serialized.includes('MuMuVMMVbox'), 'MuMu config must emit MuMuVMMVbox path regex');
+    assert.ok(serialized.includes('bili-helper.exe'), 'Bilibili config must emit bili-helper.exe');
+    assertCheckOk(runSingboxCheck(cfg, 'tun-expanded-companions'), 'TUN expanded companions & app-data regex config');
+  });
+
+  test('Per-rule bypassCn precedence: explicit proxy apps strictly follow proxy by default, or opt into CN direct per rule, with offline .srs rule-sets', () => {
+    const [jp1] = parseClean(vlessRealityUri());
+    jp1.id = 'jp-1';
+    jp1.name = 'Japan-01';
+    const [jp2] = parseClean(vlessRealityUri());
+    jp2.id = 'jp-2';
+    jp2.name = 'Japan-02';
+    const [sg1] = parseClean(vlessRealityUri());
+    sg1.id = 'sg-1';
+    sg1.name = 'Singapore-01';
+    const [sg2] = parseClean(vlessRealityUri());
+    sg2.id = 'sg-2';
+    sg2.name = 'Singapore-02';
+    const nodes = [jp1, jp2, sg1, sg2];
+
+    const geoipCnPath = path.join(REPO_ROOT, 'rulesets', 'geoip-cn.srs');
+    const geositeCnPath = path.join(REPO_ROOT, 'rulesets', 'geosite-cn.srs');
+    assert.ok(fs.existsSync(geoipCnPath) && fs.statSync(geoipCnPath).size > 1000, 'rulesets/geoip-cn.srs must exist');
+    assert.ok(fs.existsSync(geositeCnPath) && fs.statSync(geositeCnPath).size > 1000, 'rulesets/geosite-cn.srs must exist');
+
+    const rules: AppRouteRule[] = [
+      {
+        id: 'r-edge-strict-jp',
+        enabled: true,
+        label: 'Edge (All JP)',
+        matchType: 'process_name',
+        matchValue: 'msedge.exe',
+        targetNodeId: 'country:JP',
+        // bypassCn omitted / false: even Chinese domains in Edge MUST go via JP!
+      },
+      {
+        id: 'r-discord-sg-cn-direct',
+        enabled: true,
+        label: 'Discord (SG + CN Direct)',
+        matchType: 'process_name',
+        matchValue: 'Discord.exe',
+        targetNodeId: 'country:SG',
+        bypassCn: true,
+      },
+    ];
+
+    const cfg = buildTunConfig(
+      nodes,
+      rules,
+      { enabled: true, defaultOutbound: 'country:SG', strictRoute: false, bypassCn: true, ipv4OnlyDns: true },
+      'win32',
+      { cnRuleSetPaths: { geoipCnPath, geositeCnPath } },
+    );
+
+    // 1. Offline local binary rule-sets are registered in route.rule_set
+    assert.ok(Array.isArray(cfg.route.rule_set) && cfg.route.rule_set.length === 2);
+    assert.ok(
+      cfg.route.rule_set?.some((rs) => rs.tag === CN_GEOSITE_RULE_SET_TAG && rs.type === 'local' && rs.format === 'binary'),
+      'route.rule_set must register geosite-cn binary rule-set',
+    );
+    assert.ok(
+      cfg.route.rule_set?.some((rs) => rs.tag === CN_GEOIP_RULE_SET_TAG && rs.type === 'local' && rs.format === 'binary'),
+      'route.rule_set must register geoip-cn binary rule-set',
+    );
+
+    // 2. DNS rules: Edge (strict proxy) precedes CN local-dns; Discord (bypassCn: true) follows CN local-dns
+    const dnsRules = cfg.dns.rules ?? [];
+    const edgeDnsIdx = dnsRules.findIndex(
+      (r) => r.server === FAKEIP_DNS_TAG && JSON.stringify(r).includes('msedge.exe'),
+    );
+    const cnGeositeDnsIdx = dnsRules.findIndex(
+      (r) => r.server === LOCAL_DNS_TAG && Array.isArray(r.rule_set) && r.rule_set.includes(CN_GEOSITE_RULE_SET_TAG),
+    );
+    const discordDnsIdx = dnsRules.findIndex(
+      (r) => r.server === FAKEIP_DNS_TAG && JSON.stringify(r).includes('Discord.exe'),
+    );
+    assert.ok(edgeDnsIdx >= 0 && cnGeositeDnsIdx >= 0 && discordDnsIdx >= 0, 'all three DNS rules must exist');
+    assert.ok(
+      edgeDnsIdx < cnGeositeDnsIdx,
+      'strict proxy app (Edge, bypassCn: false) DNS rule MUST come before CN local-dns so CN domains route overseas',
+    );
+    assert.ok(
+      cnGeositeDnsIdx < discordDnsIdx,
+      'per-rule bypassCn app (Discord) DNS rule MUST come after CN local-dns so CN domains resolve locally',
+    );
+
+    // 3. Route rules:
+    //    - Edge -> auto-JP appears BEFORE global CN bypass rule
+    //    - Discord scoped CN direct (with geosite-cn + geoip-cn) appears BEFORE Discord -> auto-SG
+    //    - Global CN bypass rule (geosite-cn + geoip-cn -> direct) covers unmatched/default traffic
+    const edgeRouteIdx = cfg.route.rules.findIndex(
+      (r) => r.outbound === 'auto-JP' && JSON.stringify(r).includes('msedge.exe'),
+    );
+    const discordScopedCnIdx = cfg.route.rules.findIndex(
+      (r) =>
+        r.outbound === 'direct' &&
+        r.type === 'logical' &&
+        JSON.stringify(r).includes('Discord.exe') &&
+        JSON.stringify(r).includes(CN_GEOIP_RULE_SET_TAG),
+    );
+    const discordRouteIdx = cfg.route.rules.findIndex(
+      (r) => r.outbound === 'auto-SG' && JSON.stringify(r).includes('Discord.exe'),
+    );
+    const globalCnRuleSetIdx = cfg.route.rules.findIndex(
+      (r) =>
+        r.outbound === 'direct' &&
+        !r.type &&
+        Array.isArray(r.rule_set) &&
+        r.rule_set.includes(CN_GEOIP_RULE_SET_TAG) &&
+        r.rule_set.includes(CN_GEOSITE_RULE_SET_TAG),
+    );
+    assert.ok(edgeRouteIdx >= 0 && discordScopedCnIdx >= 0 && discordRouteIdx >= 0 && globalCnRuleSetIdx >= 0);
+    assert.ok(
+      edgeRouteIdx < globalCnRuleSetIdx,
+      'strict proxy rule (Edge -> auto-JP) MUST precede global CN direct rule',
+    );
+    assert.ok(
+      discordScopedCnIdx < discordRouteIdx,
+      'Discord scoped CN direct rule MUST precede Discord -> auto-SG',
+    );
+    assert.ok(
+      discordRouteIdx < globalCnRuleSetIdx,
+      'explicit app rules MUST precede global CN direct fallback',
+    );
+
+    // Real sing-box binary validates the generated config AND loads both .srs files!
+    assertCheckOk(runSingboxCheck(cfg, 'tun-per-rule-bypass-cn-srs'), 'TUN per-rule bypassCn + offline .srs rule-sets');
+
+    // 4. Per-rule bypassCn works even when global bypassCn is OFF
+    const localOnlyCfg = buildTunConfig(
+      nodes,
+      [rules[1]],
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, bypassCn: false, ipv4OnlyDns: true },
+      'win32',
+      { cnRuleSetPaths: { geoipCnPath, geositeCnPath } },
+    );
+    assert.ok(
+      localOnlyCfg.route.rules.some(
+        (r) =>
+          r.outbound === 'direct' &&
+          r.type === 'logical' &&
+          JSON.stringify(r).includes('Discord.exe') &&
+          JSON.stringify(r).includes(CN_GEOIP_RULE_SET_TAG),
+      ),
+      'per-rule bypassCn must still emit scoped CN direct rules when global bypassCn is false',
+    );
+    assertCheckOk(runSingboxCheck(localOnlyCfg, 'tun-per-rule-only-srs'), 'TUN per-rule-only bypassCn + .srs');
+
+    // 5. With localDnsForCn default true, geosite-cn is kept for local DNS while
+    //    geoip-cn is omitted; when both bypassCn and localDnsForCn are false,
+    //    route.rule_set is omitted completely.
+    const defaultLocalDnsCfg = buildTunConfig(
+      nodes,
+      [rules[0]],
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, bypassCn: false, ipv4OnlyDns: true },
+      'win32',
+      { cnRuleSetPaths: { geoipCnPath, geositeCnPath } },
+    );
+    assert.deepEqual(
+      defaultLocalDnsCfg.route.rule_set?.map((r) => r.tag),
+      [CN_GEOSITE_RULE_SET_TAG],
+      'default localDnsForCn should register geosite-cn for DNS while omitting unused geoip-cn',
+    );
+    const cleanCfg = buildTunConfig(
+      nodes,
+      [rules[0]],
+      { enabled: true, defaultOutbound: 'direct', strictRoute: false, bypassCn: false, localDnsForCn: false, ipv4OnlyDns: true },
+      'win32',
+      { cnRuleSetPaths: { geoipCnPath, geositeCnPath } },
+    );
+    assert.equal(cleanCfg.route.rule_set, undefined, 'unused rule_set entries should be omitted');
+
+    // 6. Export/import codec preserves per-rule bypassCn in both replace and merge modes
+    const json = serializeAppRules(rules, nodes);
+    const replaced = parseAndMergeAppRules(json, [], nodes, 'replace');
+    assert.equal(replaced.rules.find((r) => r.matchValue === 'msedge.exe')?.bypassCn, undefined);
+    assert.equal(replaced.rules.find((r) => r.matchValue === 'Discord.exe')?.bypassCn, true);
+    const merged = parseAndMergeAppRules(
+      json,
+      [{ ...rules[1], bypassCn: false }],
+      nodes,
+      'merge',
+    );
+    assert.equal(merged.rules.find((r) => r.matchValue === 'Discord.exe')?.bypassCn, true);
+  });
+
+  test('Startup blind-window inspection ignores loopback/adopt connections and identifies stale empty-process connections once TUN lookup is ready', () => {
+    // Phase 1: Only loopback proxy-adopt has processPath; real TUN connections still have empty processPath.
+    const duringBlindWindow = inspectTunBlindWindowConnections([
+      {
+        id: 'adopt-1',
+        upload: 100,
+        download: 200,
+        start: new Date().toISOString(),
+        chains: ['direct'],
+        metadata: {
+          network: 'tcp',
+          sourceIP: '127.0.0.1',
+          destinationIP: '1.2.3.4',
+          destinationPort: 443,
+          host: 'example.com',
+          process: 'python.exe',
+          processPath: 'C:\\Python312\\python.exe',
+          inbound: 'in-adopt-7890',
+        },
+      },
+      {
+        id: 'wx-leaked-1',
+        upload: 50,
+        download: 50,
+        start: new Date().toISOString(),
+        chains: ['auto-SG'],
+        metadata: {
+          network: 'tcp',
+          sourceIP: '172.19.0.1',
+          destinationIP: '183.47.124.53',
+          destinationPort: 80,
+          host: '',
+          process: '',
+          processPath: '',
+        },
+      },
+    ]);
+    assert.equal(
+      duringBlindWindow.processLookupReady,
+      false,
+      'loopback in-adopt-* connections must not mark TUN process lookup ready',
+    );
+    assert.deepEqual(duringBlindWindow.emptyProcessConnectionIds, ['wx-leaked-1']);
+
+    // Phase 2: A real non-loopback TUN connection resolves its processPath -> ready to sweep stale connections!
+    const afterReady = inspectTunBlindWindowConnections([
+      {
+        id: 'wx-leaked-1',
+        upload: 50,
+        download: 50,
+        start: new Date().toISOString(),
+        chains: ['auto-SG'],
+        metadata: {
+          network: 'tcp',
+          sourceIP: '172.19.0.1',
+          destinationIP: '183.47.124.53',
+          destinationPort: 80,
+          host: '',
+          process: '',
+          processPath: '',
+        },
+      },
+      {
+        id: 'wx-resolved-2',
+        upload: 100,
+        download: 500,
+        start: new Date().toISOString(),
+        chains: ['direct'],
+        metadata: {
+          network: 'tcp',
+          sourceIP: '172.19.0.1',
+          destinationIP: '183.47.124.53',
+          destinationPort: 443,
+          host: 'szshort.weixin.qq.com',
+          process: 'Weixin.exe',
+          processPath: 'C:\\Program Files\\Tencent\\Weixin\\Weixin.exe',
+        },
+      },
+      {
+        id: 'loopback-empty',
+        upload: 0,
+        download: 0,
+        start: new Date().toISOString(),
+        chains: ['direct'],
+        metadata: {
+          network: 'tcp',
+          sourceIP: '127.0.0.1',
+          destinationIP: '127.0.0.1',
+          destinationPort: 9090,
+          host: '',
+          process: '',
+          processPath: '',
+        },
+      },
+    ]);
+    assert.equal(afterReady.processLookupReady, true);
+    assert.deepEqual(afterReady.emptyProcessConnectionIds, ['wx-leaked-1']);
+  });
+
+  test('Performance & low-resource profile: auto-detects old PCs, tunes sing-box Go memory env, persists settings, and keeps logStore lazy', async () => {
+    const GIB = 1024 * 1024 * 1024;
+    const oldPc = resolveRuntimePerformanceProfile(undefined, { totalMemBytes: 4 * GIB, cpuCount: 2 });
+    assert.equal(isLowSpecHost({ totalMemBytes: 4 * GIB, cpuCount: 2 }), true);
+    assert.equal(oldPc.effectiveMode, 'lite');
+    assert.equal(oldPc.autoDetectedLite, true);
+    assert.equal(oldPc.disableHardwareAcceleration, true);
+    assert.equal(oldPc.enableSpareTab, false);
+    assert.equal(oldPc.maxAttachedWebTabs, 1);
+    assert.equal(oldPc.tabSleepMs, 3 * 60_000);
+    assert.equal(oldPc.rendererProcessLimit, 3);
+    assert.equal(oldPc.v8MaxOldSpaceMb, 256);
+    assert.equal(oldPc.reducedVisualEffects, true);
+    assert.equal(oldPc.trayDestroyWindowDelayMs, 30_000);
+    assert.equal(oldPc.browserCoreIdleStopMs, 120_000);
+    assert.equal(oldPc.nodeTestConcurrency, 4);
+    assert.equal(oldPc.assetTestConcurrency, 4);
+    assert.deepEqual(buildSingboxMemoryEnv(oldPc, 'browser'), { GOGC: '35', GOMEMLIMIT: '32MiB' });
+    assert.deepEqual(buildSingboxMemoryEnv(oldPc, 'tun'), { GOGC: '35', GOMEMLIMIT: '48MiB' });
+
+    const eightGbPc = resolveRuntimePerformanceProfile({ performanceMode: 'auto' }, { totalMemBytes: 8 * GIB, cpuCount: 8 });
+    assert.equal(eightGbPc.effectiveMode, 'lite');
+
+    const twelveGbPc = resolveRuntimePerformanceProfile({ performanceMode: 'auto' }, { totalMemBytes: 12 * GIB, cpuCount: 8 });
+    assert.equal(twelveGbPc.effectiveMode, 'balanced');
+    assert.equal(twelveGbPc.enableSpareTab, false, '12 GB host should skip ~80 MB always-resident spare tab');
+
+    const modernPc = resolveRuntimePerformanceProfile({ performanceMode: 'auto' }, { totalMemBytes: 16 * GIB, cpuCount: 12 });
+    assert.equal(modernPc.effectiveMode, 'balanced');
+    assert.equal(modernPc.disableHardwareAcceleration, false);
+    assert.equal(modernPc.enableSpareTab, false);
+    assert.equal(modernPc.maxAttachedWebTabs, 2);
+    assert.equal(modernPc.tabSleepMs, 15 * 60_000);
+    assert.equal(modernPc.trayDestroyWindowDelayMs, 60_000);
+    assert.equal(modernPc.browserCoreIdleStopMs, 180_000);
+    assert.equal(modernPc.nodeTestConcurrency, 24);
+    assert.equal(modernPc.assetTestConcurrency, 16);
+
+    // Tray window release policy: protects audible tabs, downloads, and live AI sessions
+    const baseTrayPolicy = {
+      enabled: true,
+      keepRunningInBackground: true,
+      hasTray: true,
+      isAutomatedRun: false,
+      isForceQuitting: false,
+      isVisible: false,
+      hasAudibleTab: false,
+      hasActiveDownload: false,
+      hasRecentAgentActivity: false,
+    };
+    assert.equal(shouldDestroyHiddenWindowInTray(baseTrayPolicy), true);
+    assert.equal(shouldDestroyHiddenWindowInTray({ ...baseTrayPolicy, enabled: false }), false);
+    assert.equal(shouldDestroyHiddenWindowInTray({ ...baseTrayPolicy, isVisible: true }), false);
+    assert.equal(shouldDestroyHiddenWindowInTray({ ...baseTrayPolicy, hasAudibleTab: true }), false);
+    assert.equal(shouldDestroyHiddenWindowInTray({ ...baseTrayPolicy, hasActiveDownload: true }), false);
+    assert.equal(shouldDestroyHiddenWindowInTray({ ...baseTrayPolicy, hasRecentAgentActivity: true }), false);
+
+    // Rule deduplication: when geosite-cn.srs is loaded, emit compact supplemental
+    // suffixes instead of duplicating all 188 fallback entries; without .srs keep full list.
+    const [dedupeNode] = parseClean(vlessRealityUri());
+    const geositeCnPath = path.join(REPO_ROOT, 'rulesets', 'geosite-cn.srs');
+    const geoipCnPath = path.join(REPO_ROOT, 'rulesets', 'geoip-cn.srs');
+    const srsCfg = buildTunConfig(
+      [dedupeNode],
+      [],
+      { enabled: true, defaultOutbound: dedupeNode.id, strictRoute: false, bypassCn: true, ipv4OnlyDns: true },
+      'win32',
+      { cnRuleSetPaths: { geoipCnPath, geositeCnPath } },
+    );
+    const srsDirectSuffixRule = srsCfg.route.rules.find(
+      (r) => r.outbound === 'direct' && Array.isArray(r.domain_suffix),
+    );
+    assert.equal(
+      (srsDirectSuffixRule?.domain_suffix as string[] | undefined)?.length,
+      CN_SUPPLEMENTAL_DOMAIN_SUFFIXES.length,
+      'geosite-cn.srs mode must emit compact supplemental suffixes instead of duplicating all 188 entries',
+    );
+    assertCheckOk(runSingboxCheck(srsCfg, 'perf-deduped-srs'), 'deduplicated CN .srs config');
+
+    const fallbackCfg = buildTunConfig(
+      [dedupeNode],
+      [],
+      { enabled: true, defaultOutbound: dedupeNode.id, strictRoute: false, bypassCn: true, ipv4OnlyDns: true },
+      'win32',
+    );
+    const fallbackDirectSuffixRule = fallbackCfg.route.rules.find(
+      (r) => r.outbound === 'direct' && Array.isArray(r.domain_suffix),
+    );
+    assert.equal(
+      (fallbackDirectSuffixRule?.domain_suffix as string[] | undefined)?.length,
+      CN_BYPASS_DOMAIN_SUFFIXES.length,
+      'without geosite-cn.srs, full CN_BYPASS_DOMAIN_SUFFIXES fallback must be preserved',
+    );
+    assert.deepEqual(buildSingboxMemoryEnv(modernPc, 'browser'), { GOGC: '50', GOMEMLIMIT: '48MiB' });
+    assert.deepEqual(buildSingboxMemoryEnv(modernPc, 'tun'), { GOGC: '50', GOMEMLIMIT: '64MiB' });
+
+    // Explicit overrides win over mode defaults
+    const customLite = resolveRuntimePerformanceProfile(
+      { performanceMode: 'lite', hardwareAcceleration: true, tabSleepMinutes: 0 },
+      { totalMemBytes: 32 * GIB, cpuCount: 16 },
+    );
+    assert.equal(customLite.effectiveMode, 'lite');
+    assert.equal(customLite.disableHardwareAcceleration, false);
+    assert.equal(customLite.tabSleepMs, 0);
+
+    // Browser core emits warn log level and 5m idle_timeout urltest groups to stay silent when unused
+    const [jp1] = parseClean(vlessRealityUri());
+    jp1.id = 'perf-jp-1';
+    jp1.name = 'Japan-01';
+    const [jp2] = parseClean(vlessRealityUri());
+    jp2.id = 'perf-jp-2';
+    jp2.name = 'Japan-02';
+    const browserCfg = buildBrowserConfig([jp1, jp2], { enableCountryUrltest: true });
+    assert.equal(browserCfg.log.level, 'warn');
+    const urltest = browserCfg.outbounds.find((o) => o.type === 'urltest') as Record<string, unknown> | undefined;
+    assert.ok(urltest);
+    assert.equal(urltest.interval, '1m');
+    assert.equal(urltest.idle_timeout, '5m');
+    assertCheckOk(runSingboxCheck(browserCfg, 'perf-browser-warn-idle'), 'browser-core low-overhead config');
+
+    // StateStore persists and resets performance settings cleanly
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-perf-store-'));
+    try {
+      const store = new StateStore(dir);
+      store.load();
+      assert.equal(store.getBrowserSettings().performanceMode, 'auto');
+      assert.equal(store.getBrowserSettings().releaseWindowInTray, true);
+      store.setBrowserSettings({
+        performanceMode: 'lite',
+        hardwareAcceleration: false,
+        tabSleepMinutes: 5,
+        releaseWindowInTray: false,
+      });
+      const reloaded = new StateStore(dir);
+      reloaded.load();
+      assert.equal(reloaded.getBrowserSettings().performanceMode, 'lite');
+      assert.equal(reloaded.getBrowserSettings().hardwareAcceleration, false);
+      assert.equal(reloaded.getBrowserSettings().tabSleepMinutes, 5);
+      assert.equal(reloaded.getBrowserSettings().releaseWindowInTray, false);
+      reloaded.setBrowserSettings({ hardwareAcceleration: undefined, tabSleepMinutes: undefined });
+      assert.equal(reloaded.getBrowserSettings().hardwareAcceleration, undefined);
+      assert.equal(reloaded.getBrowserSettings().tabSleepMinutes, undefined);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    // logStore stays lazy with 0 subscribers and rebuilds accurately on demand
+    logStore.clear();
+    for (let i = 1; i <= 50; i += 1) {
+      logStore.append({
+        id: i,
+        timestamp: new Date().toISOString(),
+        source: 'tun-core',
+        level: 'info',
+        message: `line-${i}`,
+      });
+    }
+    const snap = logStore.getSnapshot();
+    assert.equal(snap.length, 50);
+    assert.equal(snap[0].message, 'line-1');
+    assert.equal(snap[49].message, 'line-50');
+    logStore.clear();
   });
 });

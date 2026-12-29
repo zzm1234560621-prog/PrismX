@@ -8,6 +8,7 @@ import type { SessionSnapshot, SessionTabRecord } from '../../shared/types';
 import { HOME_URL, TabManager } from '../browser/tabManager';
 import type { DetachedTab } from '../browser/tabManager';
 import { collectKeepPartitions, planPartitionGc } from '../storage/partitionGc';
+import { shouldDestroyHiddenWindowInTray } from '../../shared/performanceProfile';
 import { createTrayIconRgba, decideCloseShortcutBehavior, shouldHideLastWindowToBackground } from './backgroundMode';
 import type { WindowViewId } from '../system/backgroundMode';
 import { closeTabInContext, detachTabToStandaloneWindow } from '../ipc/browser';
@@ -19,6 +20,8 @@ let lastTrayState: { tunRunning: boolean; keepRunningInBackground: boolean } | n
 let windowSeq = 0;
 let hasLoggedBackgroundHide = false;
 let sessionPersistTimer: NodeJS.Timeout | null = null;
+/** In-session tab snapshot captured right before releasing a hidden tray window. */
+let trayReleasedSession: SessionSnapshot | null = null;
 const lastShortcutByWindow = new Map<number, { action: ShortcutAction; at: number }>();
 
 export function hasTray(): boolean {
@@ -164,7 +167,14 @@ export function restoreOrCreateMainWindow(mainCtx: MainCtx, targetView?: WindowV
     return;
   }
   if (app.isReady() && mainCtx.store) {
-    void createBrowserWindow(mainCtx, { initialTab: { url: 'about:home', nodeId: 'direct' } }).then((ctx) => {
+    const restoreSession =
+      trayReleasedSession ??
+      (mainCtx.store.getBrowserSettings().startupBehavior === 'new-tab' ? null : mainCtx.store.getSession());
+    trayReleasedSession = null;
+    void createBrowserWindow(mainCtx, {
+      initialTab: { url: 'about:home', nodeId: 'direct' },
+      restoreSession,
+    }).then((ctx) => {
       if (targetView === 'routing') {
         mainCtx.safeSend(ctx.win, 'events:shortcutAction', 'open-routing');
       } else if (targetView === 'settings') {
@@ -553,6 +563,7 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      backgroundThrottling: true,
     },
   });
 
@@ -585,8 +596,10 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
   const pendingPermissionIds = new Set<string>();
 
   const tm = new TabManager(win, () => getRuntimeNodes(mainCtx), {
-    enableSpareTab: !mainCtx.isSmokeTest,
+    enableSpareTab: !mainCtx.isSmokeTest && mainCtx.getPerformanceProfile().enableSpareTab,
     getBrowserSettings: () => mainCtx.store.getBrowserSettings(),
+    getPerformanceProfile: () => mainCtx.getPerformanceProfile(),
+    ensureProxyCoreReady: () => mainCtx.ensureBrowserCoreRunning(),
     onProxyFallbackWarning: (requestedTargetId) => {
       mainCtx.appendAppLog(
         'warn',
@@ -669,6 +682,101 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
   const wcId = win.webContents.id;
   mainCtx.windows.set(wcId, ctx);
 
+  // Release offscreen GPU compositor surfaces & spare renderers when minimized
+  // or hidden to tray, and destroy the hidden tray window after a grace period
+  // to reclaim the entire UI renderer + GPU process (~150-300 MB RAM).
+  let trayDestroyTimer: NodeJS.Timeout | null = null;
+  const clearTrayDestroyTimer = () => {
+    if (trayDestroyTimer) {
+      clearTimeout(trayDestroyTimer);
+      trayDestroyTimer = null;
+    }
+  };
+  const scheduleTrayWindowRelease = (delayMs?: number) => {
+    clearTrayDestroyTimer();
+    if (mainCtx.isSmokeTest || Boolean(mainCtx.capturePreviewDir) || !appTray) return;
+    const waitMs = Math.max(
+      10_000,
+      delayMs ?? mainCtx.getPerformanceProfile().trayDestroyWindowDelayMs,
+    );
+    trayDestroyTimer = setTimeout(() => {
+      trayDestroyTimer = null;
+      if (win.isDestroyed()) return;
+      const settings = mainCtx.store?.getBrowserSettings();
+      const mediaState = tm.hasActiveMediaOrDownloads();
+      const recentAgentCutoff = Date.now() - 120_000;
+      const hasRecentAgentActivity = Boolean(
+        mainCtx.agentServer
+          ?.getConnectedAgents()
+          .some((agent) => agent.lastSeenAt >= recentAgentCutoff),
+      );
+      const canDestroy = shouldDestroyHiddenWindowInTray({
+        enabled: settings?.releaseWindowInTray !== false,
+        keepRunningInBackground: settings?.keepRunningInBackground !== false,
+        hasTray: Boolean(appTray),
+        isAutomatedRun: mainCtx.isSmokeTest || Boolean(mainCtx.capturePreviewDir),
+        isForceQuitting: mainCtx.isForceQuitting,
+        isVisible: win.isVisible(),
+        hasAudibleTab: mediaState.hasAudibleTab,
+        hasActiveDownload: mediaState.hasActiveDownload,
+        hasRecentAgentActivity,
+      });
+      if (!canDestroy) {
+        // Still hidden in tray, just protected by active audio/download/AI: re-check later.
+        if (
+          !win.isVisible() &&
+          settings?.releaseWindowInTray !== false &&
+          settings?.keepRunningInBackground !== false &&
+          Boolean(appTray) &&
+          !mainCtx.isForceQuitting
+        ) {
+          scheduleTrayWindowRelease(60_000);
+        }
+        return;
+      }
+      // Capture in-session tabs before tearing down the BrowserWindow so clicking
+      // the tray icon brings every tab back seamlessly (as 0-RAM sleeping tabs).
+      trayReleasedSession = buildSessionSnapshot(ctx);
+      persistSessionSnapshot(mainCtx);
+      mainCtx.store?.flush();
+      mainCtx.appendAppLog(
+        'info',
+        '窗口已在托盘闲置超时，已自动释放界面与 GPU 内存（软件分流保持后台运行，点击托盘图标随时恢复）',
+      );
+      win.destroy();
+    }, waitMs);
+    trayDestroyTimer.unref?.();
+  };
+
+  const handleWindowHidden = () => {
+    tm.onWindowHidden();
+    mainCtx.syncWindowVisibility();
+    // Only schedule full window destruction when hidden to system tray (not taskbar minimize).
+    if (!win.isDestroyed() && !win.isVisible()) {
+      scheduleTrayWindowRelease();
+    }
+  };
+  const handleWindowMinimized = () => {
+    tm.onWindowHidden();
+    mainCtx.syncWindowVisibility();
+  };
+  const handleWindowShown = () => {
+    clearTrayDestroyTimer();
+    tm.onWindowShown(ctx.activeView === 'browser');
+    mainCtx.flushWindowOnVisible(ctx);
+  };
+  win.on('hide', handleWindowHidden);
+  win.on('minimize', handleWindowMinimized);
+  win.on('show', handleWindowShown);
+  win.on('restore', handleWindowShown);
+  if (options?.show === false) {
+    tm.onWindowHidden();
+    if (appTray) {
+      scheduleTrayWindowRelease();
+    }
+  }
+  mainCtx.syncWindowVisibility();
+
   win.webContents.on('before-input-event', (event, input) => {
     const action = matchShortcutInput(input, process.platform);
     if (!action) return;
@@ -704,6 +812,7 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
   });
 
   win.on('closed', () => {
+    clearTrayDestroyTimer();
     if (historyBroadcastTimer) {
       clearTimeout(historyBroadcastTimer);
       historyBroadcastTimer = null;
@@ -724,6 +833,8 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
     lastShortcutByWindow.delete(ctx.id);
     tm.destroy();
     mainCtx.windows.delete(wcId);
+    mainCtx.syncWindowVisibility();
+    mainCtx.scheduleBrowserCoreIdleCheck(15_000);
   });
 
   await win.loadFile(resolveRendererHtml());
@@ -736,6 +847,7 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
     if (mainCtx.bootCoreTask) await mainCtx.bootCoreTask.catch(() => {});
     const session = options!.restoreSession!;
     const activeIndex = Math.min(Math.max(0, session.activeIndex), session.tabs.length - 1);
+    const startHidden = options?.show === false;
     let activeId: string | null = null;
     // Count restored tabs per profile and update the store once after the loop:
     // rewriting the whole profile list for every tab is wasteful during restore.
@@ -743,9 +855,14 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
     for (let index = 0; index < session.tabs.length; index += 1) {
       const record = session.tabs[index];
       const profile = mainCtx.resolveProfileForTab(record.profileId);
+      const isBackground = index !== activeIndex;
       try {
+        // Lazy session restore: only materialize the active tab on a visible
+        // window; background tabs (and all tabs when launching minimized to
+        // tray) stay sleeping at 0 MB RAM until clicked.
         const created = await tm.createTab({
           url: record.url,
+          title: record.title,
           nodeId: record.nodeId,
           ...(record.partition ? { partition: record.partition } : {}),
           ...(typeof record.fingerprintProtection === 'boolean'
@@ -754,7 +871,8 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
           ...(typeof record.zoomFactor === 'number' ? { zoomFactor: record.zoomFactor } : {}),
           ...(profile?.fingerprint ? { fingerprint: profile.fingerprint } : {}),
           ...(record.profileId ? { profileId: record.profileId } : {}),
-          background: index !== activeIndex,
+          background: isBackground,
+          lazy: startHidden || isBackground,
         });
         if (record.profileId) {
           profileUsage.set(record.profileId, (profileUsage.get(record.profileId) ?? 0) + 1);
@@ -767,7 +885,7 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
         );
       }
     }
-    if (activeId) tm.activateTab(activeId);
+    if (activeId && !startHidden) tm.activateTab(activeId);
     if (profileUsage.size > 0) {
       const now = Date.now();
       mainCtx.store.setProfiles(

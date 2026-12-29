@@ -7,6 +7,11 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
+import {
+  buildSingboxMemoryEnv,
+  resolveRuntimePerformanceProfile,
+  type RuntimePerformanceProfile,
+} from '../../shared/performanceProfile';
 import type {
   AppRouteRule,
   ClashApiEndpoint,
@@ -23,8 +28,10 @@ import {
   computeCountryAutoPorts,
   stringifySingboxConfig,
   validateOutboundNodeForSingbox,
+  type CnRuleSetPaths,
   type SingboxConfig,
 } from './configBuilder';
+import { ClashApiClient, inspectTunBlindWindowConnections } from './clashApiClient';
 
 /**
  * sing-box process supervisor.
@@ -65,6 +72,10 @@ export interface SingboxManagerOptions {
   userDataDir?: string;
   /** Override the directory containing `tun-helper.cjs`. */
   scriptsDir?: string;
+  /** Override the directory containing offline sing-box `.srs` rule-sets. */
+  rulesetsDir?: string;
+  /** Live performance profile provider for Go GC / memory limits. */
+  getPerformanceProfile?: () => RuntimePerformanceProfile;
   /** How long to wait for the elevated TUN helper to publish its status file. */
   tunStartTimeoutMs?: number;
 }
@@ -148,17 +159,21 @@ export function detectRivalProxyClientFromTasklistCsv(csv: string): string | nul
  * seconds of staleness is harmless: the check exists to avoid stealing a port
  * from a client that is already running, not to race one that starts mid-reload.
  */
-const RIVAL_PROBE_CACHE_MS = 5_000;
+const RIVAL_PROBE_CACHE_MS = 30_000;
 
 let rivalProbeCache: { at: number; rivals: string[] } | null = null;
+let rivalProbeInFlight: Promise<string[]> | null = null;
 
-/** Runs `tasklist` once (asynchronously, briefly cached) and reports all running rival proxy clients. */
+/** Runs `tasklist` once (asynchronously, cached & deduplicated) and reports all running rival proxy clients. */
 export function detectRivalProxyClients(force = false): Promise<string[]> {
   if (process.platform !== 'win32') return Promise.resolve([]);
   if (!force && rivalProbeCache && Date.now() - rivalProbeCache.at < RIVAL_PROBE_CACHE_MS) {
     return Promise.resolve([...rivalProbeCache.rivals]);
   }
-  return new Promise((resolve) => {
+  if (!force && rivalProbeInFlight) {
+    return rivalProbeInFlight.then((list) => [...list]);
+  }
+  const task = new Promise<string[]>((resolve) => {
     try {
       execFile(
         'tasklist.exe',
@@ -177,7 +192,13 @@ export function detectRivalProxyClients(force = false): Promise<string[]> {
     } catch {
       resolve([]);
     }
+  }).finally(() => {
+    if (rivalProbeInFlight === task) {
+      rivalProbeInFlight = null;
+    }
   });
+  rivalProbeInFlight = task;
+  return task;
 }
 
 /** Runs `tasklist` once (asynchronously, briefly cached) and reports the first rival proxy client. */
@@ -506,6 +527,38 @@ function resolveScriptsDir(explicit?: string): string {
   return existingDir ?? dirs[0] ?? path.join(process.cwd(), 'scripts');
 }
 
+function resolveRulesetsDir(explicit?: string): string {
+  if (explicit) return explicit;
+
+  const roots = appRootCandidates();
+  const packagedResources = resourcesPath();
+  if (packagedResources) {
+    roots.push(packagedResources);
+  }
+
+  const dirs = roots.map((root) => path.join(root, 'rulesets'));
+  const withRuleset = dirs.find((dir) => {
+    try {
+      return (
+        fs.existsSync(path.join(dir, 'geoip-cn.srs')) ||
+        fs.existsSync(path.join(dir, 'geosite-cn.srs'))
+      );
+    } catch {
+      return false;
+    }
+  });
+  if (withRuleset) return withRuleset;
+
+  const existingDir = dirs.find((dir) => {
+    try {
+      return fs.statSync(dir).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  return existingDir ?? dirs[0] ?? path.join(process.cwd(), 'rulesets');
+}
+
 function writeFileAtomic(target: string, content: string): void {
   const dir = path.dirname(target);
   fs.mkdirSync(dir, { recursive: true });
@@ -733,6 +786,8 @@ export class SingboxManager {
   private readonly singboxPath: string;
   private readonly userDataDir: string;
   private readonly scriptsDir: string;
+  private readonly rulesetsDir: string;
+  private readonly getPerformanceProfileCallback?: () => RuntimePerformanceProfile;
   private readonly tunStartTimeoutMs: number;
 
   private readonly browserConfigPath: string;
@@ -773,6 +828,11 @@ export class SingboxManager {
   private forwardingGuardAt = 0;
   private logTailTimer?: NodeJS.Timeout;
   private logTailOffset = 0;
+  private logTailInFlight = false;
+  private uiVisible = true;
+  private readonly clashApiClient = new ClashApiClient();
+  private tunGeneration = 0;
+  private blindWindowTimer?: NodeJS.Timeout;
   private shuttingDown = false;
   /** Serialized lifecycle queues (see `enqueue`). */
   private tunQueue: Promise<unknown> = Promise.resolve();
@@ -795,6 +855,8 @@ export class SingboxManager {
     this.userDataDir = resolveUserDataDir(options.userDataDir);
     this.singboxPath = resolveSingboxPath(options.singboxPath);
     this.scriptsDir = resolveScriptsDir(options.scriptsDir);
+    this.rulesetsDir = resolveRulesetsDir(options.rulesetsDir);
+    this.getPerformanceProfileCallback = options.getPerformanceProfile;
     this.tunStartTimeoutMs =
       Number.isFinite(options.tunStartTimeoutMs) && (options.tunStartTimeoutMs as number) > 0
         ? (options.tunStartTimeoutMs as number)
@@ -855,8 +917,25 @@ export class SingboxManager {
     return this.singboxPath;
   }
 
+  private resolveCnRuleSetPaths(): CnRuleSetPaths | undefined {
+    const geoipCandidate = path.join(this.rulesetsDir, 'geoip-cn.srs');
+    const geositeCandidate = path.join(this.rulesetsDir, 'geosite-cn.srs');
+    const geoipCnPath = fs.existsSync(geoipCandidate) ? geoipCandidate : undefined;
+    const geositeCnPath = fs.existsSync(geositeCandidate) ? geositeCandidate : undefined;
+    if (!geoipCnPath && !geositeCnPath) return undefined;
+    return {
+      ...(geoipCnPath ? { geoipCnPath } : {}),
+      ...(geositeCnPath ? { geositeCnPath } : {}),
+    };
+  }
+
   getTunConfigPreview(nodes: ProxyNode[], rules: AppRouteRule[], tunSettings: TunSettings): string {
-    return stringifySingboxConfig(buildTunConfig(nodes, rules, tunSettings));
+    const cnRuleSetPaths = this.resolveCnRuleSetPaths();
+    return stringifySingboxConfig(
+      buildTunConfig(nodes, rules, tunSettings, process.platform, {
+        ...(cnRuleSetPaths ? { cnRuleSetPaths } : {}),
+      })
+    );
   }
 
   /** Live Clash API endpoints for the running cores (`null` when a core is stopped). */
@@ -1427,6 +1506,7 @@ export class SingboxManager {
     this.status.adoptedProxyPorts = [...adoptPorts];
 
     const clashApi = await this.allocateClashApiEndpoint();
+    const cnRuleSetPaths = this.resolveCnRuleSetPaths();
     const config = buildTunConfig(
       nodes,
       rules,
@@ -1436,6 +1516,7 @@ export class SingboxManager {
         ...SingboxManager.clashApiOptions(clashApi),
         cacheFilePath: path.join(this.userDataDir, 'tun-cache.db'),
         hostIpv6Available: detectHostGlobalIpv6(),
+        ...(cnRuleSetPaths ? { cnRuleSetPaths } : {}),
         ...(this.macDirectDnsServer ? { directDnsServer: this.macDirectDnsServer } : {}),
         ...(adoptPorts.length > 0 ? { adoptProxyPorts: adoptPorts } : {}),
       }
@@ -1490,6 +1571,7 @@ export class SingboxManager {
       );
     }
     this.appendLog('tun-core', 'info', 'TUN 内核已启动');
+    this.startTunBlindWindowSweep(clashApi);
     this.emitStatus();
     return this.getStatus();
   }
@@ -1511,6 +1593,7 @@ export class SingboxManager {
             tunSettings.adoptProxyPorts !== false
           );
 
+    const cnRuleSetPaths = this.resolveCnRuleSetPaths();
     const config = buildTunConfig(
       nodes,
       rules,
@@ -1520,6 +1603,7 @@ export class SingboxManager {
         ...SingboxManager.clashApiOptions(clashApi),
         cacheFilePath: path.join(this.userDataDir, 'tun-cache.db'),
         hostIpv6Available: detectHostGlobalIpv6(),
+        ...(cnRuleSetPaths ? { cnRuleSetPaths } : {}),
         ...(this.macDirectDnsServer ? { directDnsServer: this.macDirectDnsServer } : {}),
         ...(adoptPorts.length > 0 ? { adoptProxyPorts: adoptPorts } : {}),
       }
@@ -1564,6 +1648,7 @@ export class SingboxManager {
         this.status.adoptedProxyPorts = [...adoptPorts];
         await this.flushSystemDnsCache();
         this.appendLog('tun-core', 'info', 'TUN 配置已热重载');
+        this.startTunBlindWindowSweep(clashApi);
         return this.getStatus();
       }
 
@@ -1579,6 +1664,7 @@ export class SingboxManager {
   }
 
   private async stopTunUnlocked(): Promise<CoreStatus> {
+    this.stopTunBlindWindowSweep();
     const mode = this.tunMode;
     this.tunMode = 'none';
     this.tunClashApi = null;
@@ -1863,6 +1949,7 @@ export class SingboxManager {
       );
     }
 
+    const perfProfile = this.currentPerformanceProfile();
     const token = crypto.randomBytes(32).toString('hex');
     const session = {
       token,
@@ -1871,6 +1958,7 @@ export class SingboxManager {
       configPath: this.tunConfigPath,
       logPath: this.tunLogPath,
       statusFile: this.statusFile,
+      singboxEnv: buildSingboxMemoryEnv(perfProfile, 'tun'),
       ...(process.platform === 'darwin'
         ? {
             macTunDns: TUN_DNS_ADDRESS,
@@ -2114,7 +2202,8 @@ export class SingboxManager {
   /** Prefer a real node.exe so no env juggling is needed inside the elevated process. */
   private buildNodeLauncherScript(nodeExe: string, helperPath: string, sessionPath: string): string {
     const quote = SingboxManager.psQuote;
-    const argList = `${quote(`"${helperPath}"`)}, ${quote(`"${sessionPath}"`)}`;
+    const maxOldSpace = this.currentPerformanceProfile().tunHelperMaxOldSpaceMb;
+    const argList = `${quote(`--max-old-space-size=${maxOldSpace}`)}, ${quote(`"${helperPath}"`)}, ${quote(`"${sessionPath}"`)}`;
     return [
       '$ErrorActionPreference = "Stop"',
       `Start-Process -FilePath ${quote(nodeExe)} -ArgumentList ${argList} -Verb RunAs -WindowStyle Hidden`,
@@ -2128,9 +2217,11 @@ export class SingboxManager {
    */
   private buildCmdLauncherScript(helperPath: string, sessionPath: string): string {
     const quote = SingboxManager.psQuote;
+    const maxOldSpace = this.currentPerformanceProfile().tunHelperMaxOldSpaceMb;
     const batLines = [
       '@echo off',
       'set ELECTRON_RUN_AS_NODE=1',
+      `set NODE_OPTIONS=--max-old-space-size=${maxOldSpace}`,
       `"${process.execPath}" "${helperPath}" "${sessionPath}"`,
       '',
     ];
@@ -2404,12 +2495,38 @@ export class SingboxManager {
     }
   }
 
+  private currentPerformanceProfile(): RuntimePerformanceProfile {
+    if (this.getPerformanceProfileCallback) {
+      return this.getPerformanceProfileCallback();
+    }
+    return resolveRuntimePerformanceProfile(undefined, {
+      totalMemBytes: os.totalmem(),
+      cpuCount: Math.max(1, os.cpus()?.length || 1),
+    });
+  }
+
+  /**
+   * Notifies the core manager whether any UI window is currently visible.
+   * When hidden to the tray, the TUN log tail slows to 10s so idle wakeups
+   * and disk stats drop to near-zero; showing a window drains immediately.
+   */
+  setUiVisible(visible: boolean): void {
+    const next = Boolean(visible);
+    if (this.uiVisible === next) return;
+    this.uiVisible = next;
+    if (this.logTailTimer) {
+      this.startLogTail();
+    }
+  }
+
   private spawnCore(args: string[], source: LogEntry['source']): ChildProcess {
     this.appendLog(source, 'info', `启动: ${path.basename(this.singboxPath)} ${args.join(' ')}`);
+    const role = source === 'tun-core' ? 'tun' : 'browser';
+    const goMemEnv = buildSingboxMemoryEnv(this.currentPerformanceProfile(), role);
     const child = spawn(this.singboxPath, args, {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: process.env,
+      env: { ...process.env, ...goMemEnv },
     });
 
     attachLineReader(child.stdout, (line) => {
@@ -2457,8 +2574,11 @@ export class SingboxManager {
 
   private startLogTail(): void {
     this.stopLogTail();
-    this.drainTunLog();
-    const timer = setInterval(() => this.drainTunLog(), 500);
+    void this.drainTunLog();
+    const intervalMs = this.uiVisible ? 2000 : 10_000;
+    const timer = setInterval(() => {
+      void this.drainTunLog();
+    }, intervalMs);
     timer.unref?.();
     this.logTailTimer = timer;
   }
@@ -2470,50 +2590,56 @@ export class SingboxManager {
     }
   }
 
-  /** The elevated helper owns the log file; mirror new lines into the app log ring buffer. */
-  private drainTunLog(): void {
+  /** The elevated helper owns the log file; mirror new lines asynchronously into the ring buffer. */
+  private async drainTunLog(): Promise<void> {
+    if (this.logTailInFlight) return;
+    this.logTailInFlight = true;
     try {
-      if (!fs.existsSync(this.tunLogPath)) return;
-      const stat = fs.statSync(this.tunLogPath);
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(this.tunLogPath);
+      } catch {
+        return;
+      }
       if (stat.size < this.logTailOffset) this.logTailOffset = 0;
       if (stat.size <= this.logTailOffset) return;
 
       const maxReadBytes = 64 * 1024;
       const startedSkipping = stat.size - this.logTailOffset > maxReadBytes;
       // If the backlog is larger than the per-tick budget, skip old data
-      // instead of reading megabytes into memory on the main thread and
-      // blocking the UI; the newest 64 KB is what matters for the log view.
+      // instead of reading megabytes into memory; the newest 64 KB is what matters.
       const start = startedSkipping
         ? stat.size - maxReadBytes
         : this.logTailOffset;
       const length = stat.size - start;
       const buffer = Buffer.alloc(length);
-      const fd = fs.openSync(this.tunLogPath, 'r');
+      const handle = await fs.promises.open(this.tunLogPath, 'r');
+      let bytesRead = 0;
       try {
-        fs.readSync(fd, buffer, 0, length, start);
+        const res = await handle.read(buffer, 0, length, start);
+        bytesRead = res.bytesRead;
       } finally {
-        fs.closeSync(fd);
+        await handle.close();
       }
+      if (bytesRead <= 0) return;
+      const slice = bytesRead < length ? buffer.subarray(0, bytesRead) : buffer;
 
       let contentStart = 0;
       if (startedSkipping) {
-        const firstNewline = buffer.indexOf(0x0a);
+        const firstNewline = slice.indexOf(0x0a);
         if (firstNewline < 0) {
-          // No complete line in the skipped window yet; retry the same window.
           this.logTailOffset = start;
           return;
         }
         contentStart = firstNewline + 1;
       }
-      const lastNewline = buffer.lastIndexOf(0x0a);
+      const lastNewline = slice.lastIndexOf(0x0a);
       if (lastNewline < contentStart) {
-        // Keep the offset at the last complete line so a half-written line is
-        // never emitted now and then duplicated on the next tick.
         if (startedSkipping) this.logTailOffset = start + contentStart;
         return;
       }
 
-      const chunk = buffer.subarray(contentStart, lastNewline).toString('utf8');
+      const chunk = slice.subarray(contentStart, lastNewline).toString('utf8');
       this.logTailOffset = start + lastNewline + 1;
 
       for (const line of chunk.split(/\r?\n/)) {
@@ -2522,6 +2648,8 @@ export class SingboxManager {
       }
     } catch {
       // log tailing is best effort
+    } finally {
+      this.logTailInFlight = false;
     }
   }
 
@@ -2588,6 +2716,97 @@ export class SingboxManager {
         this.appendLog('tun-core', 'warn', `自动关闭网卡转发失败: ${errorMessage(err)}`);
       }
     })();
+  }
+
+  private stopTunBlindWindowSweep(): void {
+    this.tunGeneration += 1;
+    if (this.blindWindowTimer) {
+      clearTimeout(this.blindWindowTimer);
+      this.blindWindowTimer = undefined;
+    }
+  }
+
+  /**
+   * Works around sing-box's Windows startup `isLocalSource` interface-cache
+   * race: for the first ~1-15s after `PrismXTUN` is created, `InterfaceFinder`
+   * may not yet contain `172.19.0.1`, causing `sing-box` to skip process lookup
+   * (`processPath == ""`) and pin early long-lived sockets (WeChat, Edge,
+   * Chrome) onto `route.final`.
+   *
+   * Polls `/connections` briefly after start/reload; once process lookup comes
+   * online (a non-loopback TUN connection carries `processPath`), closes ONLY
+   * those blind-window empty-process connections so apps reconnect cleanly onto
+   * their configured per-app outbounds.
+   */
+  private startTunBlindWindowSweep(endpoint: ClashApiEndpoint): void {
+    this.stopTunBlindWindowSweep();
+    if (process.platform !== 'win32') return;
+
+    const generation = this.tunGeneration;
+    const startedAtMs = Date.now();
+    const pollIntervalMs = 1500;
+    const maxDurationMs = 35_000;
+    let followupScheduled = false;
+
+    const scheduleNext = (delayMs: number): void => {
+      if (this.tunGeneration !== generation || this.shuttingDown) return;
+      const timer = setTimeout(() => {
+        if (this.blindWindowTimer === timer) {
+          this.blindWindowTimer = undefined;
+        }
+        void runTick();
+      }, delayMs);
+      timer.unref?.();
+      this.blindWindowTimer = timer;
+    };
+
+    const runTick = async (): Promise<void> => {
+      if (
+        this.tunGeneration !== generation ||
+        this.shuttingDown ||
+        !this.status.tunRunning ||
+        !this.tunClashApi ||
+        this.tunClashApi.port !== endpoint.port
+      ) {
+        return;
+      }
+
+      const elapsed = Date.now() - startedAtMs;
+      const rawConnections = await this.clashApiClient.fetchRawConnections(endpoint).catch(() => null);
+      if (this.tunGeneration !== generation || this.shuttingDown) return;
+
+      if (rawConnections) {
+        const inspection = inspectTunBlindWindowConnections(rawConnections, {
+          startedAtMs,
+          maxWindowMs: maxDurationMs,
+        });
+        if (inspection.processLookupReady) {
+          if (inspection.emptyProcessConnectionIds.length > 0) {
+            await Promise.all(
+              inspection.emptyProcessConnectionIds.map((id) =>
+                this.clashApiClient.closeConnection(endpoint, id).catch(() => {})
+              )
+            );
+            this.appendLog(
+              'tun-core',
+              'info',
+              `TUN 进程识别就绪，已自动重置 ${inspection.emptyProcessConnectionIds.length} 条启动盲窗期未识别进程连接`
+            );
+          }
+          if (!followupScheduled) {
+            followupScheduled = true;
+            scheduleNext(2500);
+          }
+          return;
+        }
+      }
+
+      if (elapsed + pollIntervalMs <= maxDurationMs) {
+        scheduleNext(pollIntervalMs);
+      }
+    };
+
+    scheduleNext(2500);
   }
 
   private emitStatus(): void {

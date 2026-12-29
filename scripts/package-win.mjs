@@ -96,6 +96,12 @@ try {
     path.join(scriptsDir, 'mcp-server.cjs')
   );
 
+  const rulesetsSrc = path.join(root, 'rulesets');
+  if (fs.existsSync(rulesetsSrc)) {
+    const rulesetsDest = path.join(stagingDir, 'resources', 'rulesets');
+    fs.cpSync(rulesetsSrc, rulesetsDest, { recursive: true });
+  }
+
   const icoSrc = path.join(root, 'docs', 'assets', 'prismx.ico');
   if (fs.existsSync(icoSrc)) {
     fs.copyFileSync(icoSrc, path.join(stagingDir, 'PrismX.ico'));

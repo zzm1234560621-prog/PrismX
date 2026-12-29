@@ -155,6 +155,7 @@ const api: ElectronAPI = {
   reorderTabs: (fromIndex: number, toIndex: number) =>
     ipcRenderer.invoke('tabs:reorder', fromIndex, toIndex),
   showTabContextMenu: (tabId: string) => ipcRenderer.invoke('tabs:showContextMenu', tabId),
+  sleepInactiveTabs: () => ipcRenderer.invoke('tabs:sleepInactive'),
 
   // Chrome / Zip Extensions
   installExtensionZip: (zipPath?: string) => ipcRenderer.invoke('extensions:installZip', zipPath),

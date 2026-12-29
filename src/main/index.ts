@@ -5,10 +5,11 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { app, BrowserWindow, dialog, powerMonitor, safeStorage, session } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, powerMonitor, safeStorage, session } from 'electron';
 
 import { extractCountryCode, resolveTargetNode } from '../shared/countryGroups';
 import { sanitizeChromeUserAgent } from '../shared/fingerprintProfile';
+import { resolveRuntimePerformanceProfile, type RuntimePerformanceProfile } from '../shared/performanceProfile';
 import type {
   AgentActionLogEntry,
   AgentServerStatus,
@@ -16,11 +17,13 @@ import type {
   AppStateSnapshot,
   BatchTestProgress,
   BrowserProfile,
+  BrowserSettings,
   ConnectedAgentInfo,
   DownloadItem,
   InstalledExtension,
   LogEntry,
   PermissionRequestPayload,
+  PerformanceRuntimeInfo,
   SecretStorageInfo,
 } from '../shared/types';
 import { AgentControlServer } from './agent/agentServer';
@@ -45,13 +48,12 @@ import { applyAutoLaunchSetting, isLaunchedMinimized } from './system/autoLaunch
 import { describeSecretStorage } from './system/secretStorage';
 import { getInstalledApps, registerAppsIpc } from './ipc/apps';
 import { disposeAppUpdater, initAppUpdater, registerSystemIpc, startUpdateScheduler, syncAllSessionsExtensions } from './ipc/system';
-import { assertAssetConcurrency, clearStartupHealthTimer, recoverTunAfterResume, expireAssets, findAssetByRuntimeId, getRuntimeNodes, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, registerRouterIpc, restoreTunAfterLaunch, startAssetAutoRotation, startBrowserCoreSafely, stopAssetAutoRotation } from './ipc/router';
+import { assertAssetConcurrency, clearStartupHealthTimer, ensureBrowserCoreRunning, expireAssets, findAssetByRuntimeId, getRuntimeNodes, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, recoverTunAfterResume, registerRouterIpc, restoreTunAfterLaunch, scheduleBrowserCoreIdleCheck, startAssetAutoRotation, startBrowserCoreSafely, stopAssetAutoRotation, stopBrowserCoreIdleMonitor } from './ipc/router';
 import { registerBrowserIpc } from './ipc/browser';
 import { createBrowserWindow, destroyTray, hasTray, initSystemTray, persistSessionSnapshot, pruneStalePartitions, refreshSystemTray, resolveRendererHtml, restoreOrCreateMainWindow, setupApplicationMenu } from './system/appShell';
 
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
-app.commandLine.appendSwitch('enable-smooth-scrolling');
 app.commandLine.appendSwitch('enable-features', 'BackForwardCache,ParallelDownloading');
 
 const isSmokeTest =
@@ -59,13 +61,13 @@ const isSmokeTest =
   process.env.PRISMX_SMOKE_TEST === '1' ||
   process.env.MULTIROUTE_SMOKE_TEST === '1';
 
-if (!isSmokeTest) {
-  app.commandLine.appendSwitch('enable-gpu-rasterization');
-  app.commandLine.appendSwitch('enable-zero-copy');
-}
-
 const captureArg = process.argv.find((a) => a.startsWith('--capture-preview='));
 const capturePreviewDir = captureArg ? captureArg.slice('--capture-preview='.length) : null;
+
+const hostHardware = {
+  totalMemBytes: os.totalmem(),
+  cpuCount: Math.max(1, os.cpus()?.length || 1),
+};
 
 function formatErrorDetail(err: unknown): string {
   if (err instanceof Error) return err.stack || `${err.name}: ${err.message}`;
@@ -148,34 +150,66 @@ function migrateLegacyUserData(userDataDir: string): void {
   }
 }
 
-function readBootAiSettings(): AiAgentSettings {
-  const defaults = createDefaultAiSettings();
+function readBootSettings(): { ai: AiAgentSettings; browser: Partial<BrowserSettings> } {
+  const defaultAi = createDefaultAiSettings();
   try {
     const userDataDir = app.getPath('userData');
     migrateLegacyUserData(userDataDir);
     const statePath = path.join(userDataDir, 'state.json');
-    if (!fs.existsSync(statePath)) return defaults;
-    const raw = JSON.parse(fs.readFileSync(statePath, 'utf8')) as { aiSettings?: Partial<AiAgentSettings> };
-    const ai = raw?.aiSettings;
-    if (!ai || typeof ai !== 'object') return defaults;
+    if (!fs.existsSync(statePath)) return { ai: defaultAi, browser: {} };
+    const raw = JSON.parse(fs.readFileSync(statePath, 'utf8')) as {
+      aiSettings?: Partial<AiAgentSettings>;
+      browserSettings?: Partial<BrowserSettings>;
+    };
+    const aiRaw = raw?.aiSettings;
+    const browser = raw?.browserSettings && typeof raw.browserSettings === 'object' ? raw.browserSettings : {};
+    if (!aiRaw || typeof aiRaw !== 'object') return { ai: defaultAi, browser };
     return {
-      ...defaults,
-      ...ai,
-      apiPort:
-        typeof ai.apiPort === 'number' && ai.apiPort >= 1024 && ai.apiPort <= 65535
-          ? Math.trunc(ai.apiPort)
-          : defaults.apiPort,
-      cdpPort:
-        typeof ai.cdpPort === 'number' && ai.cdpPort >= 1024 && ai.cdpPort <= 65535
-          ? Math.trunc(ai.cdpPort)
-          : defaults.cdpPort,
+      ai: {
+        ...defaultAi,
+        ...aiRaw,
+        apiPort:
+          typeof aiRaw.apiPort === 'number' && aiRaw.apiPort >= 1024 && aiRaw.apiPort <= 65535
+            ? Math.trunc(aiRaw.apiPort)
+            : defaultAi.apiPort,
+        cdpPort:
+          typeof aiRaw.cdpPort === 'number' && aiRaw.cdpPort >= 1024 && aiRaw.cdpPort <= 65535
+            ? Math.trunc(aiRaw.cdpPort)
+            : defaultAi.cdpPort,
+      },
+      browser,
     };
   } catch {
-    return defaults;
+    return { ai: defaultAi, browser: {} };
   }
 }
 
-const bootAiSettings = !isSmokeTest && !capturePreviewDir ? readBootAiSettings() : createDefaultAiSettings();
+const bootSettings =
+  !isSmokeTest && !capturePreviewDir ? readBootSettings() : { ai: createDefaultAiSettings(), browser: {} };
+const bootAiSettings = bootSettings.ai;
+const bootPerfProfile = resolveRuntimePerformanceProfile(bootSettings.browser, hostHardware);
+const bootHardwareAccelerationActive = !bootPerfProfile.disableHardwareAcceleration;
+
+// Apply Chromium memory & GPU footprint controls before app.ready:
+// Avoid forced `enable-gpu-rasterization` / `enable-zero-copy` which previously
+// bloated PrismX's GPU process to 300-400 MB on desktop & integrated GPUs.
+if (!isSmokeTest && !capturePreviewDir) {
+  if (bootPerfProfile.disableHardwareAcceleration) {
+    app.disableHardwareAcceleration();
+  }
+  if (!bootPerfProfile.reducedVisualEffects) {
+    app.commandLine.appendSwitch('enable-smooth-scrolling');
+  }
+  app.commandLine.appendSwitch('disk-cache-size', String(bootPerfProfile.diskCacheSizeBytes));
+  app.commandLine.appendSwitch('media-cache-size', String(bootPerfProfile.mediaCacheSizeBytes));
+  if (bootPerfProfile.rendererProcessLimit > 0) {
+    app.commandLine.appendSwitch('renderer-process-limit', String(bootPerfProfile.rendererProcessLimit));
+  }
+  if (bootPerfProfile.v8MaxOldSpaceMb > 0) {
+    app.commandLine.appendSwitch('js-flags', `--max-old-space-size=${bootPerfProfile.v8MaxOldSpaceMb}`);
+  }
+}
+
 const cdpBootState = {
   enabled: bootAiSettings.cdpEnabled,
   port: bootAiSettings.cdpPort,
@@ -261,6 +295,9 @@ const mainCtx: MainCtx = {
   requireTabWebContents,
   buildSnapshot,
   buildDefaultAgentStatus,
+  getPerformanceProfile: getCurrentPerformanceProfile,
+  syncWindowVisibility,
+  flushWindowOnVisible,
   safeSend,
   sendToAllWindows,
   broadcastState,
@@ -269,6 +306,8 @@ const mainCtx: MainCtx = {
   appendAppLog,
   getRuntimeNodes: () => getRuntimeNodes(mainCtx),
   startBrowserCoreSafely: () => startBrowserCoreSafely(mainCtx),
+  ensureBrowserCoreRunning: () => ensureBrowserCoreRunning(mainCtx),
+  scheduleBrowserCoreIdleCheck: (delayMs) => scheduleBrowserCoreIdleCheck(mainCtx, delayMs),
   ensureTargetExitIpInBackground,
   ensureTargetFreshInBackground,
   resolveProfileForTab,
@@ -328,6 +367,60 @@ function buildConnectedAgents(): ConnectedAgentInfo[] {
  */
 let secretStorageInfo: SecretStorageInfo = { available: false, backend: 'none', insecure: false };
 
+function getCurrentPerformanceProfile(): RuntimePerformanceProfile {
+  const settings = store ? store.getBrowserSettings() : bootSettings.browser;
+  return resolveRuntimePerformanceProfile(settings, hostHardware);
+}
+
+function buildPerformanceRuntimeInfo(): PerformanceRuntimeInfo {
+  const profile = getCurrentPerformanceProfile();
+  return {
+    effectiveMode: profile.effectiveMode,
+    autoDetectedLite: profile.autoDetectedLite,
+    totalMemoryGb: Math.round((hostHardware.totalMemBytes / (1024 * 1024 * 1024)) * 10) / 10,
+    cpuCount: hostHardware.cpuCount,
+    hardwareAccelerationActive: bootHardwareAccelerationActive,
+  };
+}
+
+function isWindowVisuallyActive(win: BrowserWindow): boolean {
+  if (win.isDestroyed()) return false;
+  try {
+    return win.isVisible() && !win.isMinimized();
+  } catch {
+    return false;
+  }
+}
+
+function syncWindowVisibility(): void {
+  let anyVisible = false;
+  for (const ctx of windows.values()) {
+    if (isWindowVisuallyActive(ctx.win)) {
+      anyVisible = true;
+      break;
+    }
+  }
+  singbox?.setUiVisible(anyVisible);
+}
+
+function flushWindowOnVisible(ctx: WindowContext): void {
+  syncWindowVisibility();
+  if (!ctx || ctx.win.isDestroyed()) return;
+  if (ctx.stateDirty) {
+    ctx.stateDirty = false;
+    safeSend(ctx.win, 'events:stateUpdated', buildSnapshot());
+  }
+  if (ctx.logsDirty) {
+    ctx.logsDirty = false;
+    // Renderer fetches/replaces logs when it displays the logs panel or via app:getLogs;
+    // emit a lightweight refresh only if logs accumulated while hidden.
+    const recent = singbox ? singbox.getLogs().slice(-50) : [];
+    for (const entry of recent) {
+      safeSend(ctx.win, 'events:logAppended', entry);
+    }
+  }
+}
+
 function buildSnapshot(): AppStateSnapshot {
   const persisted = store.getSnapshot();
   return {
@@ -338,6 +431,7 @@ function buildSnapshot(): AppStateSnapshot {
     agentStatus: agentServer ? agentServer.getStatus() : buildDefaultAgentStatus(),
     coreStatus: singbox.getStatus(),
     secretStorage: secretStorageInfo,
+    performanceInfo: buildPerformanceRuntimeInfo(),
   };
 }
 
@@ -360,12 +454,32 @@ function sendToAllWindows(channel: string, payload: unknown): void {
 }
 
 function broadcastState(): void {
-  sendToAllWindows('events:stateUpdated', buildSnapshot());
+  // Avoid serializing and pushing ~450 KB state snapshots across IPC to windows
+  // that are hidden in the tray or minimized; mark them dirty and deliver one
+  // fresh snapshot the instant they become visible again.
+  let cachedSnapshot: AppStateSnapshot | null = null;
+  for (const ctx of windows.values()) {
+    if (ctx.win.isDestroyed()) continue;
+    if (!isWindowVisuallyActive(ctx.win)) {
+      ctx.stateDirty = true;
+      continue;
+    }
+    ctx.stateDirty = false;
+    if (!cachedSnapshot) cachedSnapshot = buildSnapshot();
+    safeSend(ctx.win, 'events:stateUpdated', cachedSnapshot);
+  }
   refreshSystemTray(mainCtx);
 }
 
 function broadcastLog(entry: LogEntry): void {
-  sendToAllWindows('events:logAppended', entry);
+  for (const ctx of windows.values()) {
+    if (ctx.win.isDestroyed()) continue;
+    if (!isWindowVisuallyActive(ctx.win)) {
+      ctx.logsDirty = true;
+      continue;
+    }
+    safeSend(ctx.win, 'events:logAppended', entry);
+  }
 }
 
 function broadcastAgentLog(entry: AgentActionLogEntry): void {
@@ -500,6 +614,12 @@ async function runSmokeTest(): Promise<void> {
   // which corrupts or locks a PrismX instance the user has open on the same
   // machine (and makes the "headless" CI run depend on a writable live profile).
   app.setPath('userData', tempUserData);
+  // Prevent tab-stealth preload's synchronous IPC lookup from blocking in smoke
+  // runs (which intentionally skip full registerIpcHandlers()).
+  const smokeStealthHandler = (event: Electron.IpcMainEvent) => {
+    event.returnValue = null;
+  };
+  ipcMain.on('stealth:getTabScript', smokeStealthHandler);
   try {
     store = new StateStore(tempUserData);
     store.load();
@@ -734,6 +854,7 @@ async function runSmokeTest(): Promise<void> {
     await singbox?.shutdown().catch(() => {});
     app.exit(1);
   } finally {
+    ipcMain.removeListener('stealth:getTabScript', smokeStealthHandler);
     // Chromium can still hold handles inside the redirected profile while the app
     // is shutting down, so this is best-effort: never let cleanup failures mask
     // the actual smoke/preview result.
@@ -801,6 +922,7 @@ async function initApp(): Promise<void> {
 
   singbox = new SingboxManager({
     userDataDir,
+    getPerformanceProfile: () => getCurrentPerformanceProfile(),
     onLog: (entry) => broadcastLog(entry),
     onStatusChange: () => broadcastState(),
   });
@@ -867,11 +989,23 @@ async function initApp(): Promise<void> {
   const restoredSession =
     store.getBrowserSettings().startupBehavior === 'new-tab' ? null : store.getSession();
 
-  // Start the proxy core before restoring tabs: restored tabs navigate immediately,
-  // and a proxy that is still binding would give them ERR_PROXY_CONNECTION_FAILED.
+  // On-demand browser-core boot: only spin up the browser sing-box core eagerly
+  // when launching visibly into an active restored tab that actually uses a
+  // proxy node. Otherwise leave it asleep at 0 MB until a proxy tab or speed
+  // test wakes it automatically — TUN routing uses its own independent core.
   expireAssets(mainCtx);
-  if (getRuntimeNodes(mainCtx).length > 0) {
-    bootCoreTask = startBrowserCoreSafely(mainCtx).catch((err) => {
+  const activeRestoredTab =
+    restoredSession && restoredSession.tabs.length > 0
+      ? restoredSession.tabs[
+          Math.min(Math.max(0, restoredSession.activeIndex), restoredSession.tabs.length - 1)
+        ]
+      : null;
+  const needsEagerBrowserCore =
+    !startMinimized &&
+    getRuntimeNodes(mainCtx).length > 0 &&
+    Boolean(activeRestoredTab?.nodeId && activeRestoredTab.nodeId !== 'direct');
+  if (needsEagerBrowserCore) {
+    bootCoreTask = ensureBrowserCoreRunning(mainCtx).catch((err) => {
       appendAppLog('error', `浏览器内核启动失败: ${err instanceof Error ? err.message : String(err)}`);
     });
   }
@@ -1122,6 +1256,7 @@ app.on('before-quit', (event) => {
       healthMonitor?.stop();
       subAutoRefresher?.stop();
       stopAssetAutoRotation();
+      stopBrowserCoreIdleMonitor();
       persistSessionSnapshot(mainCtx);
       store?.flush();
       for (const ctx of windows.values()) {

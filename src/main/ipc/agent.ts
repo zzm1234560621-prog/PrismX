@@ -120,8 +120,8 @@ async function runSkillAcrossTargets(mainCtx: MainCtx,
   if (!ctx) throw new Error('没有可用的浏览器窗口');
 
   const nodes = mainCtx.getRuntimeNodes();
-  if (nodes.length > 0 && !mainCtx.singbox.getStatus().browserCoreRunning) {
-    await mainCtx.startBrowserCoreSafely().catch(() => {});
+  if (nodes.length > 0 && targets.some((target) => target !== 'direct')) {
+    await mainCtx.ensureBrowserCoreRunning().catch(() => {});
   }
 
   const results: SkillRunTargetResult[] = await Promise.all(
@@ -533,8 +533,8 @@ export function buildAgentHostAdapter(mainCtx: MainCtx): AgentHostAdapter {
       const nodes = mainCtx.getRuntimeNodes();
       const target = nodes.find((n) => n.id === nodeId);
       if (!target) return null;
-      if (!mainCtx.singbox.getStatus().browserCoreRunning && nodes.length > 0) {
-        await mainCtx.singbox.startBrowserCore(nodes);
+      if (nodes.length > 0) {
+        await mainCtx.ensureBrowserCoreRunning();
       }
       const updated = await testProxyNode(target);
       mainCtx.store.setNodes(mainCtx.store.getNodes().map((n) => (n.id === nodeId ? { ...n, ...updated } : n)));
