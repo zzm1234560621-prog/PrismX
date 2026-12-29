@@ -4,6 +4,14 @@ import fs from 'node:fs';
 import { dialog, ipcMain, net } from 'electron';
 import { resolveTargetNode } from '../../shared/countryGroups';
 import { assetRuntimeNodeId, buildExtractedAssetPatch, isAssetUsable, makeAssetSessionId, parseAssetImport, selectAssetsDueForRotation, shouldExpireAsset, shouldRotateAfterFailures } from '../../shared/proxyAsset';
+import {
+  extractSubscriptionHeaders,
+  extractUserInfoFromNodeRemarks,
+  extractUserInfoFromRawBody,
+  mergeSubscriptionUserInfo,
+  parseCurlResponseWithHeaders,
+  type SubscriptionResponseMetadata,
+} from '../../shared/subscriptionInfo';
 import { decideTunRestoreOnLaunch } from '../../shared/tunRestore';
 import type { AssetAuditAction, ProxyAsset, ProxyNode, Subscription, SubscriptionRefreshNotice, SystemProxyStatus, TunDiagnostics, TunSettings } from '../../shared/types';
 import type { MainCtx } from './context';
@@ -180,7 +188,7 @@ async function refreshSingleSubscription(mainCtx: MainCtx,
   const keptNodes = allNodes.filter((n) => n.subscriptionId !== subId);
 
   try {
-    const payload = await fetchSubscriptionPayload(sub.url);
+    const fetched = await fetchSubscription(sub.url);
     // Reserve the ports already taken by the other subscriptions' nodes and by
     // the materialized proxy assets, so a refresh can never hand a subscription
     // node a loopback port that an asset inbound is already listening on.
@@ -189,9 +197,14 @@ async function refreshSingleSubscription(mainCtx: MainCtx,
     for (const asset of mainCtx.store.getProxyAssets()) {
       if (typeof asset.localPort === 'number') usedPorts.add(asset.localPort);
     }
-    const parsed = parseProxyInput(payload, usedPorts, subId);
+    const parsed = parseProxyInput(fetched.body, usedPorts, subId);
     const now = Date.now();
     const diff = computeSubscriptionNodeDiff(prevSubNodes, parsed.nodes);
+    const remarkInfo = mergeSubscriptionUserInfo(
+      extractUserInfoFromNodeRemarks(parsed.nodes.map((n) => n.name)),
+      extractUserInfoFromRawBody(fetched.body),
+    );
+    const mergedUserInfo = mergeSubscriptionUserInfo(fetched.userInfo, remarkInfo);
 
     // Align the refreshed nodes with their previous copies by stable key, using
     // a per-key queue so duplicate keys still pair up one-to-one in order.
@@ -228,6 +241,9 @@ async function refreshSingleSubscription(mainCtx: MainCtx,
       nodeCount: parsed.nodes.length,
       lastError: parsed.nodes.length === 0 && parsed.errors.length > 0 ? parsed.errors[0] : undefined,
       lastDiff: { ...diff, at: now },
+      userInfo: mergedUserInfo,
+      webPageUrl: fetched.webPageUrl ?? sub.webPageUrl,
+      updateIntervalHours: fetched.updateIntervalHours ?? sub.updateIntervalHours,
     };
 
     mainCtx.store.setSubscriptions(mainCtx.store.getSubscriptions().map((s) => (s.id === subId ? updatedSub : s)));
@@ -301,25 +317,49 @@ export function initSubscriptionAutoRefresher(mainCtx: MainCtx): void {
   mainCtx.subAutoRefresher.start();
 }
 
-function fetchViaCurl(url: string): Promise<string> {
+interface FetchedSubscription extends SubscriptionResponseMetadata {
+  body: string;
+}
+
+function fetchViaCurl(url: string): Promise<FetchedSubscription> {
   const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
   return new Promise((resolve, reject) => {
     execFile(
       curlBin,
-      ['-fsSL', '--max-time', '20', '-A', 'clash-verge/v1.7.7', url],
+      ['-fsSLi', '--max-time', '20', '-A', 'clash-verge/v1.7.7', url],
       { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, windowsHide: true },
       (err, stdout, stderr) => {
         if (err) {
           reject(new Error(stderr?.trim() || err.message));
           return;
         }
-        resolve(stdout);
+        const parsed = parseCurlResponseWithHeaders(stdout);
+        const meta = extractSubscriptionHeaders((name) => parsed.headers[name.toLowerCase()]);
+        resolve({ body: parsed.body, ...meta });
       }
     );
   });
 }
 
-async function fetchSubscriptionPayload(url: string): Promise<string> {
+async function probeClashHeaders(url: string): Promise<SubscriptionResponseMetadata> {
+  try {
+    const res = await net.fetch(url, {
+      method: 'GET',
+      headers: {
+        'User-Agent': 'clash-verge/v2.2.3',
+        Accept: '*/*',
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    const meta = res.ok ? extractSubscriptionHeaders((name) => res.headers.get(name)) : {};
+    await res.body?.cancel().catch(() => {});
+    return meta;
+  } catch {
+    return {};
+  }
+}
+
+async function fetchSubscription(url: string): Promise<FetchedSubscription> {
   try {
     const res = await net.fetch(url, {
       headers: {
@@ -331,7 +371,21 @@ async function fetchSubscriptionPayload(url: string): Promise<string> {
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} ${res.statusText}`);
     }
-    return await res.text();
+    let meta = extractSubscriptionHeaders((name) => res.headers.get(name));
+    const body = await res.text();
+    // Some panels only attach Clash `Subscription-Userinfo` when the User-Agent
+    // does not contain `sing-box`, and many reject `HEAD` with 405. Probe once
+    // with a pure Clash Verge UA and cancel the body immediately after headers.
+    if (!meta.userInfo) {
+      const clashMeta = await probeClashHeaders(url);
+      meta = {
+        userInfo: clashMeta.userInfo ?? meta.userInfo,
+        suggestedName: meta.suggestedName ?? clashMeta.suggestedName,
+        webPageUrl: meta.webPageUrl ?? clashMeta.webPageUrl,
+        updateIntervalHours: meta.updateIntervalHours ?? clashMeta.updateIntervalHours,
+      };
+    }
+    return { body, ...meta };
   } catch (netErr) {
     try {
       return await fetchViaCurl(url);
@@ -339,6 +393,11 @@ async function fetchSubscriptionPayload(url: string): Promise<string> {
       throw netErr;
     }
   }
+}
+
+async function fetchSubscriptionPayload(url: string): Promise<string> {
+  const fetched = await fetchSubscription(url);
+  return fetched.body;
 }
 
 function isLikelySubscriptionUrl(line: string): boolean {
@@ -1512,10 +1571,23 @@ export function registerRouterIpc(ctx: MainCtx): void {
           nodeCount: 0,
         };
         try {
-          const payload = await fetchSubscriptionPayload(subUrl);
-          const parsedSub = parseProxyInput(payload, usedPorts, subId, defaultBareProtocol || 'socks');
+          const fetched = await fetchSubscription(subUrl);
+          const parsedSub = parseProxyInput(fetched.body, usedPorts, subId, defaultBareProtocol || 'socks');
+          if (fetched.suggestedName) {
+            sub.name = fetched.suggestedName;
+            subName = fetched.suggestedName;
+          }
+          const remarkInfo = mergeSubscriptionUserInfo(
+            extractUserInfoFromNodeRemarks(parsedSub.nodes.map((n) => n.name)),
+            extractUserInfoFromRawBody(fetched.body),
+          );
           sub.updatedAt = Date.now();
           sub.nodeCount = parsedSub.nodes.length;
+          sub.userInfo = mergeSubscriptionUserInfo(fetched.userInfo, remarkInfo);
+          if (fetched.webPageUrl) sub.webPageUrl = fetched.webPageUrl;
+          if (fetched.updateIntervalHours !== undefined) {
+            sub.updateIntervalHours = fetched.updateIntervalHours;
+          }
           if (parsedSub.nodes.length === 0 && parsedSub.errors.length > 0) {
             sub.lastError = parsedSub.errors[0];
           }
@@ -1749,6 +1821,7 @@ export function registerRouterIpc(ctx: MainCtx): void {
   });
 
   ipcMain.handle('subs:add', async (_event, name: string, url: string) => {
+    const hasCustomName = Boolean(name.trim());
     const cleanUrl = url.trim();
     const cleanName = name.trim() || new URL(cleanUrl).hostname;
     const subId = `sub_${crypto.randomBytes(5).toString('hex')}`;
@@ -1761,13 +1834,25 @@ export function registerRouterIpc(ctx: MainCtx): void {
     };
 
     try {
-      const payload = await fetchSubscriptionPayload(cleanUrl);
+      const fetched = await fetchSubscription(cleanUrl);
+      if (!hasCustomName && fetched.suggestedName) {
+        sub.name = fetched.suggestedName;
+      }
       const existing = getRuntimeNodes(mainCtx);
       const usedPorts = new Set(existing.map((n) => n.localPort));
-      const parsed = parseProxyInput(payload, usedPorts, subId);
+      const parsed = parseProxyInput(fetched.body, usedPorts, subId);
+      const remarkInfo = mergeSubscriptionUserInfo(
+        extractUserInfoFromNodeRemarks(parsed.nodes.map((n) => n.name)),
+        extractUserInfoFromRawBody(fetched.body),
+      );
 
       sub.updatedAt = Date.now();
       sub.nodeCount = parsed.nodes.length;
+      sub.userInfo = mergeSubscriptionUserInfo(fetched.userInfo, remarkInfo);
+      if (fetched.webPageUrl) sub.webPageUrl = fetched.webPageUrl;
+      if (fetched.updateIntervalHours !== undefined) {
+        sub.updateIntervalHours = fetched.updateIntervalHours;
+      }
       if (parsed.nodes.length === 0 && parsed.errors.length > 0) {
         sub.lastError = parsed.errors[0];
       }

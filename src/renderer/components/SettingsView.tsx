@@ -37,6 +37,7 @@ export interface SettingsViewProps {
   onRefresh: () => Promise<void>;
   onClearLogs: () => Promise<void>;
   onOpenTabWithNode: (nodeId: string) => Promise<void>;
+  onOpenUrl?: (url: string) => Promise<void>;
 }
 
 export default function SettingsView({
@@ -48,6 +49,7 @@ export default function SettingsView({
   onRefresh,
   onClearLogs,
   onOpenTabWithNode,
+  onOpenUrl,
 }: SettingsViewProps) {
   const ui = useUi();
   const { t, lang, setLang } = useI18n();
@@ -977,6 +979,7 @@ export default function SettingsView({
           section={activeTab === 'subs' ? 'subs' : 'nodes'}
           onRefresh={onRefresh}
           onOpenTabWithNode={onOpenTabWithNode}
+          onOpenUrl={onOpenUrl}
         />
       )}
     </div>

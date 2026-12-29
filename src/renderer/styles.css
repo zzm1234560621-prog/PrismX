@@ -1012,6 +1012,64 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   padding: 11px 12px; border-radius: 9px; background: var(--surface-0); border: 1px solid var(--border);
 }
 .sub-row + .sub-row { margin-top: 8px; }
+.sub-card {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 12px 14px; border-radius: 10px; background: var(--surface-0); border: 1px solid var(--border);
+}
+.sub-card + .sub-card { margin-top: 10px; }
+.sub-card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.sub-card-title-row {
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; flex: 1;
+}
+.sub-card-name { font-size: 13.5px; color: var(--text); }
+.sub-card-updated { font-size: 11.5px; color: var(--text-dim); }
+.sub-usage {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 10px; border-radius: 8px; background: var(--surface-1); border: 1px solid var(--border);
+}
+.sub-usage-meta {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.sub-usage-primary {
+  display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;
+}
+.sub-remaining-val {
+  font-size: 13px; font-weight: 600; color: var(--accent); font-variant-numeric: tabular-nums;
+}
+.sub-remaining-val.is-warn { color: var(--amber-text); }
+.sub-remaining-val.is-danger { color: var(--red-text); }
+.sub-usage-detail {
+  font-size: 12px; color: var(--text-soft); font-variant-numeric: tabular-nums;
+}
+.sub-usage-split {
+  font-size: 11.5px; color: var(--text-dim); font-variant-numeric: tabular-nums;
+}
+.sub-usage-pct {
+  font-size: 11.5px; font-weight: 600; color: var(--text-soft); font-variant-numeric: tabular-nums;
+}
+.sub-usage-pct.is-warn { color: var(--amber-text); }
+.sub-usage-pct.is-danger { color: var(--red-text); }
+.sub-progress-track {
+  width: 100%; height: 6px; border-radius: 99px; background: var(--surface-3); overflow: hidden;
+}
+.sub-progress-fill {
+  height: 100%; border-radius: 99px; background: var(--accent);
+  transition: width 220ms ease;
+}
+.sub-progress-fill.is-warn { background: #f59e0b; }
+.sub-progress-fill.is-danger { background: var(--red); }
+.sub-usage-empty {
+  font-size: 11.5px; color: var(--text-dim);
+}
+.sub-card-url {
+  font-size: 11.5px; color: var(--text-dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.chip-danger {
+  background: var(--red-soft); color: var(--red-text); border-color: transparent;
+}
 .row-actions { display: flex; align-items: center; gap: 6px; justify-content: flex-end; }
 
 /* Auto-Scanned Installed Apps List --------------------------------------- */

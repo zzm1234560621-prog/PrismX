@@ -3,10 +3,12 @@ import type { ChangeEvent, FormEvent } from 'react';
 
 import { detectNodeCountry, groupNodesByCountry, makeCountryTargetId } from '../../shared/countryGroups';
 import { getNodeSecurityWarnings } from '../../shared/nodeSecurity';
+import { computeSubscriptionUsageSummary } from '../../shared/subscriptionInfo';
 import type { AppStateSnapshot, BatchTestProgress, ImportResult, ProxyNode } from '../../shared/types';
 import { api } from '../lib/api';
 import {
   errorMessage,
+  formatBytes,
   formatLatency,
   formatRelative,
   formatServer,
@@ -18,6 +20,7 @@ import {
 import {
   AlertIcon,
   CloseIcon,
+  ExternalLinkIcon,
   GaugeIcon,
   ImportIcon,
   PlusIcon,
@@ -37,6 +40,7 @@ export interface NodesViewProps {
   section?: 'nodes' | 'subs';
   onRefresh: () => Promise<void>;
   onOpenTabWithNode: (nodeId: string) => Promise<void>;
+  onOpenUrl?: (url: string) => Promise<void>;
 }
 
 type QuickProtocol = 'socks5' | 'http' | 'https';
@@ -46,6 +50,7 @@ export default function NodesView({
   section = 'nodes',
   onRefresh,
   onOpenTabWithNode,
+  onOpenUrl,
 }: NodesViewProps) {
   const ui = useUi();
   const { t, lang, countryName } = useI18n();
@@ -377,6 +382,14 @@ export default function NodesView({
 
   if (section === 'subs') {
     const autoRefreshMinutes = snapshot.browserSettings?.subscriptionAutoRefreshMinutes ?? 0;
+    const subSummaries = subscriptions.map((sub) => ({
+      sub,
+      usage: computeSubscriptionUsageSummary(sub.userInfo),
+    }));
+    const quotaEntries = subSummaries.filter((item) => item.usage.remainingBytes !== undefined);
+    const totalRemainingBytes = quotaEntries.reduce((sum, item) => sum + (item.usage.remainingBytes ?? 0), 0);
+    const totalQuotaBytes = subSummaries.reduce((sum, item) => sum + (item.usage.totalBytes ?? 0), 0);
+
     return (
       <div className="view-scroll">
         <section className="card">
@@ -385,8 +398,8 @@ export default function NodesView({
               <h2>{t('添加订阅链接', 'Add Subscription Link')}</h2>
               <p className="card-sub">
                 {t(
-                  '支持 V2Ray Base64、Clash YAML、sing-box JSON 订阅地址，刷新自动同步节点。',
-                  'Supports V2Ray Base64, Clash YAML and sing-box JSON subscription URLs, with automatic node sync on refresh.',
+                  '支持 V2Ray Base64、Clash YAML、sing-box JSON 订阅地址，自动读取 Clash 剩余流量与到期时间。',
+                  'Supports V2Ray Base64, Clash YAML and sing-box JSON URLs, automatically reading Clash traffic quota and expiration.',
                 )}
               </p>
             </div>
@@ -416,8 +429,20 @@ export default function NodesView({
 
         <section className="card">
           <div className="card-head" style={{ flexWrap: 'wrap' }}>
-            <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <h2>{t(`已保存的订阅（${subscriptions.length}）`, `Saved Subscriptions (${subscriptions.length})`)}</h2>
+              {quotaEntries.length > 0 ? (
+                <span
+                  className="chip chip-tiny"
+                  title={
+                    totalQuotaBytes > 0
+                      ? t(`全部订阅总额度 ${formatBytes(totalQuotaBytes)}`, `Total quota ${formatBytes(totalQuotaBytes)}`)
+                      : undefined
+                  }
+                >
+                  {t(`总剩余 ${formatBytes(totalRemainingBytes)}`, `${formatBytes(totalRemainingBytes)} remaining`)}
+                </span>
+              ) : null}
             </div>
             <div className="header-actions">
               <select
@@ -448,34 +473,187 @@ export default function NodesView({
               </button>
             </div>
           </div>
-          {subscriptions.length === 0 ? (
+          {subSummaries.length === 0 ? (
             <div className="empty-state">{t('还没有添加任何订阅。', 'No subscriptions added yet.')}</div>
           ) : (
-            subscriptions.map((sub) => (
-              <div key={sub.id} className="sub-row">
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <strong>{sub.name}</strong>
-                    <span className="chip chip-tiny">
-                      {t(`${sub.nodeCount} 节点`, `${sub.nodeCount} node(s)`)}
-                    </span>
-                    <span style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
-                      {t('更新于', 'Updated')} {formatRelative(sub.updatedAt, lang)}
-                    </span>
-                    {sub.lastDiff && sub.lastDiff.added > 0 ? (
-                      <span className="chip chip-tiny chip-ok">
-                        +{sub.lastDiff.added} {t('新增', 'added')}
+            subSummaries.map(({ sub, usage }) => {
+              const toneClass =
+                usage.tone === 'danger' ? 'is-danger' : usage.tone === 'warn' ? 'is-warn' : '';
+              const pctText =
+                usage.usedPercent !== undefined
+                  ? `${usage.usedPercent >= 10 ? usage.usedPercent.toFixed(0) : usage.usedPercent.toFixed(1)}%`
+                  : null;
+              const breakdownTooltip =
+                usage.uploadBytes !== undefined && usage.downloadBytes !== undefined
+                  ? t(
+                      `上传 ↑ ${formatBytes(usage.uploadBytes)} · 下载 ↓ ${formatBytes(usage.downloadBytes)}`,
+                      `Upload ↑ ${formatBytes(usage.uploadBytes)} · Download ↓ ${formatBytes(usage.downloadBytes)}`,
+                    )
+                  : undefined;
+
+              return (
+                <div key={sub.id} className="sub-card">
+                  <div className="sub-card-head">
+                    <div className="sub-card-title-row">
+                      <strong className="sub-card-name">{sub.name}</strong>
+                      <span className="chip chip-tiny">
+                        {t(`${sub.nodeCount} 节点`, `${sub.nodeCount} node(s)`)}
                       </span>
-                    ) : null}
-                    {sub.lastDiff && sub.lastDiff.removed > 0 ? (
-                      <span className="chip chip-tiny chip-warn">
-                        -{sub.lastDiff.removed} {t('移除', 'removed')}
+                      {usage.expireStatus === 'expired' ? (
+                        <span className="chip chip-tiny chip-danger">
+                          {t(
+                            `已过期${usage.expireDateText ? ` · ${usage.expireDateText}` : ''}`,
+                            `Expired${usage.expireDateText ? ` · ${usage.expireDateText}` : ''}`,
+                          )}
+                        </span>
+                      ) : usage.expireStatus === 'soon' ? (
+                        <span className="chip chip-tiny chip-warn">
+                          {t(
+                            `剩 ${usage.daysLeft} 天到期 · ${usage.expireDateText}`,
+                            `${usage.daysLeft}d left · ${usage.expireDateText}`,
+                          )}
+                        </span>
+                      ) : usage.expireStatus === 'active' ? (
+                        <span className="chip chip-tiny">
+                          {t(
+                            `到期 ${usage.expireDateText}（剩 ${usage.daysLeft} 天）`,
+                            `Expires ${usage.expireDateText} (${usage.daysLeft}d)`,
+                          )}
+                        </span>
+                      ) : usage.expireStatus === 'never' ? (
+                        <span className="chip chip-tiny chip-ok">{t('长期有效', 'No expiry')}</span>
+                      ) : null}
+                      {usage.resetDays !== undefined ? (
+                        <span className="chip chip-tiny">
+                          {t(`${usage.resetDays} 天后重置`, `Resets in ${usage.resetDays}d`)}
+                        </span>
+                      ) : null}
+                      <span className="sub-card-updated">
+                        {t('更新于', 'Updated')} {formatRelative(sub.updatedAt, lang)}
                       </span>
-                    ) : null}
+                      {sub.lastDiff && sub.lastDiff.added > 0 ? (
+                        <span className="chip chip-tiny chip-ok">
+                          +{sub.lastDiff.added} {t('新增', 'added')}
+                        </span>
+                      ) : null}
+                      {sub.lastDiff && sub.lastDiff.removed > 0 ? (
+                        <span className="chip chip-tiny chip-warn">
+                          -{sub.lastDiff.removed} {t('移除', 'removed')}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="row-actions">
+                      {sub.webPageUrl && onOpenUrl ? (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          title={sub.webPageUrl}
+                          onClick={() => void onOpenUrl(sub.webPageUrl!)}
+                        >
+                          <ExternalLinkIcon size={13} />
+                          {t('官网', 'Portal')}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={refreshingSubId === sub.id}
+                        onClick={() => void handleRefreshSub(sub.id)}
+                      >
+                        {refreshingSubId === sub.id ? <span className="spinner spinner-xs" /> : <ReloadIcon size={13} />}
+                        {t('刷新', 'Refresh')}
+                      </button>
+                      <ConfirmButton
+                        className="btn btn-sm btn-danger-ghost"
+                        confirmChildren={t('确认删除', 'Confirm delete')}
+                        onConfirm={() => void api.deleteSubscription(sub.id, true).then(onRefresh)}
+                      >
+                        <TrashIcon size={13} />
+                      </ConfirmButton>
+                    </div>
                   </div>
-                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {sub.url}
-                  </div>
+
+                  {usage.hasQuotaBar ? (
+                    <div className="sub-usage" title={breakdownTooltip}>
+                      <div className="sub-usage-meta">
+                        <div className="sub-usage-primary">
+                          {usage.exceededBytes !== undefined && usage.exceededBytes > 0 ? (
+                            <span className="sub-remaining-val is-danger">
+                              {t(`已超额 ${formatBytes(usage.exceededBytes)}`, `Exceeded by ${formatBytes(usage.exceededBytes)}`)}
+                            </span>
+                          ) : (
+                            <span className={`sub-remaining-val ${toneClass}`}>
+                              {t(`剩余 ${formatBytes(usage.remainingBytes)}`, `${formatBytes(usage.remainingBytes)} left`)}
+                            </span>
+                          )}
+                          <span className="sub-usage-detail">
+                            {t(
+                              `已用 ${formatBytes(usage.usedBytes)} / ${formatBytes(usage.totalBytes)}`,
+                              `Used ${formatBytes(usage.usedBytes)} / ${formatBytes(usage.totalBytes)}`,
+                            )}
+                          </span>
+                          {usage.source === 'header' &&
+                          usage.uploadBytes !== undefined &&
+                          usage.downloadBytes !== undefined ? (
+                            <span className="sub-usage-split">
+                              ↑ {formatBytes(usage.uploadBytes)} · ↓ {formatBytes(usage.downloadBytes)}
+                            </span>
+                          ) : null}
+                        </div>
+                        {pctText ? (
+                          <span className={`sub-usage-pct ${toneClass}`}>
+                            {t(`已用 ${pctText}`, `${pctText} used`)}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="sub-progress-track" aria-hidden="true">
+                        <div
+                          className={`sub-progress-fill ${toneClass}`}
+                          style={{ width: `${usage.usedPercentClamped ?? 0}%` }}
+                        />
+                      </div>
+                    </div>
+                  ) : usage.unlimitedTraffic ? (
+                    <div className="sub-usage" title={breakdownTooltip}>
+                      <div className="sub-usage-meta">
+                        <div className="sub-usage-primary">
+                          <span className="sub-remaining-val">
+                            {t('不限流量', 'Unlimited')}
+                          </span>
+                          <span className="sub-usage-detail">
+                            {t(`已用 ${formatBytes(usage.usedBytes)}`, `Used ${formatBytes(usage.usedBytes)}`)}
+                          </span>
+                          {usage.uploadBytes !== undefined && usage.downloadBytes !== undefined ? (
+                            <span className="sub-usage-split">
+                              ↑ {formatBytes(usage.uploadBytes)} · ↓ {formatBytes(usage.downloadBytes)}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+                  ) : usage.remainingBytes !== undefined ? (
+                    <div className="sub-usage">
+                      <div className="sub-usage-meta">
+                        <div className="sub-usage-primary">
+                          <span className={`sub-remaining-val ${toneClass}`}>
+                            {t(`剩余 ${formatBytes(usage.remainingBytes)}`, `${formatBytes(usage.remainingBytes)} left`)}
+                          </span>
+                          {usage.source === 'remark' ? (
+                            <span className="sub-usage-split">{t('来自节点信息', 'From node remark')}</span>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+                  ) : !usage.hasAnyInfo ? (
+                    <div className="sub-usage-empty">
+                      {t(
+                        '暂无流量用量信息（点击「刷新」读取，或该订阅未返回 Subscription-Userinfo 响应头）',
+                        'No traffic quota info yet (click Refresh to sync, or provider omits Subscription-Userinfo header)',
+                      )}
+                    </div>
+                  ) : null}
+
+                  <div className="mono sub-card-url">{sub.url}</div>
                   {sub.lastError ? (
                     <div style={{ fontSize: 11.5, color: 'var(--red)', marginTop: 3 }}>
                       {t('最近错误：', 'Last error: ')}
@@ -483,26 +661,8 @@ export default function NodesView({
                     </div>
                   ) : null}
                 </div>
-                <div className="row-actions">
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={refreshingSubId === sub.id}
-                    onClick={() => void handleRefreshSub(sub.id)}
-                  >
-                    {refreshingSubId === sub.id ? <span className="spinner spinner-xs" /> : <ReloadIcon size={13} />}
-                    {t('刷新', 'Refresh')}
-                  </button>
-                  <ConfirmButton
-                    className="btn btn-sm btn-danger-ghost"
-                    confirmChildren={t('确认删除', 'Confirm delete')}
-                    onConfirm={() => void api.deleteSubscription(sub.id, true).then(onRefresh)}
-                  >
-                    <TrashIcon size={13} />
-                  </ConfirmButton>
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </section>
       </div>

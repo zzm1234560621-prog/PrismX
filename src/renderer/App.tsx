@@ -1875,6 +1875,7 @@ export default function App() {
               onRefresh={refreshState}
               onClearLogs={handleClearLogs}
               onOpenTabWithNode={(targetId) => createTab(targetId)}
+              onOpenUrl={(url) => createTab(undefined, url)}
             />
           )}
         </main>

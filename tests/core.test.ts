@@ -88,6 +88,8 @@ import { decideTunRestoreOnLaunch } from '../src/shared/tunRestore.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildSingboxMemoryEnv, isLowSpecHost, resolveRuntimePerformanceProfile, shouldDestroyHiddenWindowInTray } from '../src/shared/performanceProfile.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
+import { computeSubscriptionUsageSummary, extractSubscriptionHeaders, extractUserInfoFromNodeRemarks, extractUserInfoFromRawBody, mergeSubscriptionUserInfo, parseContentDispositionFilename, parseCurlResponseWithHeaders, parseProfileUpdateIntervalHours, parseProfileWebPageUrl, parseSubscriptionUserInfoHeader } from '../src/shared/subscriptionInfo.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
 import { logStore } from '../src/renderer/lib/logStore.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import type { AppRouteRule, CoreStatus, ProxyNode, ProxyProtocol, TunSettings } from '../src/shared/types.ts';
@@ -8206,5 +8208,170 @@ describe('TUN split-tunnel separation, DNS, auto-XX diversity & coexistence hard
     assert.equal(snap[0].message, 'line-1');
     assert.equal(snap[49].message, 'line-50');
     logStore.clear();
+  });
+
+  test('Clash subscription usage metadata: Subscription-Userinfo headers, curl redirects, info-node/STATUS fallbacks, usage summary, and StateStore persistence', async () => {
+    const GIB = 1024 ** 3;
+    const nowMs = Date.UTC(2026, 11, 29, 12, 0, 0); // 2026-12-29T12:00:00Z
+    const expireIn20Days = Math.floor((nowMs + 20 * 86_400_000) / 1000);
+    const expireIn3Days = Math.floor((nowMs + 3 * 86_400_000) / 1000);
+    const expiredYesterday = Math.floor((nowMs - 86_400_000) / 1000);
+
+    // 1. Standard Clash Subscription-Userinfo + scientific notation + ms expire
+    const std = parseSubscriptionUserInfoHeader(
+      `upload=${2 * GIB}; download=${18 * GIB}; total=${100 * GIB}; expire=${expireIn20Days}`,
+    );
+    assert.deepEqual(std, {
+      source: 'header',
+      upload: 2 * GIB,
+      download: 18 * GIB,
+      total: 100 * GIB,
+      expire: expireIn20Days,
+    });
+
+    const sci = parseSubscriptionUserInfoHeader(
+      `Upload=0, Download=1.073741824e+9, Total=1.073741824e+11, Expire=${expireIn20Days * 1000}`,
+    );
+    assert.equal(sci?.upload, 0);
+    assert.equal(sci?.download, GIB);
+    assert.equal(sci?.total, 100 * GIB);
+    assert.equal(sci?.expire, expireIn20Days);
+
+    const neverExpires = parseSubscriptionUserInfoHeader(`download=${5 * GIB}; total=${50 * GIB}; expire=0`);
+    assert.equal(neverExpires?.upload, 0);
+    assert.equal(neverExpires?.download, 5 * GIB);
+    assert.equal(neverExpires?.expire, 0);
+
+    assert.equal(parseSubscriptionUserInfoHeader('   '), undefined);
+    assert.equal(parseSubscriptionUserInfoHeader('foo=bar'), undefined);
+
+    // 2. Content-Disposition, profile-web-page-url, profile-update-interval
+    assert.equal(
+      parseContentDispositionFilename("attachment; filename*=UTF-8''%E6%9C%BA%E5%9C%BA%E8%AE%A2%E9%98%85.yaml"),
+      '机场订阅',
+    );
+    assert.equal(parseContentDispositionFilename('attachment; filename="CloudFast.yml"'), 'CloudFast');
+    assert.equal(parseContentDispositionFilename('attachment; filename="sub.yaml"'), undefined);
+    assert.equal(parseProfileWebPageUrl('https://panel.example.com/dashboard'), 'https://panel.example.com/dashboard');
+    assert.equal(parseProfileWebPageUrl('javascript:alert(1)'), undefined);
+    assert.equal(parseProfileWebPageUrl('file:///C:/Windows/win.ini'), undefined);
+    assert.equal(parseProfileUpdateIntervalHours('24'), 24);
+
+    // 3. Multi-hop curl -fsSLi header & body parsing
+    const rawCurl = [
+      'HTTP/1.1 302 Found',
+      'Location: https://cdn.example.com/final.yaml',
+      '',
+      'HTTP/2 200',
+      'Content-Type: text/yaml; charset=utf-8',
+      `Subscription-Userinfo: upload=${GIB}; download=${9 * GIB}; total=${100 * GIB}; expire=${expireIn20Days}`,
+      "Content-Disposition: attachment; filename*=UTF-8''%E9%AB%98%E9%80%9F%E6%9C%BA%E5%9C%BA.yaml",
+      'Profile-Web-Page-Url: https://portal.example.com',
+      'Profile-Update-Interval: 12',
+      '',
+      'proxies:',
+      '  - { name: HK-01, type: ss, server: 1.2.3.4, port: 443 }',
+    ].join('\r\n');
+    const curlParsed = parseCurlResponseWithHeaders(rawCurl);
+    assert.ok(curlParsed.body.startsWith('proxies:'));
+    const curlMeta = extractSubscriptionHeaders((name) => curlParsed.headers[name.toLowerCase()]);
+    assert.equal(curlMeta.suggestedName, '高速机场');
+    assert.equal(curlMeta.webPageUrl, 'https://portal.example.com/');
+    assert.equal(curlMeta.updateIntervalHours, 12);
+    assert.equal(curlMeta.userInfo?.total, 100 * GIB);
+
+    // 4. Node remark & Shadowrocket STATUS= fallbacks + merge precedence
+    const remarkOnly = extractUserInfoFromNodeRemarks([
+      '剩余流量：88.5 GB',
+      '套餐到期：2027-01-15',
+      '距离下次重置剩余：12 天',
+      '香港 01',
+    ]);
+    assert.equal(remarkOnly?.source, 'remark');
+    assert.equal(remarkOnly?.remainingBytes, Math.round(88.5 * GIB));
+    assert.equal(remarkOnly?.resetDays, 12);
+    assert.ok(typeof remarkOnly?.expire === 'number' && remarkOnly.expire > 0);
+
+    const statusLine = Buffer.from(
+      'STATUS=🚀↑:1.5GB,↓:18.5GB,TOT:100GB💡Expires:2027-01-15\nss://YWVzLTI1Ni1nY206cGFzcw@1.2.3.4:443#HK',
+      'utf8',
+    ).toString('base64');
+    const fromBody = extractUserInfoFromRawBody(statusLine);
+    assert.equal(fromBody?.upload, Math.round(1.5 * GIB));
+    assert.equal(fromBody?.download, Math.round(18.5 * GIB));
+    assert.equal(fromBody?.total, 100 * GIB);
+
+    // Header quota stays authoritative, while resetDays from remarks enriches it
+    const merged = mergeSubscriptionUserInfo(std, remarkOnly);
+    assert.equal(merged?.source, 'header');
+    assert.equal(merged?.total, 100 * GIB);
+    assert.equal(merged?.resetDays, 12);
+
+    // 5. Usage summary calculations & tones
+    const normalSum = computeSubscriptionUsageSummary(merged, nowMs);
+    assert.equal(normalSum.hasQuotaBar, true);
+    assert.equal(normalSum.usedBytes, 20 * GIB);
+    assert.equal(normalSum.remainingBytes, 80 * GIB);
+    assert.equal(Math.round(normalSum.usedPercent ?? 0), 20);
+    assert.equal(normalSum.tone, 'normal');
+    assert.equal(normalSum.expireStatus, 'active');
+    assert.equal(normalSum.daysLeft, 20);
+
+    const warnSum = computeSubscriptionUsageSummary(
+      { upload: 10 * GIB, download: 70 * GIB, total: 100 * GIB, expire: expireIn3Days, source: 'header' },
+      nowMs,
+    );
+    assert.equal(warnSum.tone, 'warn');
+    assert.equal(warnSum.expireStatus, 'soon');
+    assert.equal(warnSum.daysLeft, 3);
+
+    const overSum = computeSubscriptionUsageSummary(
+      { upload: 10 * GIB, download: 95 * GIB, total: 100 * GIB, expire: expiredYesterday, source: 'header' },
+      nowMs,
+    );
+    assert.equal(overSum.remainingBytes, 0);
+    assert.equal(overSum.exceededBytes, 5 * GIB);
+    assert.equal(overSum.usedPercentClamped, 100);
+    assert.equal(overSum.tone, 'danger');
+    assert.equal(overSum.expireStatus, 'expired');
+
+    const unlimitedSum = computeSubscriptionUsageSummary(
+      { upload: GIB, download: 4 * GIB, total: 0, expire: 0, source: 'header' },
+      nowMs,
+    );
+    assert.equal(unlimitedSum.unlimitedTraffic, true);
+    assert.equal(unlimitedSum.hasQuotaBar, false);
+    assert.equal(unlimitedSum.usedBytes, 5 * GIB);
+    assert.equal(unlimitedSum.expireStatus, 'never');
+
+    // 6. StateStore preserves Subscription.userInfo and webPageUrl across restarts
+    const { StateStore } = await import('../src/main/storage/store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prismx-sub-userinfo-'));
+    try {
+      const store = new StateStore(dir);
+      store.load();
+      store.setSubscriptions([
+        {
+          id: 'sub_test1',
+          name: '高速机场',
+          url: 'https://sub.example.com/token',
+          nodeCount: 12,
+          updatedAt: nowMs,
+          userInfo: merged,
+          webPageUrl: 'https://portal.example.com/',
+          updateIntervalHours: 12,
+        },
+      ]);
+      const reloaded = new StateStore(dir);
+      reloaded.load();
+      const saved = reloaded.getSubscriptions()[0];
+      assert.equal(saved?.userInfo?.total, 100 * GIB);
+      assert.equal(saved?.userInfo?.download, 18 * GIB);
+      assert.equal(saved?.userInfo?.resetDays, 12);
+      assert.equal(saved?.webPageUrl, 'https://portal.example.com/');
+      assert.equal(saved?.updateIntervalHours, 12);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

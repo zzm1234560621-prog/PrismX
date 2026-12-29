@@ -52,6 +52,28 @@ export interface SubscriptionRefreshDiff {
   at: number;
 }
 
+/**
+ * Traffic quota and expiration metadata following the Clash `Subscription-Userinfo`
+ * standard (`upload`, `download`, `total`, `expire`), with optional fallback fields
+ * extracted from provider info-node remarks when the HTTP header is absent.
+ */
+export interface SubscriptionUserInfo {
+  /** Uploaded bytes (`upload=`). */
+  upload?: number;
+  /** Downloaded bytes (`download=`). */
+  download?: number;
+  /** Total quota bytes (`total=`). `0` or omitted indicates unlimited/unspecified. */
+  total?: number;
+  /** Expiration Unix timestamp in seconds (`expire=`). `0` means never expires. */
+  expire?: number;
+  /** Explicit remaining bytes parsed from info-node remarks when header quota is absent. */
+  remainingBytes?: number;
+  /** Days until next traffic reset, when reported by provider info-node remarks. */
+  resetDays?: number;
+  /** Metadata provenance: authoritative Clash HTTP header vs node remark fallback. */
+  source?: 'header' | 'remark';
+}
+
 export interface Subscription {
   id: string;
   name: string;
@@ -60,6 +82,11 @@ export interface Subscription {
   nodeCount: number;
   lastError?: string;
   lastDiff?: SubscriptionRefreshDiff;
+  userInfo?: SubscriptionUserInfo;
+  /** Provider portal URL from Clash `profile-web-page-url` header (http/https only). */
+  webPageUrl?: string;
+  /** Provider suggested refresh interval in hours (`profile-update-interval`). */
+  updateIntervalHours?: number;
 }
 
 export interface AppRouteRule {
