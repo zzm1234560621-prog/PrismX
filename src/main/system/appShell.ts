@@ -13,7 +13,7 @@ import { createTrayIconRgba, decideCloseShortcutBehavior, shouldHideLastWindowTo
 import type { WindowViewId } from '../system/backgroundMode';
 import { closeTabInContext, detachTabToStandaloneWindow } from '../ipc/browser';
 import type { MainCtx, WindowContext } from '../ipc/context';
-import { getRuntimeNodes, startTunRouting, stopTunRouting } from '../ipc/router';
+import { getRuntimeNodes, startTunRouting, stopTunRouting, triggerBrowserCountryFailover } from '../ipc/router';
 
 let appTray: Tray | null = null;
 let lastTrayState: { tunRunning: boolean; keepRunningInBackground: boolean } | null = null;
@@ -600,6 +600,7 @@ export async function createBrowserWindow(mainCtx: MainCtx, options?: {
     getBrowserSettings: () => mainCtx.store.getBrowserSettings(),
     getPerformanceProfile: () => mainCtx.getPerformanceProfile(),
     ensureProxyCoreReady: () => mainCtx.ensureBrowserCoreRunning(),
+    onCountryLoadFailure: (countryCode) => triggerBrowserCountryFailover(countryCode),
     onProxyFallbackWarning: (requestedTargetId) => {
       mainCtx.appendAppLog(
         'warn',

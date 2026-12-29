@@ -86,15 +86,27 @@ export function isFakeipAddress(ip: string): boolean {
   return false;
 }
 
-function latestProxyDelayMs(proxy: RawClashProxy | undefined): number | null {
+/**
+ * Returns the latest Clash API probe delay for `proxy`, or `null` when never
+ * probed or when the latest probe explicitly recorded `delay === 0` (timeout/failure).
+ * Never masks a fresh timeout with a stale historical delay.
+ */
+export function latestProxyDelayMs(proxy: RawClashProxy | undefined): number | null {
   if (!proxy || !Array.isArray(proxy.history) || proxy.history.length === 0) return null;
-  for (let i = proxy.history.length - 1; i >= 0; i -= 1) {
-    const delay = proxy.history[i]?.delay;
-    if (typeof delay === 'number' && Number.isFinite(delay) && delay > 0) {
-      return Math.round(delay);
-    }
+  const latest = proxy.history[proxy.history.length - 1];
+  const delay = latest?.delay;
+  if (typeof delay === 'number' && Number.isFinite(delay) && delay > 0) {
+    return Math.round(delay);
   }
   return null;
+}
+
+/** True when `proxy.history` has a latest sample that explicitly timed out/failed (`delay <= 0`). */
+export function isLatestProxyProbeFailed(proxy: RawClashProxy | undefined): boolean {
+  if (!proxy || !Array.isArray(proxy.history) || proxy.history.length === 0) return false;
+  const latest = proxy.history[proxy.history.length - 1];
+  if (!latest || typeof latest !== 'object') return false;
+  return typeof latest.delay === 'number' && Number.isFinite(latest.delay) && latest.delay <= 0;
 }
 
 /**
@@ -149,7 +161,9 @@ export function buildCountryGroupStatuses(
     const members: TunCountryGroupMemberStatus[] = memberTags.map((tag) => {
       const nodeId = tag.slice('out-'.length);
       const node = nodeById.get(nodeId);
-      const liveDelay = latestProxyDelayMs(proxies[tag]);
+      const liveProxy = proxies[tag];
+      const liveDelay = latestProxyDelayMs(liveProxy);
+      const probeFailed = isLatestProxyProbeFailed(liveProxy);
       const testedLatency =
         typeof node?.latencyMs === 'number' && Number.isFinite(node.latencyMs) && node.latencyMs > 0
           ? Math.round(node.latencyMs)
@@ -158,15 +172,21 @@ export function buildCountryGroupStatuses(
         tag,
         nodeId,
         name: node?.name ?? tag,
-        protocol: node?.protocol ?? String(proxies[tag]?.type ?? '').toLowerCase(),
+        protocol: node?.protocol ?? String(liveProxy?.type ?? '').toLowerCase(),
         delayMs: liveDelay,
+        ...(probeFailed ? { probeFailed: true } : {}),
         testedLatencyMs: testedLatency,
         selected: tag === rawActiveTag,
       };
     });
 
     const activeMember = members.find((m) => m.tag === rawActiveTag) ?? null;
+    const activeProxy = rawActiveTag ? proxies[rawActiveTag] : undefined;
+    const activeProbeFailed = activeMember?.probeFailed ?? isLatestProxyProbeFailed(activeProxy);
     const activeNodeId = rawActiveTag?.startsWith('out-') ? rawActiveTag.slice('out-'.length) : null;
+    const activeDelayMs = activeProbeFailed
+      ? null
+      : (activeMember?.delayMs ?? latestProxyDelayMs(activeProxy) ?? activeMember?.testedLatencyMs ?? null);
     results.push({
       code,
       groupTag,
@@ -176,7 +196,8 @@ export function buildCountryGroupStatuses(
       activeNodeTag: rawActiveTag,
       activeNodeId,
       activeNodeName: activeMember?.name ?? (activeNodeId ? nodeById.get(activeNodeId)?.name ?? rawActiveTag : rawActiveTag),
-      activeDelayMs: activeMember?.delayMs ?? latestProxyDelayMs(rawActiveTag ? proxies[rawActiveTag] : undefined) ?? activeMember?.testedLatencyMs ?? null,
+      activeDelayMs,
+      ...(activeProbeFailed ? { activeProbeFailed: true } : {}),
       members,
     });
   }

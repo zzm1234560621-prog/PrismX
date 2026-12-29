@@ -1,4 +1,5 @@
 import {
+  DEGRADED_COUNTRY_LATENCY_MS,
   computeNodeQualityScore,
   detectNodeCountry,
   extractCountryCode,
@@ -16,7 +17,7 @@ import {
 } from './configBuilder';
 import type { AppRouteRule, ProxyNode } from '../../shared/types';
 
-export type HealthCheckReason = 'scheduled' | 'startup' | 'stale-select' | 'tun-start';
+export type HealthCheckReason = 'scheduled' | 'startup' | 'stale-select' | 'tun-start' | 'failover';
 
 export interface ActiveTargetsSnapshot {
   tabNodeIds: string[];
@@ -29,6 +30,11 @@ export interface CountryHealthMonitorOptions {
   mergeNodes: (updatedById: Map<string, ProxyNode>) => ProxyNode[];
   getActiveTargets: () => ActiveTargetsSnapshot;
   isBrowserCoreRunning: () => boolean;
+  /**
+   * Optional on-demand hook to start `browser-core` when a failover/startup
+   * probe needs to test out-of-pool candidates while `browser-core` is asleep.
+   */
+  ensureProbeReady?: (reason: HealthCheckReason) => Promise<boolean>;
   isManualTestRunning: () => boolean;
   probeNode: (node: ProxyNode) => Promise<ProxyNode>;
   lookupExitIp?: (nodeId: string) => Promise<ProxyNode | null>;
@@ -49,6 +55,7 @@ export interface HealthCheckResult {
 }
 
 const FAILOVER_LATENCY_THRESHOLD_MS = 1500;
+const DEGRADED_LATENCY_THRESHOLD_MS = DEGRADED_COUNTRY_LATENCY_MS; // 350ms
 const PROBE_CONCURRENCY = 4;
 /** Minimum interval between non-critical background `auto-XX` member-refresh TUN reloads. */
 const DEFAULT_TUN_MEMBER_SWAP_COOLDOWN_MS = 10 * 60_000;
@@ -336,7 +343,7 @@ export class CountryHealthMonitor {
     specificCountryCode?: string,
   ): Promise<HealthCheckResult> {
     const empty: HealthCheckResult = { probed: 0, tunTargetChanged: false, switchedCountries: [] };
-    if (!this.options.isBrowserCoreRunning() || this.options.isManualTestRunning()) {
+    if (this.options.isManualTestRunning()) {
       return empty;
     }
 
@@ -357,6 +364,19 @@ export class CountryHealthMonitor {
 
     if (countryCodes.length === 0 && pinnedIds.length === 0) {
       return empty;
+    }
+
+    if (!this.options.isBrowserCoreRunning()) {
+      const canWake =
+        typeof this.options.ensureProbeReady === 'function' &&
+        (reason === 'failover' || reason === 'stale-select' || reason === 'tun-start');
+      if (!canWake) {
+        return empty;
+      }
+      const ready = await this.options.ensureProbeReady!(reason).catch(() => false);
+      if (!ready || !this.options.isBrowserCoreRunning() || this.options.isManualTestRunning()) {
+        return empty;
+      }
     }
 
     const beforeTunSig = computeResolvedTunSignature(
@@ -433,14 +453,36 @@ export class CountryHealthMonitor {
         !testedWinner ||
         Boolean(testedWinner.testError) ||
         typeof testedWinner.latencyMs !== 'number' ||
-        testedWinner.latencyMs > FAILOVER_LATENCY_THRESHOLD_MS;
+        testedWinner.latencyMs >= DEGRADED_LATENCY_THRESHOLD_MS;
 
-      const backupLimit = needsFailover ? 6 : reason === 'scheduled' ? 3 : 0;
+      const backupLimit =
+        reason === 'failover'
+          ? 10
+          : needsFailover
+            ? 6
+            : reason === 'scheduled'
+              ? 3
+              : 0;
       if (backupLimit <= 0) continue;
 
-      const backups = selectBackupCandidates(matching, seenPhase2, backupLimit);
+      let backups: ProxyNode[];
+      if (reason === 'failover') {
+        const runningIds = new Set(this.lastSyncedTunAutoMembers.get(code) ?? []);
+        const externalPool = matching.filter((n) => !runningIds.has(n.id));
+        const externalPicked = selectBackupCandidates(externalPool, seenPhase2, backupLimit);
+        for (const b of externalPicked) seenPhase2.add(b.id);
+        const remainingBudget = backupLimit - externalPicked.length;
+        const internalPicked =
+          remainingBudget > 0
+            ? selectBackupCandidates(matching, seenPhase2, remainingBudget)
+            : [];
+        for (const b of internalPicked) seenPhase2.add(b.id);
+        backups = [...externalPicked, ...internalPicked];
+      } else {
+        backups = selectBackupCandidates(matching, seenPhase2, backupLimit);
+        for (const b of backups) seenPhase2.add(b.id);
+      }
       for (const b of backups) {
-        seenPhase2.add(b.id);
         phase2Nodes.push(b);
       }
     }
@@ -557,18 +599,48 @@ export class CountryHealthMonitor {
       );
     };
     let tunAutoGroupStarved = false;
+    let tunAutoGroupDegraded = false;
+    const bestLatencyOfIds = (ids: string[]): number => {
+      let best = Number.POSITIVE_INFINITY;
+      for (const id of ids) {
+        const node = mergedById.get(id);
+        if (!node || node.testError) continue;
+        if (typeof node.latencyMs === 'number' && node.latencyMs > 0 && node.latencyMs < best) {
+          best = node.latencyMs;
+        }
+      }
+      return best;
+    };
     for (const code of afterTunCountries) {
       const runningMembers =
         this.lastSyncedTunAutoMembers.get(code) ?? beforeTunAutoMembers.get(code);
       if (!runningMembers || runningMembers.length < 2) continue;
       const stillHealthy = runningMembers.filter(isHealthyForTun).length;
+      const nextMembers = afterTunAutoMembers.get(code) ?? [];
       if (stillHealthy < 2) {
-        const nextMembers = afterTunAutoMembers.get(code) ?? [];
         const nextHealthy = nextMembers.filter(isHealthyForTun).length;
         if (nextHealthy > stillHealthy) {
           tunAutoGroupStarved = true;
           break;
         }
+      }
+      // Also upgrade the TUN pool when every currently running member has
+      // degraded to >= 350ms (or failed) while a significantly faster backup
+      // (>= 20% and >= 80ms better) was discovered outside the running pool.
+      const bestRunningMs = bestLatencyOfIds(runningMembers);
+      const bestNextMs = bestLatencyOfIds(nextMembers);
+      const runningSet = new Set(runningMembers);
+      const hasNewFastMember = nextMembers.some(
+        (id) => !runningSet.has(id) && bestLatencyOfIds([id]) === bestNextMs,
+      );
+      if (
+        hasNewFastMember &&
+        Number.isFinite(bestNextMs) &&
+        bestRunningMs >= DEGRADED_LATENCY_THRESHOLD_MS &&
+        (!Number.isFinite(bestRunningMs) ||
+          (bestNextMs <= bestRunningMs * 0.8 && bestRunningMs - bestNextMs >= 80))
+      ) {
+        tunAutoGroupDegraded = true;
       }
     }
 
@@ -619,7 +691,7 @@ export class CountryHealthMonitor {
     }
 
     let tunTargetChanged = false;
-    if (!allProbesFailedWhilePreviouslyHealthy && (rawTunChanged || tunAutoGroupStarved)) {
+    if (!allProbesFailedWhilePreviouslyHealthy && (rawTunChanged || tunAutoGroupStarved || tunAutoGroupDegraded)) {
       const now = Date.now();
       const cooldownMs = this.options.tunMemberSwapCooldownMs ?? DEFAULT_TUN_MEMBER_SWAP_COOLDOWN_MS;
       // Never tear down the live Windows/macOS TUN adapter during a routine
@@ -631,14 +703,18 @@ export class CountryHealthMonitor {
       // on the PC (including WeChat uploads) and re-opens the Windows startup
       // process-lookup window.
       // Only allow a `scheduled` patrol to restart TUN on a genuinely critical
-      // transition or when a running `auto-XX` group is starved (`< 2` healthy
-      // members left) and healthier backup nodes exist outside the group.
-      // Explicit triggers (`startup`, `tun-start`, `stale-select`) and manual
-      // `nodes:testAll` still sync `auto-XX` member sets immediately.
+      // transition, when a running `auto-XX` group is starved (`< 2` healthy
+      // members left), or when the entire running pool degraded to >= 350ms
+      // while a significantly faster backup exists outside the pool.
+      // Explicit triggers (`startup`, `tun-start`, `stale-select`, `failover`)
+      // and manual `nodes:testAll` sync `auto-XX` member sets immediately.
       const allowReload =
         criticalTagChanged ||
-        reason !== 'scheduled' ||
-        (tunAutoGroupStarved && now - this.lastBackgroundTunReloadAt >= cooldownMs);
+        (reason === 'failover'
+          ? tunAutoGroupStarved || tunAutoGroupDegraded
+          : reason !== 'scheduled' ||
+            ((tunAutoGroupStarved || tunAutoGroupDegraded) &&
+              now - this.lastBackgroundTunReloadAt >= cooldownMs));
       if (allowReload) {
         tunTargetChanged = true;
         this.lastBackgroundTunReloadAt = now;

@@ -759,6 +759,9 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
   };
 
   const groupMemberDelayLabel = (member: TunCountryGroupStatus['members'][number]): string => {
+    if (member.probeFailed) {
+      return t('超时', 'Timeout');
+    }
     if (typeof member.delayMs === 'number' && member.delayMs > 0) {
       return t(`实时 ${formatLatency(member.delayMs, lang)}`, `live ${formatLatency(member.delayMs, lang)}`);
     }
@@ -2186,8 +2189,15 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                   const selectBusy = groupSelectBusy === group.groupTag;
                   const retestBusy = groupRetestBusy === group.groupTag;
                   const activeTone = latencyTone(group.activeDelayMs);
-                  const activeToneClass =
-                    activeTone === 'slow' ? 'chip-warn' : activeTone === 'unknown' ? '' : 'chip-ok';
+                  const activeDegraded =
+                    typeof group.activeDelayMs === 'number' && group.activeDelayMs >= 350;
+                  const activeToneClass = group.activeProbeFailed
+                    ? 'chip-danger'
+                    : activeTone === 'slow' || activeDegraded
+                      ? 'chip-warn'
+                      : activeTone === 'unknown'
+                        ? ''
+                        : 'chip-ok';
                   return (
                     <div className="tun-country-group-card" key={group.groupTag}>
                       <div className="tun-country-group-head">
@@ -2203,8 +2213,14 @@ export default function AppRoutingView({ snapshot, onRefresh }: AppRoutingViewPr
                             {group.mode === 'auto' ? t('自动优选', 'Auto') : t('手动指定', 'Manual')}
                           </span>
                           <span className={`chip chip-tiny ${activeToneClass}`}>
-                            {t('实时延迟 ', 'Live ')}
-                            {formatLatency(group.activeDelayMs, lang)}
+                            {group.activeProbeFailed ? (
+                              t('实时超时', 'Timeout')
+                            ) : (
+                              <>
+                                {t('实时延迟 ', 'Live ')}
+                                {formatLatency(group.activeDelayMs, lang)}
+                              </>
+                            )}
                           </span>
                         </div>
                       </div>

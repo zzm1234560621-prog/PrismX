@@ -165,6 +165,12 @@ export interface TabManagerCallbacks {
   getPerformanceProfile?: () => RuntimePerformanceProfile;
   /** Called lazily before binding a non-direct proxy node to a tab session. */
   ensureProxyCoreReady?: () => Promise<void>;
+  /**
+   * Called when a tab on a `country:<CODE>` route fails to load (timeout/network error).
+   * Should immediately retest `auto-<CODE>` via Clash API and drop dead connections
+   * so the retry lands on a healthy node instead of hitting the same dead member.
+   */
+  onCountryLoadFailure?: (countryCode: string) => Promise<boolean>;
   enableSpareTab?: boolean;
   /** Forwarded to the renderer as a permission prompt; default is deny when absent. */
   onPermissionRequest?: (handle: PermissionRequestHandle) => void;
@@ -1541,15 +1547,35 @@ export class TabManager {
     state.at = now;
     this.countryRetries.set(tab.state.id, state);
 
-    const delayMs = state.attempts === 1 ? 5_000 : 20_000;
-    const timer = setTimeout(() => {
+    const attempt = state.attempts;
+    const reloadIfStillFailed = (): void => {
       if (!this.isLive(tab) || !tab.hasLoadError || !tab.view) return;
       if (tab.state.url !== targetUrl) return;
       if (extractCountryCode(tab.state.nodeId) !== code) return;
       const wc = tab.view.webContents;
       if (wc.isDestroyed()) return;
       void wc.loadURL(targetUrl).catch(() => {});
-    }, delayMs);
+    };
+
+    // On the first failure, immediately ask browser-core's CountryAutoGuard to
+    // retest `auto-<CODE>` and drop stale dead sockets before reloading.
+    if (attempt === 1 && typeof this.callbacks.onCountryLoadFailure === 'function') {
+      void Promise.race([
+        this.callbacks.onCountryLoadFailure(code).catch(() => false),
+        new Promise<boolean>((resolve) => {
+          const t = setTimeout(() => resolve(false), 4500);
+          t.unref?.();
+        }),
+      ]).then((failedOver) => {
+        const delayMs = failedOver ? 400 : 3500;
+        const timer = setTimeout(reloadIfStillFailed, delayMs);
+        timer.unref?.();
+      });
+      return;
+    }
+
+    const delayMs = attempt === 1 ? 5_000 : 15_000;
+    const timer = setTimeout(reloadIfStillFailed, delayMs);
     timer.unref?.();
   }
 

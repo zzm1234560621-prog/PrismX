@@ -489,14 +489,20 @@ export function pickFastestNode(nodes: ProxyNode[]): ProxyNode | null {
   return healthy ?? nodes[0];
 }
 
+/** Latency (ms) at or above which an active country node is treated as degraded. */
+export const DEGRADED_COUNTRY_LATENCY_MS = 350;
+
 /**
  * Hysteresis-guarded selection to avoid flapping between similarly fast nodes:
- * keep the healthy incumbent unless a challenger beats it by >= 20% AND >= 50ms.
+ * - Healthy & fast incumbent (< 350ms): keep unless challenger beats by >= 20% AND >= 50ms.
+ * - Degraded incumbent (>= 350ms, e.g. 400ms): switch as soon as challenger beats by >= 15% AND >= 50ms.
+ * - Severely stalled (> failoverLatencyMs) or errored: switch immediately to any healthy challenger.
  */
 export function pickBestNodeWithHysteresis(
   nodes: ProxyNode[],
   currentNodeId?: string | null,
-  failoverLatencyMs = 1500
+  failoverLatencyMs = 1500,
+  degradedLatencyMs = DEGRADED_COUNTRY_LATENCY_MS
 ): ProxyNode | null {
   const challenger = pickFastestNode(nodes);
   if (!currentNodeId || !challenger || challenger.id === currentNodeId) {
@@ -518,9 +524,10 @@ export function pickBestNodeWithHysteresis(
 
   const currentScore = computeNodeQualityScore(current);
   const challengerScore = computeNodeQualityScore(challenger);
+  const ratioCutoff = currentRtt >= degradedLatencyMs ? 0.85 : 0.8;
   if (
     Number.isFinite(currentScore) &&
-    !(challengerScore <= currentScore * 0.8 && currentScore - challengerScore >= 50)
+    !(challengerScore <= currentScore * ratioCutoff && currentScore - challengerScore >= 50)
   ) {
     return current;
   }

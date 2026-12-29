@@ -18,6 +18,7 @@ import type { MainCtx } from './context';
 import { buildAssetNodes, isAssetNodeId } from '../core/assetNodes';
 import { ClashApiClient, buildCountryGroupStatuses } from '../core/clashApiClient';
 import { AUTO_URLTEST_SUFFIX, computeBrowserAutoGroupsSignature } from '../core/configBuilder';
+import { CountryAutoGuard } from '../core/countryAutoGuard';
 import { CountryHealthMonitor, computeResolvedTunSignature } from '../core/countryHealthMonitor';
 import { lookupNodeExitIp, measureNodeDownloadSpeed, testProxyNode, testProxyNodes } from '../core/nodeTester';
 import { detectRivalProxyClients, detectVirtualAdapters, type SingboxManager } from '../core/singboxManager';
@@ -35,6 +36,7 @@ let lastAssetNodes: ProxyNode[] = [];
 let lastResult: ProxyNode[] | null = null;
 let activeTestAbort: AbortController | null = null;
 let clashApiClient: ClashApiClient | null = null;
+let countryAutoGuard: CountryAutoGuard | null = null;
 let assetRotationTimer: NodeJS.Timeout | null = null;
 let autoRotationInFlight = false;
 let startupHealthTimer: NodeJS.Timeout | null = null;
@@ -82,11 +84,31 @@ export async function lookupNodeExitIpDeduped(mainCtx: MainCtx, nodeId: string):
   return task;
 }
 
+export function handleSingboxLogForAutoGuard(source: string, message: string): void {
+  countryAutoGuard?.handleCoreLog(source, message);
+}
+
+export async function triggerBrowserCountryFailover(countryCode: string): Promise<boolean> {
+  if (!countryAutoGuard) return false;
+  const outcome = await countryAutoGuard.handleCountryTabFailure(countryCode).catch(() => null);
+  return Boolean(outcome?.tested && (outcome.switched || outcome.closedConnections > 0));
+}
+
+export function stopCountryAutoGuard(): void {
+  countryAutoGuard?.stop();
+  countryAutoGuard = null;
+}
+
 export function initHealthMonitor(mainCtx: MainCtx): void {
   mainCtx.healthMonitor?.stop();
+  countryAutoGuard?.stop();
   if (startupHealthTimer) {
     clearTimeout(startupHealthTimer);
     startupHealthTimer = null;
+  }
+
+  if (!clashApiClient) {
+    clashApiClient = new ClashApiClient();
   }
 
   mainCtx.healthMonitor = new CountryHealthMonitor({
@@ -111,6 +133,17 @@ export function initHealthMonitor(mainCtx: MainCtx): void {
       };
     },
     isBrowserCoreRunning: () => mainCtx.singbox.getStatus().browserCoreRunning,
+    ensureProbeReady: async () => {
+      if (getRuntimeNodes(mainCtx).length === 0) return false;
+      try {
+        await ensureBrowserCoreRunning(mainCtx);
+        // Let the existing idle monitor stop browser-core again once probing finishes.
+        scheduleBrowserCoreIdleCheck(mainCtx);
+        return mainCtx.singbox.getStatus().browserCoreRunning;
+      } catch {
+        return false;
+      }
+    },
     isManualTestRunning: () => activeTestAbort !== null,
     probeNode: (node) => testProxyNode(node, { timeoutMs: 4500, lookupExitIp: false }),
     lookupExitIp: (nodeId) => lookupNodeExitIpDeduped(mainCtx, nodeId),
@@ -130,6 +163,25 @@ export function initHealthMonitor(mainCtx: MainCtx): void {
     },
     onLog: (message) => mainCtx.appendAppLog('info', message),
   });
+
+  countryAutoGuard = new CountryAutoGuard({
+    api: clashApiClient,
+    getEndpoints: () => mainCtx.singbox.getClashApiEndpoints(),
+    getNodes: () => getRuntimeNodes(mainCtx),
+    isManualTestRunning: () => activeTestAbort !== null,
+    onLiveDelaysSynced: (updatedById) => {
+      if (updatedById.size === 0) return;
+      updateAssetsFromNodeMap(mainCtx, updatedById);
+      const merged = mainCtx.store.getNodes().map((n) => updatedById.get(n.id) ?? n);
+      mainCtx.store.setNodes(merged, true);
+      mainCtx.broadcastState();
+    },
+    onPoolDegraded: async (countryCode) => {
+      await mainCtx.healthMonitor?.checkNow('failover', countryCode).catch(() => {});
+    },
+    onLog: (message) => mainCtx.appendAppLog('info', message),
+  });
+  countryAutoGuard.start();
 
   const intervalMinutes = mainCtx.store.getTunSettings().autoHealthCheckMinutes ?? 5;
   mainCtx.healthMonitor.start(intervalMinutes);

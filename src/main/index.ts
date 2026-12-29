@@ -48,7 +48,7 @@ import { applyAutoLaunchSetting, isLaunchedMinimized } from './system/autoLaunch
 import { describeSecretStorage } from './system/secretStorage';
 import { getInstalledApps, registerAppsIpc } from './ipc/apps';
 import { disposeAppUpdater, initAppUpdater, registerSystemIpc, startUpdateScheduler, syncAllSessionsExtensions } from './ipc/system';
-import { assertAssetConcurrency, clearStartupHealthTimer, ensureBrowserCoreRunning, expireAssets, findAssetByRuntimeId, getRuntimeNodes, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, recoverTunAfterResume, registerRouterIpc, restoreTunAfterLaunch, scheduleBrowserCoreIdleCheck, startAssetAutoRotation, startBrowserCoreSafely, stopAssetAutoRotation, stopBrowserCoreIdleMonitor } from './ipc/router';
+import { assertAssetConcurrency, clearStartupHealthTimer, ensureBrowserCoreRunning, expireAssets, findAssetByRuntimeId, getRuntimeNodes, handleSingboxLogForAutoGuard, initClashApiClient, initHealthMonitor, initSubscriptionAutoRefresher, lookupNodeExitIpDeduped, recordAssetAudit, recoverTunAfterResume, registerRouterIpc, restoreTunAfterLaunch, scheduleBrowserCoreIdleCheck, startAssetAutoRotation, startBrowserCoreSafely, stopAssetAutoRotation, stopBrowserCoreIdleMonitor, stopCountryAutoGuard } from './ipc/router';
 import { registerBrowserIpc } from './ipc/browser';
 import { createBrowserWindow, destroyTray, hasTray, initSystemTray, persistSessionSnapshot, pruneStalePartitions, refreshSystemTray, resolveRendererHtml, restoreOrCreateMainWindow, setupApplicationMenu } from './system/appShell';
 
@@ -923,7 +923,10 @@ async function initApp(): Promise<void> {
   singbox = new SingboxManager({
     userDataDir,
     getPerformanceProfile: () => getCurrentPerformanceProfile(),
-    onLog: (entry) => broadcastLog(entry),
+    onLog: (entry) => {
+      broadcastLog(entry);
+      handleSingboxLogForAutoGuard(entry.source, entry.message);
+    },
     onStatusChange: () => broadcastState(),
   });
   try {
@@ -1254,6 +1257,7 @@ app.on('before-quit', (event) => {
       clearStartupHealthTimer();
       disposeAppUpdater();
       healthMonitor?.stop();
+      stopCountryAutoGuard();
       subAutoRefresher?.stop();
       stopAssetAutoRotation();
       stopBrowserCoreIdleMonitor();

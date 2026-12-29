@@ -699,6 +699,7 @@ export interface TunCountryGroupMemberStatus {
   name: string;
   protocol: string;
   delayMs: number | null;
+  probeFailed?: boolean;
   testedLatencyMs: number | null;
   selected: boolean;
 }
@@ -713,6 +714,7 @@ export interface TunCountryGroupStatus {
   activeNodeId: string | null;
   activeNodeName: string | null;
   activeDelayMs: number | null;
+  activeProbeFailed?: boolean;
   members: TunCountryGroupMemberStatus[];
 }
 

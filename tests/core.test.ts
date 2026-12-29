@@ -28,6 +28,8 @@ import { describe, test } from 'node:test';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { CountryHealthMonitor, collectActiveTargets, computeResolvedTunSignature } from '../src/main/core/countryHealthMonitor.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
+import { CountryAutoGuard, OutboundFailureTracker, extractFailingProxyOutboundFromLogLine } from '../src/main/core/countryAutoGuard.ts';
+// @ts-ignore -- runtime extension required by Node's native TS loader
 import { computeNodeQualityScore, pickBestNodeWithHysteresis, pickFastestNode } from '../src/shared/countryGroups.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { COUNTRY_LOCALES, getCountryLocale, resolveLocaleForTarget } from '../src/shared/countryLocale.ts';
@@ -50,7 +52,7 @@ import { extractDroppedLinkUrl, resolveDroppedTabTarget } from '../src/shared/li
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { buildChromeBaselineScript, buildFingerprintInjectionScript, buildStandardChromeClientHints, deriveFingerprintProfile, isSameSiteUrl, sanitizeChromeUserAgent } from '../src/shared/fingerprintProfile.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
-import { aggregateTrafficSnapshot, buildCountryGroupStatuses, createInitialTrafficRateState, inspectTunBlindWindowConnections, isFakeipAddress, matchConnectionToRule } from '../src/main/core/clashApiClient.ts';
+import { aggregateTrafficSnapshot, buildCountryGroupStatuses, createInitialTrafficRateState, inspectTunBlindWindowConnections, isFakeipAddress, isLatestProxyProbeFailed, latestProxyDelayMs, matchConnectionToRule } from '../src/main/core/clashApiClient.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
 import { SubscriptionAutoRefresher, computeSubscriptionNodeDiff } from '../src/main/core/subscriptionRefresher.ts';
 // @ts-ignore -- runtime extension required by Node's native TS loader
@@ -8373,5 +8375,267 @@ describe('TUN split-tunnel separation, DNS, auto-XX diversity & coexistence hard
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('CountryAutoGuard & CountryHealthMonitor: immediate failover on timeout, 400ms degraded latency switch, stale-socket cleanup, and out-of-pool rescue', async () => {
+    // 1. Log failure extraction ignores direct/block and classifies timeout vs transport
+    const timeoutHit = extractFailingProxyOutboundFromLogLine(
+      '[2026-12-29T14:57:08.376Z] [stderr] +0800 ERROR [1964465620 5.1s] connection: open connection to 1.2.3.4:443 using outbound/vless[out-sg_01]: dial tcp 5.6.7.8:443: i/o timeout',
+    );
+    assert.deepEqual(timeoutHit, {
+      protocol: 'vless',
+      tag: 'out-sg_01',
+      nodeId: 'sg_01',
+      reason: 'dial tcp 5.6.7.8:443: i/o timeout',
+      severity: 'timeout',
+    });
+
+    const eofHit = extractFailingProxyOutboundFromLogLine(
+      '+0800 2026-12-29 22:51:15 ERROR [3232] connection: open connection to example.com:443 using outbound/vless[out-sg_01]: EOF',
+    );
+    assert.equal(eofHit?.severity, 'transport');
+    assert.equal(eofHit?.nodeId, 'sg_01');
+
+    assert.equal(
+      extractFailingProxyOutboundFromLogLine(
+        '+0800 ERROR [123] connection: open connection to 1.2.3.4:443 using outbound/direct[direct]: dial tcp 1.2.3.4:443: i/o timeout',
+      ),
+      null,
+      'direct outbound timeouts must never trigger proxy failover',
+    );
+
+    const tracker = new OutboundFailureTracker(15_000, 2);
+    assert.equal(tracker.recordFailure('out-sg_01', 'transport', 1000), false);
+    assert.equal(tracker.recordFailure('out-sg_01', 'transport', 4000), true);
+    assert.equal(tracker.recordFailure('out-sg_02', 'timeout', 5000), true);
+
+    // 2. latestProxyDelayMs must NOT mask a fresh timeout (delay: 0) with stale history
+    assert.equal(latestProxyDelayMs({ history: [{ delay: 110 }, { delay: 0 }] }), null);
+    assert.equal(isLatestProxyProbeFailed({ history: [{ delay: 110 }, { delay: 0 }] }), true);
+    assert.equal(latestProxyDelayMs({ history: [{ delay: 0 }, { delay: 145 }] }), 145);
+    assert.equal(isLatestProxyProbeFailed({ history: [{ delay: 0 }, { delay: 145 }] }), false);
+
+    // 3. Degraded 400ms incumbent switches to 330ms challenger (>= 15% & >= 50ms),
+    //    while 400ms vs 385ms does not flap unnecessarily
+    const [sgSlow] = parseClean(vlessRealityUri());
+    sgSlow.id = 'sg-400';
+    sgSlow.name = 'Singapore-400';
+    sgSlow.latencyMs = 400;
+    sgSlow.ewmaLatencyMs = 400;
+    const [sgBetter] = parseClean(vlessRealityUri());
+    sgBetter.id = 'sg-330';
+    sgBetter.name = 'Singapore-330';
+    sgBetter.latencyMs = 330;
+    sgBetter.ewmaLatencyMs = 330;
+    const [sgNear] = parseClean(vlessRealityUri());
+    sgNear.id = 'sg-385';
+    sgNear.name = 'Singapore-385';
+    sgNear.latencyMs = 385;
+    sgNear.ewmaLatencyMs = 385;
+    assert.equal(pickBestNodeWithHysteresis([sgSlow, sgBetter], sgSlow.id)?.id, sgBetter.id);
+    assert.equal(pickBestNodeWithHysteresis([sgSlow, sgNear], sgSlow.id)?.id, sgSlow.id);
+
+    // 4. CountryAutoGuard: 400ms live latency triggers retest -> switches -> drops stale sockets -> syncs delays
+    const sgPool = Array.from({ length: 12 }, (_, idx) => {
+      const [n] = parseClean(vlessRealityUri());
+      return {
+        ...n,
+        id: `sg-${String(idx + 1).padStart(2, '0')}`,
+        name: `Singapore-${String(idx + 1).padStart(2, '0')}`,
+        localPort: 28500 + idx,
+        latencyMs: 410 + idx * 10,
+        ewmaLatencyMs: 410 + idx * 10,
+      };
+    });
+    let activeNow = 'out-sg-01';
+    let sg01History = [{ delay: 400 }];
+    let sg02History = [{ delay: 390 }];
+    let delayTests = 0;
+    let staleCleanups = 0;
+    let syncedUpdates = new Map<string, ProxyNode>();
+    let nowClock = 1_000_000;
+
+    const fakeEndpoint = { port: 19999, secret: 'test' };
+    const guard = new CountryAutoGuard({
+      api: {
+        fetchProxies: async () => ({
+          'auto-SG': {
+            type: 'Selector',
+            now: 'auto-SG-urltest',
+            all: ['auto-SG-urltest', 'out-sg-01', 'out-sg-02'],
+          },
+          'auto-SG-urltest': {
+            type: 'URLTest',
+            now: activeNow,
+            all: ['out-sg-01', 'out-sg-02'],
+          },
+          'out-sg-01': { type: 'VLESS', history: sg01History },
+          'out-sg-02': { type: 'VLESS', history: sg02History },
+        }),
+        testGroupDelay: async () => {
+          delayTests += 1;
+          // Simulate sing-box measuring out-sg-01 = 420ms, out-sg-02 = 165ms and switching urltest.now
+          sg01History = [{ delay: 420 }];
+          sg02History = [{ delay: 165 }];
+          activeNow = 'out-sg-02';
+          return { 'out-sg-01': 420, 'out-sg-02': 165 };
+        },
+        selectProxy: async () => true,
+        closeStaleGroupConnections: async (_ep, _group, activeTag) => {
+          assert.equal(activeTag, 'out-sg-02');
+          staleCleanups += 1;
+          return 3;
+        },
+      },
+      getEndpoints: () => ({ tun: fakeEndpoint, browser: null }),
+      getNodes: () => sgPool,
+      onLiveDelaysSynced: (u) => {
+        syncedUpdates = u;
+      },
+      now: () => nowClock,
+    });
+
+    await guard.pollNow();
+    assert.equal(delayTests, 1, '400ms active node must trigger immediate Clash API retest');
+    assert.equal(staleCleanups, 1, 'switching off 400ms node must close stale slow connections');
+    assert.equal(syncedUpdates.get('sg-02')?.latencyMs, 165);
+    assert.equal(syncedUpdates.get('sg-01')?.latencyMs, 420);
+
+    // 5. Reactive timeout log triggers immediate failover even during normal operation,
+    //    and triggers out-of-pool rescue when entire pool is degraded/dead
+    nowClock += 60_000;
+    let poolDegradedCountry: string | null = null;
+    let timeoutActive = 'out-sg-01';
+    let t01Hist = [{ delay: 120 }];
+    let t02Hist = [{ delay: 140 }];
+    let timeoutRetests = 0;
+    const timeoutGuard = new CountryAutoGuard({
+      api: {
+        fetchProxies: async () => ({
+          'auto-SG': {
+            type: 'Selector',
+            now: 'auto-SG-urltest',
+            all: ['auto-SG-urltest', 'out-sg-01', 'out-sg-02'],
+          },
+          'auto-SG-urltest': {
+            type: 'URLTest',
+            now: timeoutActive,
+            all: ['out-sg-01', 'out-sg-02'],
+          },
+          'out-sg-01': { type: 'VLESS', history: t01Hist },
+          'out-sg-02': { type: 'VLESS', history: t02Hist },
+        }),
+        testGroupDelay: async () => {
+          timeoutRetests += 1;
+          t01Hist = [{ delay: 120 }, { delay: 0 }];
+          t02Hist = [{ delay: 430 }];
+          timeoutActive = 'out-sg-02';
+          return { 'out-sg-02': 430 };
+        },
+        selectProxy: async () => true,
+        closeStaleGroupConnections: async () => 2,
+      },
+      getEndpoints: () => ({ tun: fakeEndpoint, browser: null }),
+      getNodes: () => sgPool,
+      onPoolDegraded: (code) => {
+        poolDegradedCountry = code;
+      },
+      now: () => nowClock,
+    });
+
+    // Check buildCountryGroupStatuses does not mask delay:0 with old testedLatencyMs
+    const outcome = await timeoutGuard.retestAndFailoverGroup('tun', 'auto-SG', 'timeout-log', 'out-sg-01');
+    assert.equal(timeoutRetests, 1);
+    assert.equal(outcome.switched, true);
+    assert.equal(outcome.afterNodeTag, 'out-sg-02');
+    assert.equal(outcome.closedConnections, 2);
+    assert.equal(outcome.triggeredOutOfPool, true, '430ms pool with external SG candidates must trigger out-of-pool rescue');
+    assert.equal(poolDegradedCountry, 'SG');
+
+    // 6. Manual pinned mode must never be overridden by CountryAutoGuard
+    let manualTests = 0;
+    const manualGuard = new CountryAutoGuard({
+      api: {
+        fetchProxies: async () => ({
+          'auto-SG': {
+            type: 'Selector',
+            now: 'out-sg-01',
+            all: ['auto-SG-urltest', 'out-sg-01', 'out-sg-02'],
+          },
+          'auto-SG-urltest': {
+            type: 'URLTest',
+            now: 'out-sg-02',
+            all: ['out-sg-01', 'out-sg-02'],
+          },
+          'out-sg-01': { type: 'VLESS', history: [{ delay: 480 }] },
+          'out-sg-02': { type: 'VLESS', history: [{ delay: 120 }] },
+        }),
+        testGroupDelay: async () => {
+          manualTests += 1;
+          return {};
+        },
+        selectProxy: async () => true,
+        closeStaleGroupConnections: async () => 0,
+      },
+      getEndpoints: () => ({ tun: fakeEndpoint, browser: null }),
+      getNodes: () => sgPool,
+      now: () => nowClock,
+    });
+    await manualGuard.pollNow();
+    assert.equal(manualTests, 0, 'manual pinned country selector must not be auto-retested or overridden');
+
+    // 7. CountryHealthMonitor failover wakes browser-core on demand, prioritizes
+    //    external nodes outside the 10-node pool, and upgrades a degraded 400ms TUN pool
+    let monitorNodes: ProxyNode[] = Array.from({ length: 15 }, (_, idx) => {
+      const [n] = parseClean(vlessRealityUri());
+      return {
+        ...n,
+        id: `sg-${String(idx + 1).padStart(2, '0')}`,
+        name: `Singapore-${String(idx + 1).padStart(2, '0')}`,
+        localPort: 28600 + idx,
+        latencyMs: idx < 10 ? 420 + idx * 10 : 600 + idx * 10,
+        ewmaLatencyMs: idx < 10 ? 420 + idx * 10 : 600 + idx * 10,
+        lastTestedAt: nowClock - 30_000,
+      };
+    });
+    let browserRunning = false;
+    let ensureCalls = 0;
+    let tunReloads = 0;
+    const monitor = new CountryHealthMonitor({
+      getNodes: () => monitorNodes,
+      mergeNodes: (u) => {
+        monitorNodes = monitorNodes.map((n) => u.get(n.id) ?? n);
+        return monitorNodes;
+      },
+      getActiveTargets: () => ({ tabNodeIds: [], appRules: [], defaultOutbound: 'country:SG' }),
+      isBrowserCoreRunning: () => browserRunning,
+      ensureProbeReady: async () => {
+        ensureCalls += 1;
+        browserRunning = true;
+        return true;
+      },
+      isManualTestRunning: () => false,
+      probeNode: async (node) => {
+        // External backup sg-14 (outside sg-01..sg-10) is 150ms while running pool is 420ms+
+        const latencyMs = node.id === 'sg-14' ? 150 : 420;
+        return {
+          ...node,
+          latencyMs,
+          ewmaLatencyMs: latencyMs,
+          testError: undefined,
+          lastTestedAt: nowClock,
+        };
+      },
+      onNodesUpdated: async ({ tunTargetChanged }) => {
+        if (tunTargetChanged) tunReloads += 1;
+      },
+      tunMemberSwapCooldownMs: 0,
+    });
+    monitor.syncTunState(monitorNodes, [], 'country:SG');
+
+    const failRes = await monitor.checkNow('failover', 'SG');
+    assert.equal(ensureCalls, 1, 'failover check must wake browser-core on demand when asleep');
+    assert.equal(failRes.tunTargetChanged, true, 'discovering 150ms backup outside 420ms pool must upgrade TUN auto-SG');
+    assert.equal(tunReloads, 1);
   });
 });
